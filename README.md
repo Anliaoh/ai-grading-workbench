@@ -86,6 +86,7 @@ node auto-login.mjs <账号> <密码> --port 9222
 
 ## 文档
 
+- **[`KNOWN-ISSUES.md`](KNOWN-ISSUES.md)** — ⭐ **给接手开发者的必读**：旧软件为何跑不到最后（F338~F352 补丁冲突链）、过卷超留尾点、回评失败/假成功的根因与修复方向；并明确**独立回评模块已验证可用（419份0失败）**，新流程应优先用它。
 - **[`DESIGN.md`](DESIGN.md)** — 设计思路：成绩表中枢、11 环节流水线、分路判分协议、WB 主控/子代理分工、红框分类旁路、两版差异。
 - **[`TROUBLESHOOTING.md`](TROUBLESHOOTING.md)** — 14 个真实踩坑故事：两步登录、iframe 表单、Electron 45 文件路径、PDF ESM、状态权威源、诊断文件落盘、派活停跳、批量替换作用域、进度口径、多机同步……每条都是"现象→根因→修复→避免"。
 - 各目录 README — 具体用法与模块说明。
@@ -104,7 +105,7 @@ node auto-login.mjs <账号> <密码> --port 9222
 
 ```
 .
-├── README.md / DESIGN.md / TROUBLESHOOTING.md
+├── README.md / KNOWN-ISSUES.md / DESIGN.md / TROUBLESHOOTING.md
 ├── 01-新软件-V2/
 │   ├── main.js / preload.js / src/     # Electron 界面与桥接
 │   └── core/                            # 引擎：登录/取卷/分路/回填/比对/上传
