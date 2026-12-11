@@ -1,0 +1,875 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI阅卷工作台</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<!-- 测试版专用：只读镜像正式版操作进度，正式版不显示 -->
+<div class="live-sync" id="liveSyncBar" hidden>
+  <span class="live-dot"></span><span class="live-label">正式版进度</span>
+  <span id="liveSyncText">正在读取…</span><span id="liveSyncTime"></span>
+</div>
+<!-- 内嵌阅卷网站时显示的顶部工具栏：网站视图是独立渲染层，DOM 盖不过它，
+     所以主进程把视图下移 SITE_TOOLBAR_H，这条工具栏占住顶部，老师随时能点「返回工作台」。 -->
+<div class="site-toolbar" id="siteToolbar" hidden>
+  <button class="btn tiny primary" id="btnSiteBackToWorkbench">← 返回工作台</button>
+  <span class="site-toolbar-hint" id="siteToolbarHint">正在查看阅卷网站</span>
+</div>
+<div class="app" id="appRoot">
+  <main class="main">
+    <!-- 开始改卷：老师工作区，打开软件默认就是这四步 -->
+    <section class="view active" id="view-workspace">
+      <header class="vhead ws-brand-head">
+        <div class="ws-brand">
+          <div class="ws-brand-mark">卷</div>
+          <div class="ws-brand-text">
+            <h1>开始改卷</h1>
+            <p class="sub" id="wsBrandSub">正在准备本次阅卷信息…</p>
+          </div>
+        </div>
+        <div class="head-actions ws-head-actions">
+          <button class="btn tiny ghost" id="btnHistoryHere" title="查看历次批阅记录、切换或删除任务">历史记录</button>
+          <button class="btn tiny ghost ws-new-here" id="btnNewTaskHere" title="清空当前任务的数据，重新走四步">新建 / 更换任务</button>
+        </div>
+      </header>
+      <div class="ws-stepper" id="wsStepper">
+        <div class="ws-step active" data-step="1"><b>1</b><span>登录账号</span></div>
+        <div class="ws-step" data-step="2"><b>2</b><span>确认信息</span></div>
+        <div class="ws-step" data-step="3"><b>3</b><span>上传文件</span></div>
+        <div class="ws-step" data-step="4"><b>4</b><span>开始阅卷</span></div>
+        <span id="wsStepNo" hidden>1</span>
+      </div>
+
+      <div class="ws-flow">
+        <div class="ws-card ws-step-card" id="wsCard1">
+          <div class="ws-head"><span class="ws-no">1</span><div><b>登录账号</b><p>在受控窗口里用你自己的账号登录阅卷网站</p></div><span class="ws-status" id="wsLoginState">未登录</span></div>
+          <div class="ws-body">
+            <div class="ws-cred" id="wsCredBox">
+              <div class="ws-cred-body">
+                <div class="row"><label>阅卷网址</label><input id="wsSiteUrl" list="wsSiteHistory" placeholder=""><datalist id="wsSiteHistory"></datalist></div>
+                <div class="ws-site-history" id="wsSiteHistoryBox" hidden><span>常用网址</span><div id="wsSiteHistoryChips"></div></div>
+                <div class="row"><label>账号</label><input id="wsAccount" autocomplete="username" placeholder="阅卷网站账号"></div>
+                <div class="row"><label>密码</label><input id="wsPassword" type="password" autocomplete="current-password" placeholder="阅卷网站密码"></div>
+                <div class="ws-actions"><span class="hint-inline" id="wsCredState">网址、账号、密码由你填写，软件据此自动登录；输入过一次就会记住</span></div>
+              </div>
+            </div>
+            <div class="ws-actions"><button class="btn primary" id="btnWsOpenSite">自动登录到任务列表</button><span class="hint-inline" id="wsLoginHint">登录后会显示网站，请点「开始改卷」再接管</span></div>
+          </div>
+        </div>
+
+        <div class="ws-card ws-step-card" id="wsCard2" hidden>
+          <div class="ws-head"><span class="ws-no">2</span><div><b>确认信息</b><p>题目、份数已自动读取，有误才需要修改</p></div><span class="ws-status" id="wsInfoState">待确认</span></div>
+          <div class="ws-body">
+            <div class="form grid2" id="wsInfoForm">
+              <div class="row"><label>科目</label><input id="wsSubject" placeholder="登录网站后自动识别，也可手动填写"></div>
+              <div class="row"><label>老师（选填）</label><input id="wsTeacher" placeholder="不填也可以"></div>
+              <div class="row"><label>总份数</label><input id="wsTotal" type="number" value="0" placeholder="打开网站后自动识别"></div>
+            </div>
+            <div class="ws-info-line" id="wsInfoLine">题目：未读取　·　AI：WorkBuddy 代理（免密钥）</div>
+            <div class="ws-assign-head"><b>网站分配的题目</b><button class="btn tiny" id="btnWsAddAssign">手动添加题目</button></div>
+            <div class="ws-assign-headrow"><span>题号</span><span>满分</span><span></span></div>
+            <div class="ws-assign" id="wsAssignBox"><div class="ws-assign-empty">点上方按钮读取题目，或手动添加</div></div>
+            <div class="ws-audit">
+              <div class="ws-audit-head"><b>抽检强度</b><span class="hint-inline" id="wsAuditHint">先试阅 100 份抽 20 份，之后每 50 份抽 8 份</span></div>
+              <div class="ws-audit-opts" id="wsAuditLevel">
+                <button type="button" class="ws-audit-opt" data-level="strict">严格</button>
+                <button type="button" class="ws-audit-opt" data-level="normal">标准</button>
+                <button type="button" class="ws-audit-opt" data-level="loose">宽松</button>
+                <button type="button" class="ws-audit-opt" data-level="once">只在开头看一次</button>
+                <button type="button" class="ws-audit-opt" data-level="custom" hidden>自定义</button>
+              </div>
+            </div>
+            <div class="ws-actions"><button class="btn" id="btnWsReread">重新读取网站题目和份数</button><button class="btn primary" id="btnWsConfirmInfo">信息无误，下一步</button><button class="btn tiny ghost" id="btnWsAdvanced">高级设置（可选）</button></div>
+          </div>
+        </div>
+
+        <div class="ws-card ws-step-card" id="wsCard3" hidden>
+          <div class="ws-head"><span class="ws-no">3</span><div><b>上传材料</b><p>左边传题目，右边传评分标准，两项都传了才能下一步</p></div><span class="ws-status" id="wsFilesState">未上传</span></div>
+          <div class="ws-body">
+            <div class="ws-upload-grid">
+              <div class="ws-upload-col">
+                <div class="ws-upload-title"><b>① 题目</b><span>原题 + 参考答案</span></div>
+                <div class="ws-drop" id="wsDropQuestion" data-kind="original">
+                  <div class="ws-drop-main">拖入题目文件，或点这里选择</div>
+                  <div class="ws-drop-sub">原题、试卷、参考答案（PDF / Word / 图片 / 文本）</div>
+                  <input type="file" id="wsFileInputQuestion" multiple hidden>
+                </div>
+                <div class="ws-chips" id="wsChipsQuestion"></div>
+              </div>
+              <div class="ws-upload-col">
+                <div class="ws-upload-title"><b>② 评分标准</b><span>给分点 / 评分细则</span></div>
+                <div class="ws-drop" id="wsDropRubric" data-kind="rubric">
+                  <div class="ws-drop-main">拖入评分标准，或点这里选择</div>
+                  <div class="ws-drop-sub">评分细则、给分点（PDF / Word / 图片 / 文本）</div>
+                  <input type="file" id="wsFileInputRubric" multiple hidden>
+                </div>
+                <div class="ws-chips" id="wsChipsRubric"></div>
+              </div>
+            </div>
+            <div class="ws-paste" id="wsPasteBox" contenteditable="true" data-placeholder="也可以在这里粘贴文字说明（会归到题目）"></div>
+            <div class="ws-actions"><button class="btn" id="btnWsBack2">上一步</button><button class="btn primary" id="btnWsFilesNext">下一步</button></div>
+          </div>
+        </div>
+
+        <div class="ws-card ws-step-card" id="wsCard4" hidden>
+          <div class="ws-head"><span class="ws-no">4</span><div><b>开始过卷</b><p>点「开始过卷」后软件自动取卷 downloaded（只下载不判分）；过完卷主按钮变「收集完成·待派8路」，再点它复制指令唤醒 WorkBuddy 判分</p></div><span class="ws-status" id="wsReadyState">待完成前面步骤</span></div>
+          <div class="ws-body">
+            <div class="ws-ready" id="wsReadyList"></div>
+            <div class="ws-actions"><button class="btn" id="btnWsBack3">上一步</button><button class="btn" id="btnWsApi">使用 API 接入</button><button class="btn primary big" id="btnWsStart">开始过卷</button></div>
+            <div class="ws-api-panel" id="wsApiPanel" hidden>
+              <p><b>通用 API 入口</b>：给能接入 API 的老师用，任何支持 HTTP 调用的执行体都能驱动；和 WorkBuddy 主路径并行，不影响现有流程。</p>
+              <p>地址：<code id="wsApiBase">http://127.0.0.1:8901</code>（端口由下方「API 端口」决定；<code>apiToken</code> 配了要在 header 带 <code>x-api-token</code>）</p>
+              <p>端点：<code>GET /api/status</code> · <code>GET /api/batch</code> · <code>GET /api/queue/:lane</code> · <code>POST /api/resume</code> · <code>POST /api/config/batch</code> · <code>GET /api/tasks</code> · <code>POST /api/submit</code> · <code>POST /api/start</code> · <code>POST /api/approve</code></p>
+              <p>说明：<b>API 只管判分</b>——和 WorkBuddy 的 8 路子代理是同一个岗位。配好自带密钥点「用 API 开始批改」，软件内置的 8 路并发 AI 顶替子代理判分；过卷、派活、波次接力、缓冲、抽检不暂停、难卷退避、尾卷一卷一阅、分批、断点恢复、回评录入全部照常跑，抽检闸门/难卷定分/尾卷确认等人工把关也全部保留。</p>
+              <div class="ws-api-config">
+                <p class="ws-api-config-title"><b>直接配置（输入后自动保存，下次打开自动填回；改端口需重启软件生效）</b></p>
+                <div class="row"><label>API 端口</label><input id="wsApiPort" type="number" min="1" max="65535" placeholder="8901"></div>
+                <div class="row"><label>API 令牌</label><input id="wsApiToken" type="text" placeholder="可选，留空则不校验 x-api-token"></div>
+                <div class="row"><label>AI 模式</label><select id="wsAiMode">
+                  <option value="wbproxy">WorkBuddy 代理（免密钥）</option>
+                  <option value="own">自带密钥（OpenAI 兼容）</option>
+                  <option value="deepseek">DeepSeek（自带密钥·已预填，支持原卷图）</option>
+                  <option value="workbuddy">复用 WorkBuddy 已配置模型</option>
+                </select></div>
+                <div id="wsOwnKeyFields" hidden>
+                  <div class="row"><label>接口地址</label><input id="wsAiEndpoint" type="text" placeholder="https://api.example.com/v1/chat/completions"></div>
+                  <div class="row"><label>API 密钥</label><input id="wsAiKey" type="text" placeholder="sk-..." autocomplete="off"></div>
+                  <div class="row"><label>模型名</label><input id="wsAiModel" type="text" placeholder="需支持图片输入"></div>
+                </div>
+                <div class="ws-actions"><button class="btn primary" id="btnWsApiSave">保存配置</button><button class="btn" id="btnWsApiTest">测试连接</button><span id="wsApiSaveHint" class="ws-api-hint"></span></div>
+                <p class="ws-api-hint" id="wsApiTestResult"></p>
+              </div>
+              <div class="ws-actions"><button class="btn primary big" id="btnWsApiStart">用 API 开始批改</button><button class="btn" id="btnWsApiCopy">复制 API 说明</button><button class="btn" id="btnWsApiClose">收起</button></div>
+              <p class="ws-api-hint" id="wsApiStartHint">点击后直接启动：8 路引擎照常过卷派活，软件用你配置的密钥并发判分、写回真分；不打开 WorkBuddy，也不需要外部执行体。也可由外部执行体通过 /api/tasks + /api/submit 驱动。</p>
+            </div>
+            <div class="ws-api-panel" id="wsApiRunPanel" hidden>
+              <p><b>8 路并发 AI 批改运行中</b>：软件内置的 8 路判分执行体顶替 WorkBuddy 子代理，用你配置的密钥并发判分；引擎照常负责波次接力、缓冲 32、回评录入、断点恢复。抽检核对、难卷定分、尾卷一卷一阅仍由你确认（质量把关保留）。</p>
+              <div class="ws-actions"><button class="btn primary" id="btnWsApiPause">暂停批改</button><button class="btn danger" id="btnWsApiStop">结束批改</button><button class="btn" id="btnWsApiStatus">刷新状态</button><button class="btn" id="btnWsApiRunClose">收起</button></div>
+              <pre id="wsApiStatusText" class="ws-api-status"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 工作台 -->
+    <section class="view" id="view-dashboard">
+      <header class="vhead">
+        <div><h1>阅卷工作台 <span class="ver-chip" id="verChip" title="点一下复制版本号"></span></h1><p class="sub" id="dashSub">批改前请先完成设置与评分标准</p></div>
+        <div class="head-actions">
+          <details class="more-menu" id="moreMenu">
+            <summary class="btn ghost" title="其它操作">⋯</summary>
+            <div class="more-list">
+              <button class="btn ghost" id="btnAuditLevel">调整抽检强度</button>
+              <button class="btn ghost" id="btnWakeWb">复制指令给 WorkBuddy</button>
+              <button class="btn ghost" id="btnReviewAll">辅助批阅模式（全部记录）</button>
+              <button class="btn ghost" id="btnOpenSite">后台连接阅卷网站</button>
+              <button class="btn ghost" id="btnSiteExceptions">查看网站异常记录</button>
+              <button class="btn ghost" id="btnNewTask">新建 / 更换阅卷任务</button>
+              <button class="btn ghost danger" id="btnArchiveTask" title="归档后本任务成绩冻结，不能再操作阅卷网站；剩余未核对的待办一并清空">归档本任务</button>
+              <div class="more-sep"></div>
+              <label class="more-check" title="先把卷过一遍（暂交 0 分让网站马上换卷），判分交给几路离线子代理并行判，判好一批就立刻录入写回真分">
+                <input type="checkbox" id="offlineOn" /> 离线并行批改
+              </label>
+              <div class="more-field" id="offlineFields">
+                <label>并行通道 <input type="number" id="offlineLanes" min="1" max="8" step="1" value="8" /> 路</label>
+                <label>末尾留 <input type="number" id="offlineKeepTail" min="0" max="40" step="1" value="12" title="最后这十几份不提前交 0 分，改成软件自己判，避免网站判定「批改完成」后回评窗口关掉" /> 份用软件判</label>
+              </div>
+              <button class="btn ghost" id="btnOfflineAgents" hidden>复制各路批改指令</button>
+              <div class="more-sep"></div>
+              <label class="more-check" title="复核也拆成多路：几个子代理各判一路，不再一份一份排队">
+                复核通道 <input type="number" id="recheckLanes" min="1" max="8" step="1" value="4" /> 路并行
+              </label>
+            </div>
+          </details>
+          <button class="btn ghost" id="btnHistory" title="查看历次批阅记录，切换会话">历史记录</button>
+          <button class="btn review-all" id="btnReviewAllHeader" title="辅助批阅模式：载入本任务全部记录，逐份查看原卷、红框和评分理由">辅助批阅模式（全部记录）</button>
+          <button class="btn ghost danger" id="btnArchiveHeader" title="归档本任务：成绩只读留存，不能再操作阅卷网站，剩余未核对待办一并清空">归档任务</button>
+          <!-- F178：尾卷老师直判——绕开主控/AI预判/闸门，老师直接看原卷填分 -->
+          <button class="btn ghost" id="btnExportDiag" title="遇到问题（卡住/报错）时点这里，一键把所有诊断打包存到桌面，发给 AI 定位">导出诊断</button>
+          <button class="btn primary main-act" id="btnStart">开始批改</button>
+        </div>
+      </header>
+
+      <!-- F142：API 模式批改时的运行控制条（工作台常驻，不用回第4步找） -->
+      <div class="api-control-bar" id="apiControlBar" hidden>
+        <span class="api-run-dot" id="apiRunDot"></span>
+        <b id="apiRunHead">API 批改运行中</b>
+        <span class="api-run-status" id="apiRunStatus">8 路并发 AI 判分中</span>
+        <button class="btn primary" id="btnDashApiPause">暂停批改</button>
+        <button class="btn danger" id="btnDashApiStop">结束批改</button>
+        <button class="btn" id="btnDashApiStatus">刷新状态</button>
+      </div>
+
+      <!-- 归档后：成绩只读留存，网站操作与待办全部关闭 -->
+      <div class="archive-banner" id="archiveBanner" hidden>
+        <div><b>本任务已归档（只读）</b><div class="archive-desc" id="archiveBannerTxt"></div></div>
+        <div class="head-actions">
+          <button class="btn" id="btnArchiveView">查看归档答卷</button>
+          <button class="btn" id="btnArchiveSimilar" title="按归档会话里已写的教师意见看同类卷（只读）">查看同类卷</button>
+          <button class="btn" id="btnArchiveNew">新建 / 更换任务</button>
+        </div>
+      </div>
+
+      <!-- 卡住了：页面直接给动作，不用老师自己去翻报告 -->
+      <div class="stuck-card" id="stuckCard" hidden>
+        <div class="stuck-head">
+          <b id="stuckTitle">改卷助手没动静了</b>
+          <span class="stuck-age" id="stuckAge"></span>
+        </div>
+        <div class="stuck-desc" id="stuckDesc"></div>
+        <div class="stuck-actions">
+          <button class="btn primary" id="stuckJump">跳到 WorkBuddy</button>
+          <button class="btn" id="stuckFix">复制「修复」</button>
+          <button class="btn ghost" id="stuckReport" hidden>查看排查报告</button>
+        </div>
+        <div class="stuck-hint" id="stuckFixHint">在那个会话里回一句「修复」就行（已经复制，粘上回车即可），不用复制别的。</div>
+      </div>
+
+      <div class="metrics">
+        <div class="metric"><div class="mlabel">总份数</div><div class="mnum" id="mTotal">0</div></div>
+        <div class="metric"><div class="mlabel" id="mDoneLabel">已批改</div><div class="mnum" id="mDone">0</div></div>
+        <div class="metric"><div class="mlabel" id="mTodoLabel">待批改</div><div class="mnum-line"><div class="mnum" id="mTodo">0</div><div class="msub" id="mTodoParts"></div></div></div>
+        <div class="metric"><div class="mlabel" id="mAvgLabel">批改均分</div><div class="mnum good" id="mAvg">—</div></div>
+        <div class="metric"><div class="mlabel">抽检</div><div class="mnum warn" id="mCheck">0</div></div>
+        <div class="metric"><div class="mlabel">难卷</div><div class="mnum danger" id="mHard">0</div></div>
+      </div>
+
+      <!-- 待办一屏：四个数字都在这一行，点哪个就跳到哪，不用去别的页面找 -->
+      <div class="todo-bar" id="todoBar">
+        <span class="todo-lead">待你处理</span>
+        <button class="todo-pill" type="button" data-todo="review" hidden title="抽到的卷攒在这儿，看一份销一份；不拦批改，看到判错的直接改分写意见，同类卷按这句话改">核对 <b id="todoReview">0</b> 份</button>
+        <button class="todo-pill" type="button" data-todo="classify" hidden title="除你已经给过分的卷，其余按得分点分开归类；数字是同类卷的组数，点进去看每个得分点下有哪些写法，改分写意见后同一类的卷按这句话复核">同类卷 <b id="todoClassify">0</b> 组</button>
+        <button class="todo-pill" type="button" data-todo="judge" hidden title="AI 判不了的卷在这里由老师定分；点开逐份看原卷、填分数和理由">判 <b id="todoJudge">0</b> 份</button>
+        <button class="todo-pill" type="button" data-todo="recheck" hidden>复核 <b id="todoRecheck">0</b> 份</button>
+        <!-- 老师 2026-12-03 21:00：看改分入口已删（改在同类卷里看标注），保留节点仅为兼容旧脚本 -->
+        <button class="todo-pill" type="button" data-todo="changed" hidden>看改分 <b id="todoChanged">0</b> 份</button>
+        <button class="todo-pill" type="button" data-todo="sync" hidden>同步 <b id="todoSync">0</b> 份</button>
+        <span class="todo-none" id="todoNone">没有要你动手的，点右边主按钮继续批改就行</span>
+        <span class="todo-offline" id="todoOffline" hidden></span>
+        <span class="todo-skip" id="todoSkipZero" hidden></span>
+      </div>
+
+      <div class="gate-banner" id="gateBanner" hidden>
+        <div class="gate-title" id="gateTitle">试阅抽检池 · 不暂停</div>
+        <div class="gate-desc" id="gateDesc"></div>
+      </div>
+
+      <div class="progress-panel panel">
+        <div class="panel-head progress-head"><h2>批改进度</h2><div class="toolbar"><span class="speed-chip" id="speedChip">阅卷速度 —</span><button class="btn tiny ghost" id="btnStuckReport" hidden title="打开最近一份卡单排查报告">查看排查报告</button><button class="btn tiny" id="btnAuditNow" title="立刻抽一批已批改的卷交老师核对，不影响原有抽检节奏">立即抽检</button><button class="btn tiny" id="btnExport">导出成绩表 CSV</button></div></div>
+        <div class="progress"><div class="progress-bar" id="progressBar"><span class="progress-shine"></span></div></div>
+        <div class="progress-txt"><b id="progressTxt">尚未开始</b><span class="eta-line" id="etaChip" hidden></span></div>
+        <div class="dash-summary">
+          <div><span>科目 / 老师</span><b id="dashWho">—</b></div>
+          <div><span>本次题目</span><b id="dashItems">—</b></div>
+          <div><span>评分方式</span><b id="dashAiMode">—</b></div>
+          <div><span>阅卷网站</span><b id="dashSite">—</b></div>
+          <div><span>抽检强度</span><b id="dashAuditLine">—</b></div>
+        </div>
+      </div>
+
+      <div class="panel review-panel" id="reviewPanel" hidden>
+        <div class="panel-head">
+          <h2>难卷待判 / 待回评</h2>
+          <div class="toolbar"><span class="hint-inline" id="reviewPanelHint">AI 判不了的都列在这里；点开原卷核对后再由你定分，机器不替你改分</span></div>
+        </div>
+        <div class="table-wrap">
+          <table class="grid" id="reviewTable">
+            <thead><tr>
+              <th style="width:42%">原卷</th><th>AI 判断 / 辅助意见</th>
+              <th style="width:56px">AI 分</th><th style="width:68px">教师分</th><th style="width:128px">操作</th>
+            </tr></thead>
+            <tbody id="reviewPendingBody"><tr><td colspan="5" class="empty">暂无难卷</td></tr></tbody>
+          </table>
+        </div>
+        <div class="record-pager" id="reviewPager" hidden>
+          <button class="btn tiny" id="reviewPagePrev">上一页</button>
+          <span id="reviewPageInfo"></span>
+          <button class="btn tiny" id="reviewPageNext">下一页</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>待核对答卷</h2>
+          <div class="toolbar"><span class="hint-inline" id="checkHint">核对完点右上角主按钮，会自动复核并接着批改</span></div>
+        </div>
+        <div class="table-wrap">
+          <table class="grid" id="checkTable">
+            <thead><tr>
+              <th style="width:50%">原卷</th><th>评分理由 / AI 判断</th>
+              <th style="width:56px">AI 分</th><th style="width:68px">教师分</th><th style="width:96px">操作</th>
+            </tr></thead>
+            <tbody id="checkBody"><tr><td colspan="5" class="empty">暂无待核对答卷</td></tr></tbody>
+          </table>
+        </div>
+        <div class="record-pager" id="checkPager" hidden>
+          <button class="btn tiny" id="checkPrev">上一页</button>
+          <span id="checkPageInfo"></span>
+          <button class="btn tiny" id="checkNext">下一页</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 阅卷向导 -->
+    <section class="view" id="view-setup">
+      <header class="vhead"><div><h1>阅卷向导</h1><p class="sub">每次改卷按这五步走，避免漏传材料或改错题目</p></div></header>
+
+      <div class="stepper" id="wizardSteps">
+        <div class="step active" data-step="1"><b>1</b><span>任务与网站</span></div>
+        <div class="step" data-step="2"><b>2</b><span>上传材料</span></div>
+        <div class="step" data-step="3"><b>3</b><span>确认题目</span></div>
+        <div class="step" data-step="4"><b>4</b><span>试阅抽检</span></div>
+        <div class="step" data-step="5"><b>5</b><span>AI 与开始</span></div>
+      </div>
+
+      <!-- 第 1 步 -->
+      <div class="wstep active" id="wstep-1">
+        <div class="panel">
+          <div class="panel-head"><h2>本次任务</h2></div>
+          <div class="form grid2">
+            <div class="row"><label>科目</label><input id="profSubject" placeholder="语文"></div>
+            <div class="row"><label>老师（选填）</label><input id="profTeacher" placeholder="不填也可以"></div>
+            <div class="row"><label>阅卷网址</label><input id="siteUrl" placeholder="https://www.sipd.cn/mark/v6/view/..."></div>
+            <div class="row"><label>总份数（自动识别）</label><input id="totalPapers" type="number" value="0" placeholder="点下方按钮自动读取"></div>
+          </div>
+          <div class="row"><label></label><button class="btn" id="btnReadSite">打开网站并读取题目</button><span class="hint-inline" id="siteReadState"></span></div>
+          <p class="hint">点「打开网站并读取题目」后，软件会自动识别总份数并填好，不用手填；识别不到再手动填。老师本人需在受控窗口登录，软件不保存账号密码。</p>
+        </div>
+      </div>
+
+      <!-- 第 2 步 -->
+      <div class="wstep" id="wstep-2">
+        <div class="panel">
+          <div class="panel-head"><h2>原题</h2></div>
+          <div class="form">
+            <div class="row"><label>上传文件</label><button class="btn" data-pick="original">选择文件…</button><span class="hint-inline">图片 / PDF / Word / 文本</span></div>
+            <div class="chips" id="chipsOriginal"></div>
+            <div class="row"><label>或直接粘贴</label><textarea id="matOriginalText" rows="4" placeholder="原题内容、题干、图片说明…"></textarea></div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>参考答案</h2></div>
+          <div class="form">
+            <div class="row"><label>上传文件</label><button class="btn" data-pick="answer">选择文件…</button><span class="hint-inline">图片 / PDF / Word / 文本</span></div>
+            <div class="chips" id="chipsAnswer"></div>
+            <div class="row"><label>或直接粘贴</label><textarea id="matAnswerText" rows="4" placeholder="参考答案、要点、示例…"></textarea></div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>评分标准</h2></div>
+          <div class="form">
+            <div class="row"><label>上传文件</label><button class="btn" data-pick="rubric">选择文件…</button><span class="hint-inline">图片 / PDF / Word / 文本</span></div>
+            <div class="chips" id="chipsRubric"></div>
+            <div class="row"><label>或粘贴标准</label><textarea id="rubricText" rows="8" placeholder="逐得分点、分值、边界规则。此项优先级最高。"></textarea></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 第 3 步 -->
+      <div class="wstep" id="wstep-3">
+        <div class="panel">
+          <div class="panel-head"><h2>网站分配的题目</h2><div class="toolbar"><button class="btn tiny" id="btnRereadAssignment">重新读取</button><button class="btn tiny" id="btnAddAssignment">手动添加</button></div></div>
+          <p class="hint" style="padding:12px 18px 0">请核对题号、题目和满分是否与实际阅卷任务一致；不一致可直接修改，确认无误后才能进入下一步。</p>
+          <!-- F259：网站有多道题时，先选题再用该题信息（不默认读当前打开的那道） -->
+          <div id="siteTaskPicker" class="site-task-picker" style="padding:10px 18px;display:none">
+            <div class="hint-inline" style="margin-bottom:8px">网站当前有以下阅卷任务，请选择要批改的一道（选中后自动填入题号/满分/进度）：</div>
+            <div id="siteTaskButtons" class="site-task-buttons"></div>
+          </div>
+          <div class="table-wrap">
+            <table class="grid" id="assignmentTable">
+              <thead><tr><th style="width:90px">题号</th><th>题目 / 给分点说明</th><th style="width:90px">满分</th><th style="width:60px"></th></tr></thead>
+              <tbody id="assignmentBody"><tr><td colspan="4" class="empty">请先在第一步读取网站题目，或手动添加</td></tr></tbody>
+            </table>
+          </div>
+          <div class="form">
+            <div class="row"><label></label><label class="checkline"><input type="checkbox" id="assignmentConfirm"> 我已核对题目、满分与本次阅卷任务一致</label></div>
+            <div class="row"><label></label><span class="hint-inline" id="assignmentState"></span></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 第 4 步 -->
+      <div class="wstep" id="wstep-4">
+        <div class="panel">
+          <div class="panel-head"><h2>试阅与抽检</h2></div>
+          <div class="form grid2">
+            <div class="row"><label>试阅份数</label><input id="trialCount" type="number" value="100"></div>
+            <div class="row"><label>试阅后抽检</label><input id="trialSample" type="number" value="20"></div>
+            <div class="row"><label>每多少份抽检</label><input id="auditEvery" type="number" value="50"></div>
+            <div class="row"><label>每次抽检份数</label><input id="auditSample" type="number" value="8"></div>
+            <div class="row"><label>给分步长</label><input id="scoreStep" type="number" step="0.5" value="0.5"></div>
+            <div class="row"><label>满分</label><input id="maxScore" type="number" value="60"></div>
+            <div class="row"><label>低置信度阈值</label><input id="confidenceThreshold" type="number" step="0.05" value="0.7"></div>
+            <div class="row"><label>随机种子</label><input id="randomSeed" type="number" value="42"></div>
+          </div>
+          <p class="hint">试阅结束后抽出的卷攒进「待核对」池，<b>批改不暂停</b>；正式批改按上面比例继续往池里攒。难卷不会单独卡住循环：先暂交 0 分让网站换卷，之后在阅卷网站「回评」里改。</p>
+        </div>
+      </div>
+
+      <!-- 第 5 步 -->
+      <div class="wstep" id="wstep-5">
+        <div class="panel">
+          <div class="panel-head"><h2>AI 评分服务</h2></div>
+          <div class="form">
+            <div class="row"><label>模式</label><select id="aiMode">
+              <option value="wbproxy">WorkBuddy 代理（推荐，免密钥）</option>
+              <option value="own">自带密钥（OpenAI 兼容）</option>
+              <option value="deepseek">DeepSeek（自带密钥·已预填，支持原卷图）</option>
+              <option value="workbuddy">复用 WorkBuddy 已配置模型</option>
+            </select></div>
+            <div id="wbProxyFields">
+              <p class="hint">由 WorkBuddy 直接看原卷评分，老师不用配置任何密钥。准备好后回到 WorkBuddy 回复「开始」即可；软件会自动把每份原卷交给它。</p>
+            </div>
+            <div id="ownFields" hidden>
+              <div class="row"><label>接口地址</label><input id="aiEndpoint" placeholder="https://api.example.com/v1/chat/completions"></div>
+              <div class="row"><label>API 密钥</label><input id="aiKey" type="text" placeholder="sk-..." autocomplete="off"></div>
+              <div class="row"><label>模型名</label><input id="aiModel" placeholder="需支持图片输入"></div>
+              <div class="row"><label></label><button class="btn" id="btnTestAi">测试连接</button></div>
+            </div>
+            <div id="wbFields" hidden>
+              <div class="row"><label>已配置模型</label><select id="wbModels"></select><button class="btn" id="btnReloadWb">重新读取</button></div>
+              <p class="hint">从本机 WorkBuddy 模型配置读取 endpoint/key/model，复用老师自己的密钥，不消耗 WorkBuddy 积分。若显示「未读取到模型」，说明 WorkBuddy 里还没添加模型：请先在 WorkBuddy 设置 → 模型里添加，或改用「自带密钥」模式。</p>
+            </div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>开始前确认</h2></div>
+          <div class="confirm-box" id="startSummary"></div>
+          <div class="row" style="padding:0 18px 16px"><label></label><button class="btn primary" id="btnFinishWizard">确认无误，开始阅卷</button></div>
+        </div>
+      </div>
+
+      <div class="wizard-nav">
+        <button class="btn" id="btnWizardPrev">上一步</button>
+        <span id="wizardNavHint"></span>
+        <button class="btn ghost" id="btnWizardBackWs">返回开始改卷</button>
+        <button class="btn primary" id="btnWizardNext">下一步</button>
+      </div>
+    </section>
+
+    <!-- 评分标准 -->
+    <section class="view" id="view-rubric">
+      <header class="vhead"><div><h1>评分标准</h1><p class="sub">按学科 + 老师分别保存，本次给的标准永远最优先</p></div></header>
+      <div class="panel">
+        <div class="panel-head"><h2>当前学科档案</h2></div>
+        <div class="form">
+          <div class="row"><label>当前档案</label><div class="hint-inline" id="rubricProfileInfo">请在阅卷向导第 1 步填写科目和老师</div></div>
+          <p class="hint">原题、答案、评分标准都在阅卷向导第 2 步上传或粘贴。这里只负责把本科目标准存档，方便下次改卷直接读取。</p>
+          <div class="row"><label></label>
+            <button class="btn" id="btnLoadRubric">读取已存标准到向导</button>
+            <button class="btn primary" id="btnSaveRubric">把向导标准存为本科目标准</button>
+          </div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h2>已保存的学科标准</h2></div>
+        <div id="profileList" class="profile-list"></div>
+      </div>
+    </section>
+
+    <!-- 历史记录 -->
+    <section class="view" id="view-records">
+      <header class="vhead">
+        <div><h1>历史记录</h1><p class="sub">一次任务显示一条记录；先选中一条任务，下面才出现这份任务的答卷列表</p></div>
+        <div class="head-actions">
+          <button class="btn ghost" id="btnHistorySimilar" title="对当前会话按教师意见看同类卷（归档会话只读）">查看同类卷</button>
+          <button class="btn" id="btnHistoryBack">返回工作台</button>
+        </div>
+      </header>
+      <div class="panel">
+        <div class="panel-head"><h2>历次任务（一次任务一条）</h2><span class="hint-inline">点卡片选中它，下面的答卷列表才会出现；「打开」切换任务，「同类卷」看这批卷。再点同一张卡片取消选中</span></div>
+        <div id="sessionList" class="profile-list"></div>
+      </div>
+      <div class="panel" id="historyRecordsPanel" hidden>
+        <div class="panel-head"><h2 id="historyRecordsTitle">这份任务的答卷</h2><span class="hint-inline" id="historyRecordsMeta"></span></div>
+        <div class="table-wrap">
+          <table class="grid" id="recordTable">
+            <thead><tr><th style="width:50%">原卷</th><th>评分理由 / AI 判断</th><th style="width:64px">AI 分</th><th style="width:76px">教师分</th></tr></thead>
+            <tbody id="recordBody"><tr><td colspan="4" class="empty">暂无记录</td></tr></tbody>
+          </table>
+        </div>
+        <div class="record-pager" id="recordPager" hidden>
+          <button class="btn tiny ghost" id="recordPrev" type="button">上一页</button>
+          <span id="recordPageInfo">第 1 / 1 页 · 每页 10 份</span>
+          <button class="btn tiny ghost" id="recordNext" type="button">下一页</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 操作指引 -->
+    <section class="view" id="view-guide">
+      <header class="vhead"><div><h1>操作指引</h1><p class="sub">按这个顺序做，一次改卷不漏项</p></div></header>
+
+      <div class="panel">
+        <div class="panel-head"><h2>一、第一次使用</h2></div>
+        <div class="guide">
+          <ol>
+            <li><b>安装软件</b>：把安装包给 WorkBuddy 说“安装阅卷工作台”，或自己运行 `AI阅卷工作台 Setup 1.0.0.exe`。</li>
+            <li><b>桌面快捷方式</b>：首次启动会自动在桌面创建「开始改卷」。以后双击它即可。</li>
+            <li><b>配置 AI</b>：默认就是「WorkBuddy 代理（免密钥）」，不用填任何东西；首次批改会复制指令，粘贴到 WorkBuddy 一次即可。老师自己有 OpenAI 兼容接口时才选「自带密钥」。</li>
+          </ol>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2>二、每次改卷：五步固定流程</h2></div>
+        <div class="guide">
+          <ol>
+            <li><b>任务与网站</b>：填科目、阅卷网址（老师可不填）；点「打开网站并读取题目」，软件会自动识别总份数，老师本人在受控窗口登录。换网站时改网址后重新读取。</li>
+            <li><b>上传材料</b>：原题、参考答案、评分标准各传一份，也可以直接粘贴文字。评分标准最重要，逐得分点写清分值。</li>
+            <li><b>确认题目</b>：核对软件读到的题号、题目、满分；不对就改，缺题就加。勾选“我已核对”后才能下一步。</li>
+            <li><b>试阅抽检</b>：默认试阅 100 份、抽 20 份；正式批改每 50 份抽 8 份。可按需要改。</li>
+            <li><b>AI 与开始</b>：确认清单无误，点「确认无误，开始阅卷」。</li>
+          </ol>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2>三、批改过程中</h2></div>
+        <div class="guide">
+          <ul>
+            <li><b>试阅抽检</b>：试阅份数跑完后抽一批卷放进「待核对」池，<b>批改不会停</b>，主按钮照旧往下批。点「待核对」逐份看：没问题或教师打分后销一份；看到判得不对的写教师意见，按同类卷批量改。</li>
+            <li><b>周期抽检</b>：正式批改中按设定比例继续往池里攒卷，<b>也不暂停、不抢主按钮</b>；看一份销一份，剩下的攒着。抽检密度在准备向导第 2 步改；批改中途要改，走右上角「⋯ → 调整抽检强度」。</li>
+            <li><b>难卷</b>：AI 看不清或标准覆盖不到时不猜分，先暂交 0 分让网站换下一卷，循环不中断；真实分数由老师在阅卷网站「回评」里改。</li>
+            <li><b>同类卷</b>：核对页写完成教师意见后点「找同类卷」，软件会把同一类问题的卷按相似度列出来。勾选后可「标为待复核」逐份看原卷，或填一个分数「改成这个分并同步回评」——每份都会先改网站回评、成功后才改本地，失败的单独列出。</li>
+            <li><b>卡住了</b>：软件每 30 秒自检一次，一旦发现卡单会自动生成排查报告并在界面给出结论；工作台「查看排查报告」可打开最近一份。</li>
+            <li><b>导出成绩</b>：工作台点「导出成绩表 CSV」，中文不会乱码。</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2>四、配合 WorkBuddy 一次启动</h2></div>
+        <div class="guide">
+          <ol>
+            <li>双击桌面「开始改卷」：软件启动，准备指令自动复制到剪贴板。</li>
+            <li>切到 WorkBuddy，按 <kbd>Ctrl</kbd>+<kbd>V</kbd> 回车一次，让它读材料并写配置。</li>
+            <li>准备完成后，老师直接在 WorkBuddy 回复「开始」；软件后台接管网站并进入批改。</li>
+            <li>软件已开着时，可点工作台的「复制指令给 WorkBuddy」按钮重新复制一次指令。</li>
+          </ol>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2>五、常见问题</h2></div>
+        <div class="guide">
+          <dl>
+            <dt>打不开阅卷网站？</dt>
+            <dd>确认网址完整；在受控窗口里先登录。软件不保存账号密码。</dd>
+            <dt>读不到题目？</dt>
+            <dd>确认页面已进入阅卷任务且题目已展开；也可在第 3 步手动添加题目。</dd>
+            <dt>分数一直不变化？</dt>
+            <dd>查看工作台提示是否停在闸门；闸门放行后才会继续。</dd>
+            <dt>换一套新试卷？</dt>
+            <dd>点工作台「新建 / 更换阅卷任务」，重新走五步；旧会话留在历史记录，不接着改。</dd>
+            <dt>换科目？</dt>
+            <dd>第 1 步改科目（老师选填）；评分标准在「评分标准」页按科目分别保存，可直接读取。</dd>
+            <dt>找不到 WorkBuddy？</dt>
+            <dd>设置环境变量 <code>WORKBUDDY_EXE</code> 指向 WorkBuddy.exe，再点唤醒。</dd>
+          </dl>
+        </div>
+      </div>
+    </section>
+    <!-- 核对答卷：整页布局，左边原卷、右边评分标准+打分 -->
+    <section class="view review-page" id="view-review">
+      <div class="review-head">
+        <div><h1 id="reviewTitle">核对答卷</h1><p class="sub">核对 <b id="reviewIndex">1 / 1</b> · 卷号 <b id="reviewNo"></b> <span class="review-scope" id="reviewScope"></span></p></div>
+        <div class="review-nav">
+          <div class="review-jump">
+            <input type="text" id="reviewJumpInput" placeholder="卷号 / 密号 / 第几份" autocomplete="off">
+            <button class="btn tiny" id="reviewJumpBtn">跳转</button>
+          </div>
+          <button class="btn tiny" id="reviewPrev">← 上一份（回看）</button>
+          <button class="btn tiny" id="reviewNext">下一份 →</button>
+          <button class="btn tiny" id="reviewExit">退出核对</button>
+        </div>
+      </div>
+      <div class="review-case-list" id="reviewCaseList" hidden>
+        <div class="review-case-list-head"><b id="reviewCaseListTitle">难卷清单</b><span id="reviewCaseListCount"></span><span class="hint-inline">点卷号直接跳过去</span></div>
+        <div class="review-case-list-items" id="reviewCaseListItems"></div>
+      </div>
+      <div class="review-body">
+        <div class="review-main">
+          <div class="review-image-wrap">
+            <div class="review-image-tools">
+              <label><input type="checkbox" id="annotateMode"> 在图上标注得分点</label>
+              <label class="anno-score">标签 <input type="number" id="annotationScore" step="0.5" min="0" max="4" value="1"></label>
+              <button class="btn tiny" id="clearAnnotations">清除标注</button>
+              <span class="anno-tip">勾选后拖动鼠标画红框</span>
+            </div>
+            <div class="review-image" id="reviewImageView">
+              <div class="review-image-inner" id="reviewImageInner">
+                <img id="reviewImg" alt="原卷">
+                <div class="annotation-layer" id="annotationLayer"></div>
+              </div>
+            </div>
+          </div>
+          <section class="review-rubric collapsed" id="reviewRubric">
+            <div class="review-rubric-title" id="reviewRubricToggle" title="点击展开/收起评分标准">评分标准（核对依据）<span id="reviewRubricMeta"></span><span class="rubric-toggle-hint" id="rubricToggleHint">▸ 展开</span></div>
+            <div class="review-rubric-body" id="reviewRubricText"></div>
+          </section>
+        </div>
+        <aside class="review-side">
+          <div class="review-meta">
+            <div>AI 分：<b id="reviewAi">—</b></div>
+            <div id="archiveScoreLine" hidden>教师分：<b id="archiveScoreVal">—</b></div>
+            <div>判断理由：<span id="reviewReason"></span></div>
+            <div class="review-status" id="reviewStatus"></div>
+            <div class="review-batch3-status" id="batch3AiStatus" hidden>第三批 AI 接管：<b id="batch3AiState">等待接管</b></div>
+          </div>
+          <div class="review-ai-opinion" id="reviewAiOpinion" hidden>
+            <div class="review-ai-opinion-head"><b>AI 辅助意见（难卷）</b><button class="btn tiny" id="btnGenHardOpinion">生成意见</button></div>
+            <div class="review-ai-opinion-text" id="reviewAiOpinionText"></div>
+          </div>
+          <div class="review-ops">
+            <button class="btn primary" id="reviewOk">没问题</button>
+            <div class="review-score-box">
+              <label for="reviewScore" id="reviewScoreLabel">教师打分</label>
+              <input type="number" id="reviewScore" step="0.5" placeholder="输入分数">
+              <button class="btn" id="reviewScoreOk">按此分通过</button>
+            </div>
+            <button class="btn tiny ghost" id="btnFindSimilar" title="按这份卷的教师意见，把同类问题的卷找出来，可以批量标复核或统一改分">找同类卷</button>
+          </div>
+          <div class="review-comment-box">
+            <label for="teacherComment">判断依据 / 教师批改意见</label>
+            <textarea id="teacherComment" rows="3" placeholder="写给后续评分参考：这份为什么给/不给分。提交后会自动清空，下面留记录"></textarea>
+          </div>
+          <div class="review-log" id="reviewCommentLog" hidden></div>
+          <div class="review-tip" id="reviewTip">没问题的卷不用改，点「没问题」确认；有问题或要改分数，填教师分走网站回评。提交后意见进下面的记录，填错了点「撤销」会把分数一起改回提交前并同步到网站。同一条意见涉及多份卷时，点「找同类卷」把这些卷一次找出来批量改分。选完自动切下一份，随时可回看重改。</div>
+        </aside>
+      </div>
+    </section>
+    <!-- 同类卷：布局和核对页一致，左边原卷+评分标准，右边候选卷与批量操作 -->
+    <section class="view review-page" id="view-similar">
+      <div class="review-head">
+        <div>
+          <h1>同类卷</h1>
+          <p class="sub">种子 <b id="simSeedNo">—</b> <span class="review-scope" id="simSeedText"></span></p>
+          <div id="simSeedEdit" hidden></div>
+        </div>
+        <div class="review-nav">
+          <button class="btn tiny" id="simEditOpinion" title="改这条批阅意见；改完会按新说法重算同类卷">改这条意见</button>
+          <button class="btn tiny" id="simUseChecked" title="用勾选的第一份卷当新的种子，继续找它的同类">换种子为选中首份</button>
+          <button class="btn tiny" id="simExit">退出同类卷</button>
+        </div>
+      </div>
+      <div class="review-body">
+        <div class="review-main">
+          <div class="review-image-wrap">
+            <div class="sim-current">
+              <div class="sim-current-top">
+                <span class="sim-current-big" id="simCurBig">—</span>
+                <b id="simCurNo">—</b>
+                <span class="sim-current-score" id="simCurScore"></span>
+                <span class="sim-current-tag" id="simCurTag"></span>
+                <span class="sim-current-boxes" id="simCurBoxes"></span>
+                <span class="sim-step">
+                  <button class="btn tiny ghost" id="simPrev" title="上一份">‹ 上一份</button>
+                  <button class="btn tiny ghost" id="simNext" title="下一份">下一份 ›</button>
+                </span>
+              </div>
+              <div class="sim-current-why" id="simCurWhy"></div>
+              <div class="sim-current-reason" id="simCurReason">—</div>
+              <div class="sim-current-opinion" id="simCurOpinion"></div>
+            </div>
+            <div class="review-image" id="simImageView">
+              <div class="review-image-inner" id="simImageInner">
+                <img id="simImg" alt="原卷">
+                <div class="annotation-layer" id="simAnnotationLayer"></div>
+              </div>
+            </div>
+          </div>
+          <section class="review-rubric" id="simRubric">
+            <div class="review-rubric-title">评分标准（判断同类的依据）<span id="simRubricMeta"></span></div>
+            <div class="review-rubric-body" id="simRubricText"></div>
+          </section>
+        </div>
+        <aside class="review-side">
+          <div class="review-meta sim-summary">
+            <div class="sim-summary-line">疑似同类 <b id="simCount">0</b> 份<span class="hint-inline" id="simBandHint"></span></div>
+            <div class="sim-chips" id="simChips"></div>
+            <div class="sim-point-line" id="simPointStat" hidden></div>
+            <div class="sim-recheck" id="simRecheck">
+              <div class="sim-recheck-line" id="simRecheckStat">AI 复核：还没有开始</div>
+              <div class="sim-recheck-ops">
+                <button class="btn tiny ghost" id="simSpawnAgent" title="复制复核总控指令；粘到当前这个 WorkBuddy 会话里发出去，它会一条消息并行起各路复核子代理（不用开多个对话）">复制复核指令</button>
+                <button class="btn tiny primary" id="simAiRecheck">AI 先复核</button>
+                <button class="btn tiny ghost" id="simAiStop" hidden>停止</button>
+                <button class="btn tiny ghost" id="simRelearn" hidden>按新判例重判</button>
+                <button class="btn tiny ghost danger" id="simBatchAbandon" hidden title="上一批复核卡住了（子代理没接上）：作废它，重新开一批">作废这批、重新开始</button>
+                <!-- 老师 2026-12-03 21:00：逐份看改分/同步回评入口已删，改在同类卷标注里看 -->
+                <button class="btn tiny ghost" id="simViewChanged" hidden>逐份看改分</button>
+                <button class="btn tiny ghost" id="simSyncSite" hidden>同步回评</button>
+              </div>
+              <label class="checkline sim-zero-opt" id="simIncludeZeroWrap" hidden><input type="checkbox" id="simIncludeZero"> 连「本来就 0 分」的也送去复核</label>
+              <div class="sim-recheck-tip" id="simRecheckTip" hidden></div>
+            </div>
+            <div class="sim-criteria" id="simCriteria"></div>
+          </div>
+          <details class="sim-groups-wrap" id="simGroupsWrap">
+            <summary>问题类别 <span id="simGroupSummary">—</span></summary>
+            <div id="simGroups" class="similar-group-list"></div>
+          </details>
+          <div class="similar-block sim-cand-block">
+            <div class="similar-block-title">候选卷
+              <label class="checkline" style="margin-left:auto;font-size:12px"><input type="checkbox" id="simAll"> 全选</label>
+            </div>
+            <div id="simList" class="sim-list"></div>
+            <button class="btn tiny ghost sim-more" id="simMore" hidden>显示全部</button>
+          </div>
+          <div class="similar-actions">
+            <span class="hint-inline" id="similarCount">已选 0 份</span>
+            <button class="btn tiny" id="simMark">标为待复核</button>
+            <input type="number" id="simScore" step="0.5" placeholder="改成几分">
+            <button class="btn tiny primary" id="simApply">改成这个分并同步回评</button>
+          </div>
+          <div class="review-tip" id="simTip">点卷号先看原卷；勾选后可「标为待复核」或「改成这个分并同步回评」。</div>
+        </aside>
+      </div>
+    </section>
+  </main>
+</div>
+<div class="start-picker" id="startPicker" hidden>
+  <div class="start-picker-box">
+    <button class="start-picker-close" id="btnCloseStartPicker" title="关闭，直接进入工作台" aria-label="关闭，直接进入工作台">×</button>
+    <div class="ws-brand-mark big">卷</div>
+    <h1>AI阅卷工作台</h1>
+    <p class="sub">检测到上次未完成的任务，你想怎么做？</p>
+    <div class="start-task-info" id="startTaskInfo">上次任务</div>
+    <div class="start-picker-actions">
+      <button class="btn primary big" id="btnContinueTask">继续上次任务</button>
+      <button class="btn big" id="btnFreshTask">新建改卷任务</button>
+    </div>
+    <p class="hint">也可以点右上角 × 直接进工作台，不改动任务状态；旧任务仍可在历史记录里查看。</p>
+  </div>
+</div>
+<div class="lightbox" id="lightbox" hidden>
+  <div class="lightbox-box">
+    <div class="lightbox-head"><span id="lightboxTitle">原卷</span><button class="btn tiny" id="lightboxClose">关闭</button></div>
+    <img id="lightboxImg" alt="原卷">
+  </div>
+</div>
+<div class="batch-view" id="batchView" hidden>
+  <div class="batch-box">
+    <div class="batch-head">
+      <span>本轮原卷 · 共 <b id="batchCount">0</b> 份</span>
+      <button class="btn tiny" id="batchClose">关闭</button>
+    </div>
+    <div class="batch-grid" id="batchGrid"></div>
+    <div class="batch-foot">
+      <span>看完后点右侧按钮，本轮所有答卷即可核对或改分</span>
+      <button class="btn" id="batchDone">已看完，回到核对表</button>
+    </div>
+  </div>
+</div>
+<!-- 未给分的卷按答案归类（全局） -->
+<div class="batch-view" id="classifyView" hidden>
+  <div class="batch-box">
+    <div class="batch-head">
+      <span>同类卷 · 按得分点分组 · 已批改 <b id="classifyCount">0</b> 份 / <b id="classifyGroups">0</b> 组</span>
+      <button class="btn tiny" id="classifyClose">关闭</button>
+    </div>
+    <div class="changed-bar" id="classifyBar">
+      <span>除你已经给过分的卷，全部按学生答案归类（0 分卷也按答案归，不单独撇开）。点某一组「抽一份看」：改分并写下批改意见，同一类的卷会按这句话去复核；不同类的 0 分卷不参与复核。</span>
+      <span id="classifyUncovered" class="classify-uncovered" hidden></span>
+    </div>
+    <div class="batch-grid changed-grid" id="classifyGrid"></div>
+    <div class="batch-foot"><span id="classifyFoot">这一栏只做分类，不改任何分数。</span></div>
+  </div>
+</div>
+<!-- AI 改分清单：老师随时点开逐份看一眼，不看也能继续同步（只提供入口，不强制） -->
+<div class="batch-view" id="changedView" hidden>
+  <div class="batch-box">
+    <div class="batch-head">
+      <span>AI 按判例改过分 · 共 <b id="changedCount">0</b> 份<span class="changed-sub" id="changedSub"></span></span>
+      <span class="changed-tabs" id="changedTabs">
+        <button class="btn tiny" type="button" data-mode="changed">待看改分</button>
+        <button class="btn tiny ghost" type="button" data-mode="rejected" id="changedTabRejected" hidden>已退回 0 份</button>
+      </span>
+      <button class="btn tiny" id="changedClose">关闭</button>
+    </div>
+    <div class="changed-bar" id="changedBar">
+      <span>点任意一份放大看红框和理由；觉得不对就点卡片底部的「退回 AI 原分」，AI 改的分不会自己变成老师分。</span>
+    </div>
+    <div class="batch-grid changed-grid" id="changedGrid"></div>
+    <div class="batch-foot">
+      <span id="changedFoot">这一步是给你抽看的，不是必须走完；直接同步也不会漏份数。</span>
+      <button class="btn" id="changedDone">看完了，关掉</button>
+    </div>
+  </div>
+</div>
+<!-- 调整抽检强度：就地弹一个小面板，绝不离开当前页面（离开会把正在跑的同步/批改打断） -->
+<div class="mini-modal" id="offlineAgentsView" hidden>
+  <div class="mini-box">
+    <div class="mini-head"><b>启动各路批改子代理</b><button class="btn tiny" id="offlineAgentsClose">关闭</button></div>
+    <div class="mini-body">
+      <div class="mini-hint">每一路都要在 WorkBuddy 里开一个新会话，粘一次对应那一路的指令。各路互不干扰，判完会自动接下一批。</div>
+      <div class="eta-line eta-line-mini" id="offlineEta" hidden></div>
+      <div class="offline-lane-list" id="offlineLaneList"></div>
+      <div class="mini-note">先把「离线并行批改」打开，再启动子代理；子代理没就位时软件只会过卷、不会判分，网站上会一直挂着 0 分。</div>
+    </div>
+  </div>
+</div>
+
+<!-- F173：网站异常记录（tinyint溢出等），从「⋯」进入 -->
+<div class="mini-modal" id="siteExceptionView" hidden>
+  <div class="mini-box">
+    <div class="mini-head"><b>网站异常记录</b><button class="btn tiny" id="siteExceptionClose">关闭</button></div>
+    <div class="mini-body">
+      <div class="mini-note">这里记录阅卷网站返回的错误提示（如 tinyint 溢出）。错误显示已自动隐藏、不影响正常改卷；但若有分数因此没写进网站，收尾时请核对这些时间点的卷。</div>
+      <div id="siteExceptionList" class="exception-list" style="max-height:50vh;overflow:auto;margin-top:10px"></div>
+    </div>
+  </div>
+</div>
+
+<div class="mini-modal" id="auditLevelView" hidden>
+  <div class="mini-box">
+    <div class="mini-head"><b>调整抽检强度</b><button class="btn tiny" id="auditLevelClose">关闭</button></div>
+    <div class="mini-body">
+      <div class="ws-audit-opts" id="auditLevelOpts">
+        <button type="button" class="ws-audit-opt" data-level="strict">严格</button>
+        <button type="button" class="ws-audit-opt" data-level="normal">标准</button>
+        <button type="button" class="ws-audit-opt" data-level="loose">宽松</button>
+        <button type="button" class="ws-audit-opt" data-level="once">只在开头看一次</button>
+        <button type="button" class="ws-audit-opt" data-level="custom" hidden>自定义</button>
+      </div>
+      <div class="mini-hint" id="auditLevelHint"></div>
+      <div class="mini-note">选完立刻生效，不影响正在跑的批改和同步；不用回第一步重新开始。</div>
+    </div>
+  </div>
+</div>
+<!-- 归档确认：归档会冻结成绩并清掉待办，必须让老师明确点一次「确认归档」 -->
+<div class="mini-modal" id="archiveConfirmView" hidden>
+  <div class="mini-box archive-confirm-box">
+    <div class="mini-head"><b>确认归档本任务？</b><button class="btn tiny" id="archiveConfirmClose">取消</button></div>
+    <div class="mini-body">
+      <div class="archive-confirm-warn" id="archiveConfirmText"></div>
+      <div class="mini-note">归档后成绩与原卷只读留存，阅卷网站操作、改分、回评、同步和继续批改全部关闭；这一步不能撤销。</div>
+      <div class="archive-confirm-actions">
+        <button class="btn" id="archiveConfirmCancel">取消</button>
+        <button class="btn danger" id="archiveConfirmYes">确认归档</button>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="mini-modal" id="resumeConfirmView" hidden>
+  <div class="mini-box archive-confirm-box">
+    <div class="mini-head"><b>网站新增了阅卷任务</b><button class="btn tiny" id="resumeConfirmClose">取消</button></div>
+    <div class="mini-body">
+      <div class="archive-confirm-warn" id="resumeConfirmText"></div>
+      <div class="mini-note">当前任务已完成。继续会自动打开新建任务向导，按网站最新分发量开始；本次任务的成绩保留在历史记录里。</div>
+      <div class="archive-confirm-actions">
+        <button class="btn" id="resumeConfirmCancel">取消</button>
+        <button class="btn primary" id="resumeConfirmYes">继续批改</button>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

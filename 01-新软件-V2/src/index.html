@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>阅卷工作台 V2 · 11环节流水线</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui,"Microsoft YaHei",sans-serif; font-size:14px; color:#1f2937; background:#f3f4f6; }
+  .layout { display:flex; height:100vh; }
+  .side { width:220px; background:#111827; color:#d1d5db; padding:16px 0; overflow-y:auto; flex-shrink:0; }
+  .side h1 { font-size:15px; color:#fff; padding:0 18px 14px; margin:0; border-bottom:1px solid #374151; }
+  .step { padding:10px 18px; cursor:pointer; display:flex; gap:10px; align-items:center; border-left:3px solid transparent; }
+  .step:hover { background:#1f2937; }
+  .step.active { background:#1e3a5f; border-left-color:#3b82f6; color:#fff; }
+  .step .n { width:22px; height:22px; border-radius:50%; background:#374151; color:#9ca3af; display:flex; align-items:center; justify-content:center; font-size:12px; flex-shrink:0; }
+  .step.done .n { background:#059669; color:#fff; }
+  .step.active .n { background:#3b82f6; color:#fff; }
+  .main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  .head { background:#fff; padding:14px 22px; border-bottom:1px solid #e5e7eb; display:flex; align-items:center; gap:16px; }
+  .head h2 { margin:0; font-size:17px; }
+  .head .badge { background:#eff6ff; color:#1d4ed8; padding:4px 10px; border-radius:12px; font-size:12px; }
+  .content { flex:1; overflow-y:auto; padding:22px; }
+  .panel { background:#fff; border:1px solid #e5e7eb; border-radius:10px; padding:20px; max-width:900px; }
+  .panel h3 { margin:0 0 14px; font-size:16px; }
+  .row { display:flex; gap:12px; align-items:center; margin:10px 0; flex-wrap:wrap; }
+  label { font-size:13px; color:#4b5563; min-width:70px; }
+  input, select { padding:8px 10px; border:1px solid #d1d5db; border-radius:6px; font-size:13px; }
+  input[type=text], input[type=password], input[type=number] { min-width:220px; }
+  button { padding:9px 16px; border:0; border-radius:6px; background:#2563eb; color:#fff; cursor:pointer; font-size:13px; }
+  button:hover { background:#1d4ed8; }
+  button.ghost { background:#e5e7eb; color:#374151; }
+  button:disabled { background:#9ca3af; cursor:not-allowed; }
+  .hint { color:#6b7280; font-size:12px; line-height:1.7; background:#f9fafb; padding:10px 12px; border-radius:6px; margin:10px 0; }
+  .stats { display:flex; gap:12px; flex-wrap:wrap; margin:14px 0; }
+  .stat { background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:10px 16px; min-width:100px; }
+  .stat b { display:block; font-size:22px; color:#0f172a; }
+  .stat span { font-size:12px; color:#64748b; }
+  table { border-collapse:collapse; width:100%; font-size:12px; }
+  th,td { border:1px solid #e5e7eb; padding:6px 8px; text-align:left; }
+  th { background:#f8fafc; }
+  .task-card { border:1px solid #e5e7eb; border-radius:8px; padding:12px; margin:8px 0; cursor:pointer; }
+  .task-card:hover { border-color:#3b82f6; background:#f8fafc; }
+  .task-card.sel { border-color:#3b82f6; background:#eff6ff; }
+  .task-card b { font-size:15px; }
+  /* 上传区（照搬旧软件：两列虚线拖拽区 + chips + 粘贴框） */
+  .ws-upload-grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; max-width:900px; margin:0 0 12px; text-align:left; }
+  .ws-upload-col { min-width:0; }
+  .ws-upload-title { display:flex; align-items:baseline; gap:8px; margin:0 0 8px 2px; font-size:14px; }
+  .ws-upload-title b { color:#1f2937; }
+  .ws-upload-title span { font-size:12px; color:#9aa0a8; }
+  .ws-drop { border:2px dashed #c8cdd4; border-radius:10px; padding:26px 18px; min-height:120px; text-align:center; cursor:pointer; transition:.15s; background:#fcfcfd; display:flex; flex-direction:column; justify-content:center; }
+  .ws-drop:hover, .ws-drop.over { border-color:#2f6fed; background:#f2f7ff; }
+  .ws-drop-main { font-size:14px; font-weight:600; color:#374151; }
+  .ws-drop-sub { margin-top:6px; font-size:11px; color:#8b9098; }
+  .ws-chips { margin-top:8px; display:flex; flex-wrap:wrap; gap:6px; }
+  .ws-chip { background:#eff6ff; color:#1d4ed8; border-radius:12px; padding:3px 10px; font-size:11px; }
+  .ws-paste { margin-top:10px; min-height:40px; max-height:90px; overflow:auto; padding:8px 10px; border:1px solid #e2e5e9; border-radius:6px; font-size:12px; color:#374151; outline:none; }
+  .ws-paste:empty:before { content:attr(data-placeholder); color:#a8adb5; }
+  .log { background:#0f172a; color:#a5f3fc; font-family:Consolas,monospace; font-size:11px; padding:12px; border-radius:6px; max-height:200px; overflow-y:auto; white-space:pre-wrap; margin-top:12px; }
+  .msg { padding:10px 12px; border-radius:6px; margin:10px 0; }
+  .msg.ok { background:#ecfdf5; color:#065f46; }
+  .msg.err { background:#fef2f2; color:#991b1b; }
+</style>
+</head>
+<body>
+<div class="layout">
+  <div class="side">
+    <h1>阅卷工作台 V2</h1>
+    <div id="steps"></div>
+  </div>
+  <div class="main">
+    <div class="head"><h2 id="stepTitle">环节</h2><span class="badge" id="taskBadge">未选任务</span></div>
+    <div class="content"><div class="panel" id="panel"></div></div>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

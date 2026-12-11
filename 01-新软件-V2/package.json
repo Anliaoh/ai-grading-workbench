@@ -1,0 +1,6 @@
+{
+  "name": "ai-grading-workbench-v2",
+  "version": "1.0.0",
+  "description": "阅卷工作台新版 - 11环节流水线，成绩表为中枢",
+  "main": "main.js"
+}

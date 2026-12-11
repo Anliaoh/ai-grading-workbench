@@ -1,0 +1,11930 @@
+const $ = id => document.getElementById(id);
+
+// 0 分占位不是真分，界面一律显示反斜杠，别让老师误以为这份真的判了 0 分。
+const PLACEHOLDER_MARK = '\\';
+function isPlaceholderScore(r) {
+  if (!r) return false;
+  if (r.offlinePlaceholder === true) return true;
+  if (!r.offlineState || r.offlineState === 'rescored') return false;
+  return r.score == null || Number(r.score) === 0;
+}
+
+let cfg = {};
+// F262（老师 23:31「已批改和网页不符」）：新建/切换任务后，第一次读到网站已阅量必须强制接受
+// （换题了数字会变小，如24题826→25题3），否则被 F195 暴跌保护挡住、一直显示旧的826。
+// 之后恢复正常暴跌保护（防网站偶发读错导致进度暴跌）。
+let allowNextSiteRead = false;
+// F259：从网站任务列表读到的所有题目 + 老师选中的那道（选中后才用它的信息建任务）
+let siteTasks = [];
+let selectedTaskIdx = -1;
+// F259：点开始阅卷统一带老师在第三步选中的题号（cfg.selectedTaskNo），按题号进对应题。
+// 没选（老任务/单题）就不传，退回点第一个，保证兼容。
+function siteClickTaskForCurrent() {
+  const no = String((cfg && cfg.selectedTaskNo)
+    || (currentSession && currentSession.config && currentSession.config.selectedTaskNo) || '');
+  return window.api.siteClickTask(no);
+}
+// F255（老师 2026-12-09 22:46 截图「本次记录0却显示已批改826」）：
+// 新建任务向导期间，真站任务页显示的已阅量是上一任务/账号累计量，不是新任务进度——
+// 绝不采纳它当 siteReadCount，否则新任务一开始就显示已批改826/826。
+let newTaskWizard = false;
+let appIsTest = false; // 只有测试版才钉份数；老师版份数跟网站走
+let wbModels = [];
+let currentSession = null;
+let currentView = null;
+let running = false;
+// F132 API 判分模块（v408 集成，老师 2026-12-07 23:40 定「两个独立按钮」）：
+// apiAutoMode 只用来启用内置判分 worker 和暂停/结束按钮，不短路任何引擎/闸门判断。
+// WB 主按钮仍走 WorkBuddy 子代理；第4步「用 API 开始批改」走内置 8 路 AI。
+let apiAutoMode = false;
+let apiAutoPaused = false;
+let apiAutoStop = false;
+// F135：DeepSeek 预设（2026-12-07 查官方文档）——唯一支持原卷图片的模型是 deepseek-flash；
+// 老 deepseek-chat 已停用、deepseek-v4-pro 不支持图片，都不能用于阅卷判分。
+const DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/chat/completions';
+const DEEPSEEK_MODEL = 'deepseek-flash';
+const isKeyedMode = (m) => m === 'own' || m === 'deepseek';   // 两种都要填密钥的模式
+const apiModeNow = () => !!(cfg && cfg.aiMode && cfg.aiMode !== 'wbproxy');   // F143：当前是否 API 模式（全程不需 WB）
+// 同步回评进行中：同一批不能在走的时候被再点一次，否则同一份会被反复改到网站
+let syncing = false;
+let toastTimer = null;
+let wizardStep = 1;
+let wsStep = 1;
+let viewedItems = new Set();
+let viewedGateKey = '';
+
+// 闸门只有一种会拦批改：难卷（AI 判不了、还得老师定分）。
+// 抽检（试阅抽 / 每 200 份抽 / 手动抽）一律是「攒着」的待核对池，不打断批改——2026-11-29 老师定的口径 A。
+function gateBlocking() {
+  return !!(currentView && currentView.gate && currentView.gate.blocking !== false);
+}
+// 待核对池里还没看的份数（只提示，不拦）
+function pendingAudit() {
+  return Number((currentView && currentView.pendingAudit) || 0);
+}
+
+// WorkBuddy 评分会话没打开时绝不能自动开批改循环。
+// 以前「继续上次任务 → 接管网站 → startGrading()」会直接过卷，网站收到一堆 0 分占位，
+// 可是 WorkBuddy 那边根本没有评分会话，真分永远不会回来。评分代理每轮写 hello.json，
+// 90 秒内有心跳才算会话就绪；没有就只进工作台，等老师打开会话后再点主按钮。
+// 离线 8 路也一样：老师要的是「点继续批改 → 新建会话 → 会话内派生 8 个子代理」，
+// 那个新会话的总控会写 wbproxy/hello.json。子代理只刷 pK/heartbeat.json，不能拿通道心跳
+// 冒充会话心跳，否则旧会话死了还会自动过卷。
+async function gradeAgentStatus(mode) {
+  const m = mode || (cfg && cfg.aiMode) || 'own';
+  if (m !== 'wbproxy') return { ready: true, skipped: true };
+  try {
+    const r = window.api && window.api.gradeAgentState ? await window.api.gradeAgentState() : null;
+    // F115：软件判活（noAgents=有路但全停）是权威——就算 hello.json 被 daemon 兜底刷成新鲜，
+    // 只要 8 路子代理全停就算会话不可用，主按钮要变"复制指令（唤醒新会话）"让老师重开会话。
+    if (r && r.noAgents) return { ready: false, info: r, reason: '所有子代理已停（没有在干活的 agent）' };
+    if (r && r.alive) return { ready: true, info: r };
+    const age = r && r.ageSec != null ? `${r.ageSec} 秒前` : (r && r.exists ? '时间无效' : '未写入');
+    return { ready: false, info: r, reason: `WorkBuddy 评分会话心跳${age}` };
+  } catch (e) {
+    return { ready: false, reason: '读不到 WorkBuddy 评分会话心跳' };
+  }
+}
+
+// 500 份演练踩到的死局：评分会话在 01:41 停了心跳，8 路子代理也陆续退出，
+// 16 份 sent 顶满缓冲，主按钮还写着「继续批改」，老师点下去每轮都被弹回。
+// 这里缓存主按钮专用的判断：评分会话心跳断 >2 分钟 + 在判缓冲顶满，就把主按钮改成「重开 WorkBuddy」。
+let lastAgentHealthAt = 0;
+let gradeSessionDown = null;
+async function checkGradeSessionDown(force) {
+  const now = Date.now();
+  if (!force && now - lastAgentHealthAt < 5000) return gradeSessionDown;
+  lastAgentHealthAt = now;
+  const v = currentView || {};
+  const off = v.offline || {};
+  // F102（2026-12-07 20:00）：尾卷暂停期这一轮会话已收工，老师要主按钮先变"唤醒"（重开WB）、
+  // 唤醒后新会话把新判例同类卷改好+预判尾卷，主按钮才变"核对"。所以尾卷期即使 running=true
+  // 也不能跳过会话心跳检查（原来这里 running 直接 return → 跳过核对页，会话死了没人叫醒）。
+  const inTailPause = atTailPause();
+  if (!offlineOn() || v.archived || v.phase === 'done' || (running && !inTailPause)) { gradeSessionDown = null; return null; }
+  const inflight = Number(off.sent || 0) + Number(off.graded || 0);
+  const lanes = Math.max(8, Number(off.lanes) || offlineLanesN());
+  // 在判池 = 路数 × 4（8 路 = 32）。老师 02:04 的空转判据是「在判池恒 32、判完 ≤5 秒补一份」，
+  // 旧值 ×2 只有 16，8 路一平均每路才 2 份，补货一断就等下一轮 poll。
+  const bufferTarget = Math.max(4, lanes * 4);
+  // 老师 2026-12-02 12:23：缓冲没顶满也要查会话——只要有复核/待判待办，就靠 WB 会话干，
+  // 会话断了那些活做不了。旧逻辑 inflight<bufferTarget 直接 return，导致"会话断了却被
+  // 复核待办挡着、主按钮只复制复核指令却没会话可粘"的死锁。
+  const hasPendingWork = Number(v.recheckTodo || 0) > 0
+    || Number(v.pendingJudgeBlocking || 0) > 0
+    || Number(v.feedbackPending || 0) > 0
+    // F112（2026-12-07 20:56）：中断态判据补充——有在判未回写的卷（off.sent）也必须
+    // 有 WB 会话（子代理判卷、老师定分都靠会话）。原判据只算复核/待判待办，缓冲空时直接判"不需要会话"
+    // → 主按钮显示"抽检25份"而不是唤醒，老师点进去却没会话可用。
+    // 注意：不能把"抽检待核对"算进来——抽检池一直攒着，会让正常批改期也一直显示唤醒。
+    || Number(off.sent || 0) > 0;
+  if (!inTailPause && inflight < bufferTarget && !hasPendingWork) { gradeSessionDown = null; return null; }
+  const st = await gradeAgentStatus();
+  const rawAge = st.info && st.info.ageSec;
+  const age = rawAge == null || rawAge === '' ? NaN : Number(rawAge);
+  if (st.ready) { gradeSessionDown = null; return null; }
+  // 点过恢复按钮后旧 hello.json 会被清掉：此时不是「没卡住」，而是「等老师在新会话回复开始」。
+  // 缓冲仍顶满时按钮必须继续停在掉线/等待开始状态，不能回退成「继续批改」让老师空点。
+  if (!Number.isFinite(age)) {
+    gradeSessionDown = { ageSec: null, inflight, bufferTarget, waitingStart: true };
+    return gradeSessionDown;
+  }
+  if (age < 120) { gradeSessionDown = null; return null; }
+  gradeSessionDown = { ageSec: Math.round(age), inflight, bufferTarget };
+  return gradeSessionDown;
+}
+
+// 同类卷分类子代理发现「同一写法同一得分点却不同分」时，会看图复核并写 recheck.jsonl。
+// 这里把结论按普通复核的同一套规则落库：changed 只标待同步，绝不直接回评网站。
+let lastClassifyRecheckAt = 0;
+async function pollClassifyRecheck(force) {
+  if (!offlineOn() || !window.api.classifyRecheckPoll) return;
+  const v = currentView || {};
+  if (v.archived || v.phase === 'done') return;
+  const now = Date.now();
+  if (!force && now - lastClassifyRecheckAt < 5000) return;
+  lastClassifyRecheckAt = now;
+  let r;
+  try { r = await window.api.classifyRecheckPoll(); } catch (e) { return; }
+  if (!r || !r.ok || !Array.isArray(r.rows) || !r.rows.length) return;
+  let applied = 0, undecided = 0;
+  for (const row of r.rows) {
+    for (const it of (Array.isArray(row.items) ? row.items : [])) {
+      const no = String((it && it.no) || '');
+      const state = String((it && it.state) || '');
+      if (!no || !['same', 'changed', 'undecided'].includes(state)) continue;
+      try {
+        const a = await window.api.sessionRecheckApply({
+          no, state, score: it.score,
+          why: String(it.why || row.why || '同类卷矛盾复核'),
+          doubt: String(it.doubt || ''),
+          force: false,
+          // 走主回评队列批量写回，不开单独同步窗口，避免拖慢 1000 份演练
+          classifyRecheck: true
+        });
+        if (a && a.ok) { applied++; if (state === 'undecided') undecided++; }
+      } catch (e) {}
+    }
+    try { await window.api.classifyRecheckDone({ key: row.key }); } catch (e) {}
+  }
+  if (applied) {
+    await refreshSession();
+    toast(`同类卷子代理发现同写法不同分，已复核 ${applied} 份${undecided ? `（${undecided} 份交你定分）` : ''}；改分的还要点同步回评`, true);
+  }
+}
+
+// 老师点主按钮时允许等一会儿：软件先复制代理指令并拉起 WorkBuddy，
+// 老师回「开始」后心跳会落盘，这里接住后自动开跑；超时就停在工作台，不投 task.json。
+async function waitForGradeAgent(mode, maxMs = 120000) {
+  const first = await gradeAgentStatus(mode);
+  if (first.ready) return first;
+  const until = Date.now() + maxMs;
+  while (Date.now() < until) {
+    await sleep(1000);
+    const st = await gradeAgentStatus(mode);
+    if (st.ready) return st;
+  }
+  return { ready: false, reason: `等了 ${Math.round(maxMs / 1000)} 秒还是没有有效心跳` };
+}
+
+const MATERIAL_LABELS = { all: '本次材料', original: '原题', answer: '参考答案', rubric: '评分标准' };
+const WS_STEP_LABELS = ['', '登录账号', '确认信息', '上传材料', '开始阅卷'];
+
+// 正式版把自己的四步/工作台进度写到本机；测试版只读镜像，不回写正式数据
+async function reportLiveProgress(patch = {}) {
+  if (!window.api || !window.api.reportLiveProgress) return;
+  const dash = $('view-dashboard');
+  const inDashboard = !!(dash && dash.classList.contains('active'));
+  try {
+    await window.api.reportLiveProgress({
+      // 工作台不是「第 1 步登录账号」；给外部观察者明确标成工作台/批改阶段
+      step: inDashboard ? 4 : wsStep,
+      stepLabel: inDashboard ? ((currentView && currentView.phaseLabel) || '阅卷工作台') : (WS_STEP_LABELS[wsStep] || ''),
+      view: inDashboard ? 'dashboard' : 'workspace',
+      subject: String(cfg.subject || ($('wsSubject') && $('wsSubject').value) || '').trim(),
+      total: Number(($('wsTotal') && $('wsTotal').value) || cfg.totalPapers || 0),
+      done: Number((currentView && currentView.done) || 0),
+      todo: Number((currentView && currentView.todo) || 0),
+      pending: Number((currentView && currentView.pending) || 0),
+      hard: hardTodoOf(currentView),
+      phase: String((currentView && currentView.phaseLabel) || ''),
+      // 关键：告诉主进程「现在是真在批改」还是「只是界面在刷新」。
+      // 不带这个字段，主进程会把任意一次渲染当成在批改，disk 上残留的旧 task.json 就会被误报成「卡住」。
+      running: !!running,
+      rechecking: !!recheckRunning,
+      ...patch
+    });
+  } catch (e) {}
+}
+
+// 测试版顶部条：只读显示正式版实时进度；正式版调用后直接隐藏
+async function refreshLiveSync() {
+  const bar = $('liveSyncBar');
+  if (!bar || !window.api || !window.api.getLiveProgress) return false;
+  let r;
+  try { r = await window.api.getLiveProgress(); } catch (e) { return false; }
+  if (!r || !r.isTest) { bar.hidden = true; return false; }
+  bar.hidden = false;
+  if (!r.ok || !r.progress) {
+    $('liveSyncText').textContent = '正式版暂未运行或尚未上报进度';
+    $('liveSyncTime').textContent = '';
+    bar.classList.remove('stale');
+    return true;
+  }
+  const p = r.progress;
+  const step = Number(p.step) || 1;
+  const where = p.view === 'dashboard'
+    ? (p.phase || '阅卷工作台')
+    : `四步流程 · 第 ${step} 步 ${p.stepLabel || WS_STEP_LABELS[step] || ''}`;
+  const total = Number(p.total) || 0;
+  $('liveSyncText').textContent = `${where} · ${p.subject || '未分科'} · ${total ? `共 ${total} 份` : '份数待识别'} · 已批 ${Number(p.done) || 0}/${total} · 待批改 ${Number(p.todo) || 0} · 抽检 ${Number(p.pending) || 0} · 难卷 ${Number(p.hard) || 0}`;
+  const ts = Date.parse(p.updatedAt || '');
+  const age = Number.isFinite(ts) ? Math.max(0, Math.round((Date.now() - ts) / 1000)) : null;
+  $('liveSyncTime').textContent = age == null ? '' : (age < 5 ? '刚刚' : `${age} 秒前`);
+  bar.classList.toggle('stale', age != null && age > 60);
+  return true;
+}
+
+function toast(msg, bad = false) {
+  const el = $('toast');
+  el.textContent = String(msg || '');
+  el.style.background = bad ? '#a32d2d' : '#1f2329';
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 3600);
+}
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+// 给任意 await 加硬超时。为什么必须有：这个软件大量依赖「网页里的 promise」和「主进程 executeJavaScript」，
+// 只要其中一处不 resolve（窗口被隐藏导致页面定时器停走、网站某个回调没触发、窗口被外部关掉），
+// 主循环就会**静默挂死**——界面还显示「正在批改」，实际一份都不动，还不报任何错。
+// 实测（2026-11-29 真卷 50 份）：site-wait-next 挂过一次、回评定位挂过一次，两次都得人工重启。
+// 统一用它兜底：超时至少能变成一条能看见的错误，主循环能继续往下走。
+function withTimeout(promise, ms, tag) {
+  let timer = null;
+  const guard = new Promise(resolve => {
+    timer = setTimeout(() => resolve({ __timeout: true, tag: tag || '' }), Math.max(1000, Number(ms) || 60000));
+  });
+  return Promise.race([promise, guard]).then(
+    v => { if (timer) clearTimeout(timer); return v; },
+    e => { if (timer) clearTimeout(timer); throw e; }
+  );
+}
+function num(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+
+// 启动选择层/核对页都显示真实任务信息，不再显示内部 session id
+function sessionTaskLabel(s) {
+  const c = (s && s.config) || cfg || {};
+  const subject = String(c.subject || '').trim();
+  const teacher = String(c.teacher || '').trim();
+  const titles = (Array.isArray(c.assignment) ? c.assignment : [])
+    .map(a => String((a && a.title) || '').trim()).filter(Boolean);
+  const task = titles.length ? titles.join('、') + '改卷任务' : '本次改卷任务';
+  return [subject, task, teacher].filter(Boolean).join(' · ');
+}
+
+function sessionCountText(v) {
+  const view = v || currentView || {};
+  const local = Number(view.localDone);
+  const site = Number(view.siteDone);
+  const done = Number(view.done) || 0;
+  const total = Number(view.total) || 0;
+  if (!total) return '';
+  const shownDone = view.offlinePassedOnly ? PLACEHOLDER_MARK : done;
+  if (Number.isFinite(local) && Number.isFinite(site) && site > local) {
+    // F264（老师 23:50「已阅没把网站数据最优先吗」）：这里原来显示 shownDone（扣占位的已批改743），
+    // 却标成"网站已阅"——真实网站已阅是 site(826)。标签必须对上真值，否则老师看到假数字。
+    return `网站已阅 ${Number.isFinite(site) ? site : shownDone}/${total} · 本次记录 ${local}`;
+  }
+  return `已批 ${shownDone}/${total}`;
+}
+
+function switchView(name) {
+  if (name === 'workspace') { syncWizardToWorkspace(); renderAuditLevel(); }
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  $('view-' + name).classList.add('active');
+  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === name));
+}
+
+// 开始改卷四步：一次只显示一步，完成一步自动切到下一步
+function showWorkspaceStep(n) {
+  wsStep = Math.max(1, Math.min(4, Number(n) || 1));
+  for (let i = 1; i <= 4; i++) {
+    const card = $('wsCard' + i);
+    if (card) card.hidden = i !== wsStep;
+  }
+  if ($('wsStepNo')) $('wsStepNo').textContent = wsStep;
+  // 第 1 步整屏不滚动；第 2~4 步内容多，允许在 .main 内滚动，别把顶部/底部裁掉。
+  const wsView = $('view-workspace');
+  if (wsView) { wsView.classList.remove('ws-step-1', 'ws-step-2', 'ws-step-3', 'ws-step-4'); wsView.classList.add('ws-step-' + wsStep); }
+  document.querySelectorAll('#wsStepper .ws-step').forEach(s => {
+    const n = Number(s.dataset.step);
+    s.classList.toggle('active', n === wsStep);
+    s.classList.toggle('done', n < wsStep);
+  });
+  window.scrollTo(0, 0);
+  reportLiveProgress();
+  if (wsStep === 2) renderAuditLevel();
+}
+
+// 从高级设置返回四步时，把改动同步回工作区
+function syncWizardToWorkspace() {
+  const pairs = {
+    siteUrl: 'wsSiteUrl', profSubject: 'wsSubject', profTeacher: 'wsTeacher',
+    totalPapers: 'wsTotal', maxScore: 'wsMaxScore'
+  };
+  Object.keys(pairs).forEach(formId => {
+    const a = $(formId), b = $(pairs[formId]);
+    if (a && b) b.value = a.value;
+  });
+}
+
+// 工作区是老师唯一入口：收集配置前把工作区字段同步到表单，避免读到旧值
+function syncWorkspaceFields() {
+  const wsView = $('view-workspace');
+  if (!wsView || !wsView.classList.contains('active')) return;
+  const pairs = {
+    wsSiteUrl: 'siteUrl', wsSubject: 'profSubject', wsTeacher: 'profTeacher',
+    wsTotal: 'totalPapers', wsMaxScore: 'maxScore'
+  };
+  Object.keys(pairs).forEach(wsId => {
+    const a = $(wsId), b = $(pairs[wsId]);
+    if (a && b) b.value = a.value;
+  });
+}
+
+function normalizeMaterials(raw) {
+  const out = {
+    all: { text: '', files: [] },
+    original: { text: '', files: [] },
+    answer: { text: '', files: [] },
+    rubric: { text: '', files: [] }
+  };
+  ['all', 'original', 'answer', 'rubric'].forEach(k => {
+    const m = raw && raw[k];
+    out[k] = {
+      text: String((m && m.text) || ''),
+      files: Array.isArray(m && m.files) ? m.files : []
+    };
+  });
+  return out;
+}
+
+let materials = normalizeMaterials(null);
+let assignment = [];
+
+function fillConfigForm() {
+  $('profSubject').value = cfg.subject || '';
+  $('profTeacher').value = cfg.teacher || '';
+  $('siteUrl').value = cfg.siteUrl || '';
+  $('totalPapers').value = cfg.totalPapers || 0;
+  $('aiMode').value = cfg.aiMode || 'own';
+  $('aiEndpoint').value = cfg.endpoint || '';
+  $('aiKey').value = cfg.apiKey || '';
+  $('aiModel').value = cfg.model || '';
+  $('trialCount').value = cfg.trialCount ?? 100;
+  $('trialSample').value = cfg.trialSample ?? 20;
+  $('auditEvery').value = cfg.auditEvery ?? 50;
+  $('auditSample').value = cfg.auditSample ?? 8;
+  $('scoreStep').value = cfg.scoreStep ?? 0.5;
+  $('maxScore').value = cfg.maxScore ?? 60;
+  $('confidenceThreshold').value = cfg.confidenceThreshold ?? 0.7;
+  $('randomSeed').value = cfg.randomSeed ?? 42;
+
+  // 多通道 / 离线并行批改（默认关，老师自己在「⋯」里打开）
+  const off = cfg.offline || {};
+  if ($('offlineOn')) $('offlineOn').checked = !!off.enabled;
+  if ($('offlineLanes')) $('offlineLanes').value = off.lanes ?? 8;
+  if ($('offlineBatch')) $('offlineBatch').value = off.batchSize ?? 30;
+  if ($('offlineKeepTail')) $('offlineKeepTail').value = off.keepTail ?? 12;
+  if ($('recheckLanes')) $('recheckLanes').value = cfg.recheckLanes ?? 4;
+  syncOfflineUI();
+
+  materials = normalizeMaterials(cfg.materials);
+  $('matOriginalText').value = materials.original.text;
+  $('matAnswerText').value = materials.answer.text;
+  $('rubricText').value = materials.rubric.text || cfg.rubric || '';
+  ['original', 'answer', 'rubric'].forEach(renderMaterials);
+
+  assignment = Array.isArray(cfg.assignment) ? cfg.assignment.slice() : [];
+  $('assignmentConfirm').checked = !!cfg.assignmentConfirmed;
+  renderAssignment();
+  updateProfileInfo();
+  switchAiMode();
+  renderAuditLevel();
+}
+
+function collectAssignment() {
+  return Array.from(document.querySelectorAll('#assignmentBody tr[data-idx]')).map(tr => {
+    const i = Number(tr.dataset.idx);
+    return {
+      no: (tr.querySelector('[data-field="no"]') || {}).value || '',
+      title: (tr.querySelector('[data-field="title"]') || {}).value || '',
+      fullScore: num((tr.querySelector('[data-field="fullScore"]') || {}).value, null) || null
+    };
+  });
+}
+
+function collectConfig() {
+  syncWorkspaceFields();
+  materials.original.text = $('matOriginalText').value;
+  materials.answer.text = $('matAnswerText').value;
+  materials.rubric.text = $('rubricText').value;
+  assignment = collectAssignment();
+  return {
+    ...cfg,
+    subject: $('profSubject').value.trim(),
+    teacher: $('profTeacher').value.trim(),
+    siteUrl: $('siteUrl').value.trim(),
+    totalPapers: Math.max(0, Math.floor(num($('totalPapers').value, 0))),
+    siteReadCount: Math.max(0, Math.floor(num(cfg.siteReadCount, 0))),
+    aiMode: $('aiMode').value,
+    endpoint: $('aiEndpoint').value.trim(),
+    apiKey: $('aiKey').value.trim(),
+    model: $('aiModel').value.trim(),
+    trialCount: Math.max(1, Math.floor(num($('trialCount').value, 100))),
+    trialSample: Math.max(0, Math.floor(num($('trialSample').value, 20))),
+    auditEvery: Math.max(0, Math.floor(num($('auditEvery').value, 50))),
+    auditSample: Math.max(0, Math.floor(num($('auditSample').value, 8))),
+    scoreStep: Math.max(0.1, num($('scoreStep').value, 0.5)),
+    maxScore: Math.max(1, num($('maxScore').value, 60)),
+    confidenceThreshold: Math.min(1, Math.max(0, num($('confidenceThreshold').value, 0.7))),
+    randomSeed: Math.floor(num($('randomSeed').value, 42)),
+    recheckLanes: Math.max(1, Math.min(6, Math.floor(num(($('recheckLanes') || {}).value, 4)))),
+    offline: {
+      enabled: !!($('offlineOn') && $('offlineOn').checked),
+      lanes: Math.max(1, Math.min(8, Math.floor(num(($('offlineLanes') || {}).value, 8)))),
+      // 输入框已经去掉了（批量改成「判够一路一轮就录」），这里保留旧值不要每次保存都重置
+      batchSize: Math.max(1, Math.min(200, Math.floor(num(($('offlineBatch') || {}).value, Number(cfg.offline && cfg.offline.batchSize) || 30)))),
+      // 末尾留几份不提前交 0 分：全交完网站会判「批改完成」，回评窗口就关了，前面那些 0 分改不回来
+      keepTail: Math.max(0, Math.min(40, Math.floor(num(($('offlineKeepTail') || {}).value, 12)))),
+      // F283：收集模式开关（界面暂无勾选框，手动在config.json里设；保存时不重置）。
+      // 子阶段 offlinePhase 存在会话里（权威源），不放 config——sessionOpen 会用会话快照覆盖 config。
+      collectFirst: !!(cfg && cfg.offline && cfg.offline.collectFirst)
+    },
+    rubric: $('rubricText').value,
+    materials: JSON.parse(JSON.stringify(materials)),
+    assignment: JSON.parse(JSON.stringify(assignment)),
+    assignmentConfirmed: $('assignmentConfirm').checked
+  };
+}
+
+function switchAiMode() {
+  const mode = $('aiMode').value;
+  $('ownFields').hidden = !isKeyedMode(mode);
+  $('wbFields').hidden = mode !== 'workbuddy';
+  $('wbProxyFields').hidden = mode !== 'wbproxy';
+  // F135：选 DeepSeek 自动预填端点/模型（密钥仍老师填）
+  if (mode === 'deepseek') {
+    if ($('aiEndpoint')) $('aiEndpoint').value = DEEPSEEK_ENDPOINT;
+    if ($('aiModel')) $('aiModel').value = DEEPSEEK_MODEL;
+  }
+  updateAiState();
+}
+
+function getAiParams() {
+  if ($('aiMode') && $('aiMode').value === 'wbproxy') return { mode: 'wbproxy' };
+  if ($('aiMode') && $('aiMode').value === 'workbuddy') {
+    const m = wbModels.find(x => x.id === $('wbModels').value);
+    if (m) return { endpoint: m.endpoint, apiKey: m.apiKey, model: m.model };
+  }
+  return {
+    endpoint: $('aiEndpoint') ? $('aiEndpoint').value.trim() : cfg.endpoint,
+    apiKey: $('aiKey') ? $('aiKey').value.trim() : cfg.apiKey,
+    model: $('aiModel') ? $('aiModel').value.trim() : cfg.model
+  };
+}
+
+function updateAiState() {
+  // 侧边栏已移除，状态灯可能不存在；不能让它阻断初始化和按钮绑定
+  const dot = $('aiDot');
+  const label = $('aiState');
+  if (!dot && !label) return;
+  const ai = getAiParams();
+  const proxy = ai.mode === 'wbproxy';
+  const ok = proxy || !!(ai.endpoint && ai.apiKey && ai.model);
+  if (dot) dot.className = 'dot ' + (ok ? 'on' : 'off');
+  if (label) label.textContent = ok
+    ? (proxy ? 'AI 已配置 · WorkBuddy 代理（免密钥）' : 'AI 已配置 · ' + ai.model)
+    : 'AI 未配置';
+}
+
+async function loadWorkbuddyModels(silent = true) {
+  const r = await window.api.readWorkbuddyModels();
+  wbModels = r.models || [];
+  const sel = $('wbModels');
+  sel.innerHTML = '';
+  if (!wbModels.length) {
+    const o = document.createElement('option');
+    o.value = '';
+    o.textContent = r.error || '未读取到模型';
+    sel.appendChild(o);
+    if (!silent) toast(r.error || '未读取到模型', true);
+    updateAiState();
+    return;
+  }
+  wbModels.forEach(m => {
+    const o = document.createElement('option');
+    o.value = m.id;
+    o.textContent = m.name + (m.supportsImages ? '（可识图）' : (m.hasKey ? '（已配密钥）' : ''));
+    sel.appendChild(o);
+  });
+  const preferred = wbModels.find(m => m.model === cfg.model) || wbModels.find(m => m.supportsImages) || wbModels[0];
+  sel.value = preferred.id;
+  if ($('aiMode').value === 'workbuddy') await applyWorkbuddySelection(false);
+  updateAiState();
+}
+
+async function applyWorkbuddySelection(showToast = true) {
+  const m = wbModels.find(x => x.id === $('wbModels').value);
+  if (!m) return;
+  if (!m.endpoint || !m.apiKey) {
+    toast('该模型缺少接口地址或密钥，请在 WorkBuddy 中重新配置', true);
+    return;
+  }
+  $('aiEndpoint').value = m.endpoint;
+  $('aiKey').value = m.apiKey;
+  $('aiModel').value = m.model;
+  cfg = collectConfig();
+  cfg.aiMode = 'workbuddy';
+  await window.api.writeConfig(cfg);
+  updateAiState();
+  if (showToast) toast('已复用 WorkBuddy 模型：' + m.name);
+}
+
+async function testAi() {
+  const ai = getAiParams();
+  if (!ai.endpoint || !ai.apiKey || !ai.model) {
+    toast('请先填好接口地址、密钥和模型名', true);
+    return;
+  }
+  toast('正在测试…');
+  const r = await window.api.aiScore({ images: [], prompt: '连接测试，请只回复 OK。', ai });
+  if (r.ok) toast('连接成功：' + String(r.answer || '').slice(0, 40));
+  else toast(r.error, true);
+}
+
+// ---------- 向导 ----------
+function setWizardStep(n) {
+  wizardStep = Math.max(1, Math.min(5, n));
+  document.querySelectorAll('.stepper .step').forEach(s => {
+    const i = Number(s.dataset.step);
+    s.classList.toggle('active', i === wizardStep);
+    s.classList.toggle('done', i < wizardStep);
+  });
+  document.querySelectorAll('.wstep').forEach(w => w.classList.toggle('active', w.id === 'wstep-' + wizardStep));
+  $('btnWizardPrev').disabled = wizardStep === 1;
+  $('btnWizardNext').hidden = wizardStep === 5;
+  $('wizardNavHint').textContent = `第 ${wizardStep} / 5 步`;
+  if (wizardStep === 5) renderStartSummary();
+}
+
+function validateStep(n) {
+  const c = collectConfig();
+  if (n === 1) {
+    if (!c.subject) return '请填写科目';
+    if (!c.siteUrl) return '请填写阅卷网址';
+    if (!c.totalPapers || c.totalPapers <= 0) return '请先点「打开网站并读取题目」自动识别总份数，或手动填写总份数';
+  }
+  if (n === 2) {
+    const has = k => { const m = c.materials[k] || {}; return ((m.text || '').trim() || (m.files || []).length) > 0; };
+    // 左右两个框：题目(原题+答案) 和 评分标准，都要有内容
+    if (!has('original') && !has('answer')) return '请在左边上传题目（原题或参考答案）';
+    if (!has('rubric')) return '请在右边上传评分标准';
+  }
+  if (n === 3) {
+    const list = c.assignment || [];
+    if (!list.length) return '请先读取或手动添加网站分配的题目';
+    // 给分点说明可空，上传评分标准后 AI 按标准评分即可，不强制填写
+    if (!c.assignmentConfirmed) return '请勾选“我已核对题目、满分与本次阅卷任务一致”';
+  }
+  if (n === 4) {
+    if (c.trialSample > c.trialCount) return '试阅后抽检份数不能大于试阅份数';
+    if (c.auditEvery > 0 && c.auditSample > c.auditEvery) return '单次抽检份数不能大于抽检间隔';
+    if (c.maxScore <= 0 || c.scoreStep <= 0) return '满分和步长必须大于 0';
+  }
+  if (n === 5) {
+    const ai = getAiParams();
+    if (ai.mode === 'wbproxy') return '';
+    if (!ai.endpoint || !ai.apiKey || !ai.model) {
+      if ($('aiMode').value === 'workbuddy' && !wbModels.length) {
+        return 'WorkBuddy 里还没有可用模型，请先在 WorkBuddy 设置里添加模型，或改用「自带密钥」模式';
+      }
+      return '请配置 AI 接口地址、密钥和模型';
+    }
+  }
+  return '';
+}
+
+async function nextWizardStep() {
+  cfg = collectConfig();
+  await window.api.writeConfig(cfg);
+  const err = validateStep(wizardStep);
+  if (err) { toast(err, true); return; }
+  if (wizardStep < 5) setWizardStep(wizardStep + 1);
+}
+
+function renderStartSummary() {
+  const c = collectConfig();
+  const matCount = k => (c.materials[k].files || []).length + ((c.materials[k].text || '').trim() ? 1 : 0);
+  const ai = getAiParams();
+  const html = `
+    <div>科目 / 老师：<b>${esc(c.subject)} · ${esc(c.teacher)}</b></div>
+    <div>阅卷网址：<b>${esc(c.siteUrl)}</b>　总份数：<b>${c.totalPapers}</b></div>
+    <div>材料：原题 <b>${matCount('original')}</b> 项，答案 <b>${matCount('answer')}</b> 项，评分标准 <b>${matCount('rubric')}</b> 项</div>
+    <div class="${c.assignmentConfirmed ? 'ok' : 'bad'}">题目确认：<b>${c.assignment.length} 道${c.assignmentConfirmed ? '，已核对' : '，未核对'}</b></div>
+    <div>抽检池：试阅 <b>${c.trialCount}</b> 份后抽 <b>${c.trialSample}</b> 份；之后每 <b>${c.auditEvery || '—'}</b> 份抽 <b>${c.auditSample}</b> 份（只攒卷，不暂停批改）</div>
+    <div>AI：<b>${esc(ai.mode === 'wbproxy' ? 'WorkBuddy 代理（免密钥）' : (ai.model || '未配置'))}</b></div>`;
+  $('startSummary').innerHTML = html;
+}
+
+async function finishWizard() {
+  cfg = collectConfig();
+  await window.api.writeConfig(cfg);
+  for (let i = 1; i <= 5; i++) {
+    const err = validateStep(i);
+    if (err) {
+      setWizardStep(i);
+      toast(err, true);
+      return;
+    }
+  }
+  const r = await window.api.sessionNew({ config: cfg, rubric: cfg.rubric });
+  if (!r.ok) { toast(r.error, true); return; }
+  currentSession = r.session;
+  currentView = r.view;
+  renderSession();
+  switchView('dashboard');
+  toast('任务已创建，请在受控窗口确认已登录');
+  if (cfg.aiMode === 'wbproxy') {
+    const w = await window.api.wakeWorkbuddy();
+    if (w && w.copied) {
+      toast(w.launched
+        ? '已复制评分代理指令，请回 WorkBuddy 回复「开始」'
+        : ('已复制评分代理指令' + (w.error ? '；' + w.error : '，请手动打开 WorkBuddy 粘贴发送')), !!(w.error && !w.launched));
+    } else {
+      toast((w && w.error) || '复制评分代理指令失败', true);
+    }
+  }
+  await window.api.openGradingSite(cfg.siteUrl);
+  const ready = await waitSiteReady();
+  if (!ready) {
+    toast('未识别答题卡，老师登录并显示试卷后点「开始批改」', true);
+    return;
+  }
+  runGradingLoop();
+}
+
+// ---------- 材料上传 ----------
+function renderMaterials(kind) {
+  const box = { original: $('chipsOriginal'), answer: $('chipsAnswer'), rubric: $('chipsRubric') }[kind];
+  if (!box) return;
+  box.innerHTML = '';
+  (materials[kind].files || []).forEach((f, i) => {
+    const chip = document.createElement('span');
+    chip.className = 'chip' + (f.error ? ' err' : '');
+    const name = document.createElement('span');
+    name.textContent = f.name + (f.error ? '（解析失败）' : (f.type === 'image' ? '（图片）' : '（已提取文字）'));
+    chip.appendChild(name);
+    const x = document.createElement('button');
+    x.textContent = '×';
+    x.onclick = () => {
+      materials[kind].files.splice(i, 1);
+      renderMaterials(kind);
+    };
+    chip.appendChild(x);
+    box.appendChild(chip);
+  });
+}
+
+async function pickMaterials(kind) {
+  cfg = collectConfig();
+  await window.api.writeConfig(cfg);
+  const r = await window.api.pickMaterials();
+  if (!r.ok || !r.files || !r.files.length) return;
+  materials[kind].files.push(...r.files);
+  renderMaterials(kind);
+  const firstText = r.files.find(f => f.type === 'text' && (f.text || '').trim());
+  if (firstText) {
+    const target = kind === 'rubric' ? $('rubricText') : $(kind === 'answer' ? 'matAnswerText' : 'matOriginalText');
+    if (!target.value.trim()) target.value = firstText.text;
+  }
+  toast(`已添加 ${r.files.length} 个文件`);
+}
+
+// ---------- 题目确认 ----------
+function renderAssignment() {
+  const body = $('assignmentBody');
+  body.innerHTML = '';
+  if (!assignment.length) {
+    body.innerHTML = '<tr><td colspan="4" class="empty">请先在第一步读取网站题目，或手动添加</td></tr>';
+  } else {
+    assignment.forEach((a, i) => {
+      const tr = document.createElement('tr');
+      tr.dataset.idx = String(i);
+      ['no', 'title', 'fullScore'].forEach(field => {
+        const td = document.createElement('td');
+        const input = document.createElement('input');
+        input.className = 'assignment-input';
+        input.dataset.field = field;
+        input.value = a[field] == null ? '' : String(a[field]);
+        input.placeholder = field === 'title' ? '题目 / 给分点说明' : (field === 'fullScore' ? '如 60' : '如 第1题');
+        if (field === 'fullScore') input.type = 'number';
+        td.appendChild(input);
+        tr.appendChild(td);
+      });
+      const td = document.createElement('td');
+      const del = document.createElement('button');
+      del.className = 'btn tiny';
+      del.textContent = '删除';
+      del.onclick = () => { assignment.splice(i, 1); renderAssignment(); };
+      td.appendChild(del);
+      tr.appendChild(td);
+      body.appendChild(tr);
+    });
+  }
+  $('assignmentState').textContent = assignment.length
+    ? `已列出 ${assignment.length} 道题，请逐项核对后勾选确认`
+    : '尚未读取到题目';
+}
+
+// F259：把从网站任务列表读到的多道题渲染成选择器，老师点选一道后用它的信息。
+function renderSiteTaskPicker() {
+  const box = $('siteTaskPicker');
+  const wrap = $('siteTaskButtons');
+  if (!box || !wrap) return;
+  if (!siteTasks || siteTasks.length < 1) { box.style.display = 'none'; return; }
+  box.style.display = '';
+  wrap.innerHTML = '';
+  siteTasks.forEach((t, i) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'site-task-btn' + (i === selectedTaskIdx ? ' selected' : '');
+    btn.dataset.idx = String(i);
+    const b = document.createElement('b');
+    b.textContent = t.no || ('题目' + (i + 1));
+    const sm = document.createElement('small');
+    sm.textContent = `满分 ${t.fullScore != null ? t.fullScore : '?'} 分 · 已阅 ${t.readCount || 0}/${t.distributed || t.total || 0}`;
+    btn.appendChild(b); btn.appendChild(sm);
+    btn.onclick = () => selectSiteTask(i);
+    wrap.appendChild(btn);
+  });
+}
+
+// 老师选中某道题：用该题的信息填 assignment/config，记下选中的题（接管时按它点开始阅卷）
+async function selectSiteTask(idx) {
+  const t = siteTasks[idx];
+  if (!t) return;
+  selectedTaskIdx = idx;
+  assignment = [{ no: t.no || '', title: '', fullScore: t.fullScore }];
+  renderAssignment();
+  renderSiteTaskPicker();
+  if ($('totalPapers')) $('totalPapers').value = t.total || t.distributed || 0;
+  if ($('maxScore')) $('maxScore').value = t.fullScore != null ? t.fullScore : '';
+  // 该题的真实已阅量写进 hint，让后续进度跟随它（新任务从这道题的进度起算）
+  siteReadCountHint = Number(t.readCount) || 0;
+  cfg = collectConfig();
+  cfg.assignment = JSON.parse(JSON.stringify(assignment));
+  cfg.siteReadCount = siteReadCountHint;
+  cfg.selectedTaskNo = t.no || '';
+  cfg.selectedTaskRowIdx = t.rowIdx != null ? t.rowIdx : idx;
+  try { await window.api.writeConfig(cfg); } catch (e) {}
+  if ($('assignmentConfirm')) $('assignmentConfirm').checked = false;
+  if ($('assignmentState')) $('assignmentState').textContent = `已选网站题目「${t.no}」，请核对后勾选确认`;
+  toast(`已选择「${t.no}」（满分 ${t.fullScore} 分、已阅 ${t.readCount}），已填入题目信息`);
+}
+
+async function readSiteAssignment(reuseOpenWindow = false) {
+  cfg = collectConfig();
+  await window.api.writeConfig(cfg);
+  if (!cfg.siteUrl && !reuseOpenWindow) { toast('请先填写阅卷网址', true); return; }
+  if (reuseOpenWindow) {
+    // 已登录并接管后，只从当前页读取，绝不能重新 loadURL 首页把老师踢回登录页
+    $('siteReadState').textContent = '正在读取当前阅卷任务…';
+  } else {
+    $('siteReadState').textContent = '正在打开并读取…';
+    await window.api.openGradingSite(cfg.siteUrl);
+  }
+  let found = null;
+  for (let i = 0; i < 40; i++) {
+    const r = await window.api.siteReadAssignment();
+    if (r.ok && ((r.items && r.items.length) || Number(r.totalPapers) > 0)) { found = r; break; }
+    await sleep(600);
+  }
+  if (!found) {
+    $('siteReadState').textContent = '未读取到题目和份数';
+    toast('请确认受控窗口已登录并显示阅卷任务页', true);
+    return;
+  }
+  // F168（2026-12-08 22:55，老师真站复现「和真实情况完全不符」）：
+  // 原来 siteTotalHint（旧 task-info/config 缓存=100）优先于本次真站读到的 found.totalPapers（=487），
+  // 导致真站识别被旧值顶掉。改为**本次真站读到的值优先**，旧 hint 只作兜底。
+  // 注意：这里只在「点读取题目」时执行（未开跑），已开跑的主循环另走 8554 的 started 分支、
+  // 保留老师定的份数，不受影响。
+  // F170（2026-12-08 23:09 诊断修正）：任务列表页读到的才是分发量（461，权威）；
+  // 阅卷页顶栏只有计划量487、没有分发量，绝不能覆盖。判据 found.taskList。
+  // 注意：不能因为 config 里 pinned=487 就锁住——老师明确要按真站分发量461，
+  // 锁住会让 task-info 的461永远同步不进 config（老师 23:08 实测「还是487」的根因）。
+  const isTaskListRead = !!found.taskList;
+  const freshTotal = Number(found.totalPapers) || 0;
+  // 任务列表页的分发量最权威，直接写；阅卷页的计划量只在没有任何值时兜底
+  const autoTotal = (isTaskListRead && freshTotal) || siteTotalHint || freshTotal || 0;
+  if (autoTotal > 0) {
+    $('totalPapers').value = autoTotal;
+    if ($('wsTotal')) $('wsTotal').value = autoTotal;
+    if (isTaskListRead && freshTotal) siteTotalHint = freshTotal;
+  }
+  // F255：新建任务向导期间不采纳网站已阅量——那是上一任务/账号的累计数，
+  // 采纳了会让新任务（本地0条记录）显示「已批改826/826、本次记录0」的假完成。
+  if (!newTaskWizard && found.taskList && found.readCount != null && Number.isFinite(Number(found.readCount)) && Number(found.readCount) >= 0) siteReadCountHint = Number(found.readCount);
+  // 科目/老师同理：本次真站读到的优先（found.subjectText/teacherText），旧 hint 兜底
+  const freshSubject = String((found && found.subjectText) || '').trim();
+  const freshTeacher = String((found && found.teacherText) || '').trim();
+  if (freshSubject && $('wsSubject')) { $('wsSubject').value = freshSubject; siteSubjectHint = freshSubject; }
+  else if (siteSubjectHint && $('wsSubject')) $('wsSubject').value = siteSubjectHint;
+  if (freshTeacher && $('wsTeacher')) { $('wsTeacher').value = freshTeacher; siteTeacherHint = freshTeacher; }
+  else if (siteTeacherHint && $('wsTeacher')) $('wsTeacher').value = siteTeacherHint;
+  const fs = (found.items || []).find(x => x.fullScore != null);
+  if (fs) $('maxScore').value = fs.fullScore;
+  // F259：先读任务列表所有题目，让老师选题（不默认用当前打开的那道）
+  // F292（老师真站截图「题目：未识别到」+「点对应题目的开始阅卷就是选了题」）：
+  // 老师已点某题「开始阅卷」→ 页面在答题卡页（不在 /mark/），这就是选题动作。
+  // 旧代码无条件把窗口踢回任务列表、siteTasks 多题时清空 assignment → 确认框题目空。
+  // 修：当前已在答题卡页且读到了题号 → 认定老师已选题，直接用当前页题号，不回列表、不清空。
+  siteTasks = []; selectedTaskIdx = -1;
+  let onPaperSelected = false;
+  const curNo = ((found.items || []).find(x => String(x.no || '').trim() && x.no !== '总分') || {}).no || '';
+  try {
+    const cur = await window.api.siteEval('(()=>location.pathname)()').catch(() => null);
+    const onTaskList = !!(cur && cur.ok && /\/mark\/?$/i.test(String(cur.value || '')));
+    if (onTaskList || !curNo) {
+      // 还在任务列表、或当前页没读到题号 → 回列表读全题让老师选（F259 原逻辑）
+      if (!onTaskList) {
+        await window.api.siteEval("(()=>{try{location.href=new URL('/mark/',location.origin).href;}catch(e){}return 1;})()").catch(() => null);
+        await sleep(2000);
+      }
+      const lr = await window.api.siteListTasks().catch(() => null);
+      if (lr && lr.ok && Array.isArray(lr.tasks)) siteTasks = lr.tasks;
+    } else {
+      onPaperSelected = true;   // 老师已点开始阅卷、当前页有题号 = 已选题
+    }
+  } catch (e) {}
+  renderSiteTaskPicker();
+  // collectConfig 会从旧表格回读题目，必须在它之后再写入新读到的题目
+  cfg = collectConfig();
+  if (onPaperSelected) {
+    // 老师点了某题的开始阅卷 = 已选这道题，用当前页读到的题号建 assignment
+    const it = (found.items || []).find(x => String(x.no || '').trim() && x.no !== '总分');
+    const fs0 = (found.items || []).find(x => x.fullScore != null);
+    assignment = [{ no: it ? it.no : curNo, title: '', fullScore: fs0 ? fs0.fullScore : (Number($('maxScore').value) || null) }];
+    if ($('siteReadState')) $('siteReadState').textContent = `已读取你正在阅卷的题目「${assignment[0].no}」`;
+    cfg.assignment = JSON.parse(JSON.stringify(assignment));
+    // F293：老师点的题号钉到 selectedTaskNo——第三步确认后网站退回任务列表，
+    // 软件开始过卷时 siteClickTaskForCurrent() 靠它点回同一道题（不点错成第一道）。
+    cfg.selectedTaskNo = assignment[0].no || '';
+    await window.api.writeConfig(cfg);
+    renderAssignment();
+  } else if (siteTasks.length > 1) {
+    // 多道题：不自动填，等老师在第三步选；清空题目避免用错题
+    assignment = [];
+    $('siteReadState').textContent = `读到 ${siteTasks.length} 道阅卷任务，请到第三步选择要批改的一道`;
+    toast(`读到 ${siteTasks.length} 道题，请在第三步选择要批改的那一道`);
+  } else {
+    if (siteReadCountHint >= 0) cfg.siteReadCount = siteReadCountHint;
+    assignment = (found.items || []).map(x => ({ no: x.no || '', title: x.title || '', fullScore: x.fullScore }));
+    if (siteTasks.length === 1) {
+      // 单题：用列表题的信息（更准的已阅量）
+      const t = siteTasks[0];
+      assignment = [{ no: t.no || (assignment[0] && assignment[0].no) || '', title: '', fullScore: t.fullScore }];
+      siteReadCountHint = Number(t.readCount) || 0;
+      cfg.siteReadCount = siteReadCountHint;
+      cfg.selectedTaskNo = t.no || '';
+      cfg.selectedTaskRowIdx = t.rowIdx != null ? t.rowIdx : 0;
+    }
+    const totalText = autoTotal > 0 ? `，已自动识别总份数 ${autoTotal}` : '，未识别到总份数请手动填写';
+    $('siteReadState').textContent = `已读取 ${assignment.length} 道题${totalText}，请到第三步核对`;
+  }
+  cfg.assignment = JSON.parse(JSON.stringify(assignment));
+  await window.api.writeConfig(cfg);
+  $('assignmentConfirm').checked = false;
+  renderAssignment();
+  toast('已读取网站题目' + (autoTotal > 0 ? `和总份数 ${autoTotal}` : '') + '，请核对');
+}
+
+// ---------- 档案 ----------
+function profileName() {
+  const s = $('profSubject').value.trim();
+  const t = $('profTeacher').value.trim();
+  return s && t ? `${s}-${t}` : '';
+}
+
+function updateProfileInfo() {
+  const name = profileName();
+  $('rubricProfileInfo').textContent = name ? name : '请在阅卷向导第 1 步填写科目和老师';
+}
+
+async function loadProfiles() {
+  const list = await window.api.listProfiles();
+  const box = $('profileList');
+  box.innerHTML = '';
+  if (!list.length) {
+    box.innerHTML = '<div class="pmeta">还没有保存的学科评分标准</div>';
+    return;
+  }
+  list.forEach(p => {
+    const card = document.createElement('div');
+    card.className = 'profile-card';
+    const name = document.createElement('div');
+    name.className = 'pname';
+    name.textContent = p.name;
+    const meta = document.createElement('div');
+    meta.className = 'pmeta';
+    meta.textContent = `${p.subject || ''} · ${p.teacher || ''}${p.hasRubric ? ' · 已存标准' : ''}`;
+    card.appendChild(name);
+    card.appendChild(meta);
+    card.style.cursor = 'pointer';
+    card.onclick = async () => {
+      $('profSubject').value = p.subject || '';
+      $('profTeacher').value = p.teacher || '';
+      const text = await window.api.getRubric(p.name);
+      $('rubricText').value = text;
+      cfg = collectConfig();
+      await window.api.writeConfig(cfg);
+      updateProfileInfo();
+      toast('已载入：' + p.name);
+      switchView('setup');
+      setWizardStep(2);
+    };
+    box.appendChild(card);
+  });
+}
+
+async function saveRubric() {
+  const name = profileName();
+  if (!name) { toast('请先在阅卷向导第 1 步填写科目和老师', true); return; }
+  const text = $('rubricText').value;
+  await window.api.saveProfile({ name, subject: $('profSubject').value.trim(), teacher: $('profTeacher').value.trim() });
+  await window.api.saveRubric(name, text);
+  cfg = collectConfig();
+  await window.api.writeConfig(cfg);
+  await loadProfiles();
+  toast('已保存本科目评分标准');
+}
+
+async function loadRubric() {
+  const name = profileName();
+  if (!name) { toast('请先在阅卷向导第 1 步填写科目和老师', true); return; }
+  const text = await window.api.getRubric(name);
+  if (!text) { toast('尚未保存该科目标准', true); return; }
+  $('rubricText').value = text;
+  cfg = collectConfig();
+  await window.api.writeConfig(cfg);
+  toast('已读取：' + name);
+  switchView('setup');
+  setWizardStep(2);
+}
+
+// 归档确认：不用 window.confirm（受控窗口/内嵌视图里容易被吞或看起来像没反应）。
+// 老师 2026-11-30 明确要「归档任务要确认」——做成应用内的小面板，必须点「确认归档」才动手。
+let archiveConfirmResolve = null;
+function closeArchiveConfirm(ok) {
+  const modal = $('archiveConfirmView');
+  if (!modal || modal.hidden) return;
+  modal.hidden = true;
+  const done = archiveConfirmResolve;
+  archiveConfirmResolve = null;
+  if (done) done(!!ok);
+}
+function askArchiveConfirm(text) {
+  return new Promise(resolve => {
+    const modal = $('archiveConfirmView');
+    if (!modal) { resolve(window.confirm(text)); return; }
+    const msg = $('archiveConfirmText');
+    if (msg) msg.textContent = text;
+    archiveConfirmResolve = resolve;
+    modal.hidden = false;
+    const yes = $('archiveConfirmYes');
+    if (yes) yes.focus();
+  });
+}
+
+// F291 续批确认：复用 mini-modal 样式，老师点主按钮「网站新增N份·点此继续」后先确认，
+// 确认了才跳新建任务向导（不自动改 phase、不自动续跑）。
+let resumeConfirmResolve = null;
+function closeResumeConfirm(ok) {
+  const modal = $('resumeConfirmView');
+  if (!modal || modal.hidden) return;
+  modal.hidden = true;
+  const done = resumeConfirmResolve;
+  resumeConfirmResolve = null;
+  if (done) done(!!ok);
+}
+function askResumeConfirm(text) {
+  return new Promise(resolve => {
+    const modal = $('resumeConfirmView');
+    if (!modal) { resolve(window.confirm(text)); return; }
+    const msg = $('resumeConfirmText');
+    if (msg) msg.textContent = text;
+    resumeConfirmResolve = resolve;
+    modal.hidden = false;
+    const yes = $('resumeConfirmYes');
+    if (yes) yes.focus();
+  });
+}
+
+// 归档当前任务：老师 2026-11-30 要的「归档后无法再对网站操作，剩下没核对的一并清空」。
+// 主进程会把会话标成 archived 并挡住所有 site-* / 写分 IPC；这里只负责确认与界面收尾。
+async function doArchiveTask() {
+  const v = currentView || {};
+  if (v.archived) { toast('本任务已归档'); return; }
+  const bits = [];
+  const add = (n, label) => { if (Number(n) > 0) bits.push(`${label} ${n} 份`); };
+  add(v.pending, '待核对'); add(v.feedbackPending, '新意见待复核');
+  add(v.pendingJudgement, '待判'); add(v.recheckTodo, '待复核');
+  add(v.syncPending, '待同步'); add(v.changedPending, '待看改分');
+  const msg = '归档后本任务成绩与原卷只读留存，不能再操作阅卷网站（改分、回评、同步、继续批改、后台读任务页全部关闭）。'
+    + (bits.length ? `\n剩下${bits.join('、')}会一并清空（分数不变）。` : '\n当前没有待办。')
+    + '\n\n确定归档吗？';
+  if (!await askArchiveConfirm(msg)) return;
+  const r = await window.api.sessionArchive();
+  if (!r || !r.ok) { toast((r && r.error) || '归档失败', true); return; }
+  running = false; recheckRunning = false; syncing = false;
+  await refreshSession();
+  switchView('dashboard');
+  toast(`已归档：${sessionTaskLabel(currentSession) || '本任务'}，待办已清空`);
+}
+
+// 原图按需取：session.json 不再带 1000 份 base64，界面只取当前要看的那一张。
+const sessionImageCache = new Map();
+async function recordImage(rec, sid) {
+  if (!rec || !rec.no) return '';
+  if (rec.image) return rec.image;
+  const key = `${sid || (currentSession && currentSession.id) || ''}|${rec.no}`;
+  if (sessionImageCache.has(key)) {
+    rec.image = sessionImageCache.get(key);
+    return rec.image;
+  }
+  try {
+    const r = await window.api.sessionImage({ no: rec.no, sessionId: sid || undefined });
+    if (r && r.ok && r.image) {
+      rec.image = r.image;
+      sessionImageCache.set(key, r.image);
+      return r.image;
+    }
+  } catch (e) {}
+  return '';
+}
+async function fillImageElement(el, rec, sid) {
+  if (!el || !rec) return;
+  const src = await recordImage(rec, sid);
+  if (src) el.src = src;
+}
+
+// ---------- 会话与工作台 ----------
+async function refreshSession() {
+
+  const r = await window.api.sessionSummary();
+
+  currentSession = r.session;
+  currentView = r.view;
+  renderSession();
+
+  // 清单开着的时候，复核边判它边跟着长，不用关掉重开
+  if ($('changedView') && !$('changedView').hidden) renderChangedList();
+  await renderSessionList();
+
+  // 顺手补一次轻量数字：待判 / 待同步 / 待复核这些只有 session-stats 会算，
+  // 不然主按钮和待办条会按上一轮的数字派活
+  await refreshStats(true);
+
+}
+
+// 轻量刷新：只回数字（几 KB），不拉 records、不拉原图。
+// 复核边判边减必须走这条——session-summary 每次要回整份会话（213 份记录的 base64 原图，约 7MB），
+// 一份一拉会把界面拖死，这也是「数字半天不动」的真根因。
+let lastStatsAt = 0;
+// 尾卷第一份预判缓存（老师 2026-12-02 09:13）：核对卷快核完时后台先判好第一份，
+// 老师点进尾卷直接用缓存、不等 AI。带卷号，进尾卷时校验匹配才用，避免判错卷。
+let tailPrefetch = null;      // { no, score, reason, points, annotations, image, at }
+let tailPrefetchBusy = false;
+function maybePrefetchTail(st) {
+  if (tailPrefetch || tailPrefetchBusy) return;
+  if (!offlineOn() || offlineTailMode || !st) return;
+  const checkLeft = Number(st.pending || 0);
+  const todo = Number(st.todo || 0);
+  const hard = Number(st.hard || 0);
+  // 只剩 ≤2 份核对卷、且离线过卷快到留尾（todo 接近难卷数）时才预判
+  if (checkLeft <= 0 || checkLeft > 2 || todo > hard + Number(offlineKeepTail()) + 2) return;
+  tailPrefetchBusy = true;
+  (async () => {
+    try {
+      const stt = await window.api.siteReadStatus();
+      if (!stt || !stt.ready || !stt.hasPaper || stt.loginPage) return;  // 网站没停在答题卡就放弃
+      const img = await window.api.siteImage();
+      if (!img || !img.ok) return;
+      const paper = { no: (await window.api.siteReadPaper()).no || '', title: stt.questionTitle || '' };
+      const refs = buildReferenceMaterials();
+      const ai = await window.api.aiScore({
+        images: [img.dataURL, ...refs.images],
+        prompt: buildPrompt(paper, refs.text),
+        ai: getAiParams()
+      });
+      if (!ai || !ai.ok) return;
+      const p = parseAiAnswer(ai.answer);
+      tailPrefetch = {
+        no: String(paper.no || ''), score: p.score, reason: p.reason || '', points: p.points || [],
+        annotations: p.annotations || [], hard: !!p.hard, image: img.dataURL, at: Date.now()
+      };
+    } catch (e) { /* 预判失败不影响主流程，进尾卷时现判即可 */ }
+    finally { tailPrefetchBusy = false; }
+  })();
+}
+function pulseNum(el) {
+  if (!el || !el.classList) return;
+  el.classList.remove('num-pulse');
+  void el.offsetWidth;   // 强制重排，动画才能重放
+  el.classList.add('num-pulse');
+}
+async function refreshStats(force) {
+  if (!window.api.sessionStats) return null;
+  const now = Date.now();
+  if (!force && now - lastStatsAt < 900) return null;   // 1 秒节流：判得快时合并刷新
+  let st = null;
+  try { st = await window.api.sessionStats(); } catch (e) { return null; }
+  if (!st || !st.ok) return null;
+  lastStatsAt = now;
+  // 记一次「可计速度」采样：和主数字同源，但扣掉尾卷「一卷一阅」的逐份确认。
+  // 尾卷是老师一份份点过去的，不是 8 路并行批改进度，算进去会把速度做成假脉冲。
+  noteDoneSample(st.speedDone != null ? st.speedDone : st.done);
+  const prevTodo = Number((currentView || {}).recheckTodo || 0);
+  currentView = {
+    ...(currentView || {}),
+    recheckTodo: st.recheckTodo,
+    boxRedraw: st.boxRedraw,
+    pendingJudgement: st.pendingJudgement,
+    syncPending: st.syncPending,
+    changedReview: st.changedReview,
+    changedPending: st.changedPending,
+    // 判例改过之后还没重判的份数：主按钮要先把这件事派出去，不能直接走到「同步」
+    caseStale: st.caseStale,
+    pending: st.pending,
+    feedbackPending: st.feedbackPending,
+    done: st.done,
+    todo: st.todo,
+    total: st.total,
+    hard: st.hard,
+    testMode: !!st.testMode,
+    avgScore: st.avgScore,
+    siteDone: st.siteDone,
+    offlinePassedOnly: !!st.offlinePassedOnly
+  };
+  // 评分会话掉线 + 缓冲顶满时，主按钮不能再写「继续批改」，否则老师会一直空点。
+  await checkGradeSessionDown(force);
+  // 同类卷子代理顺手复核的矛盾结论：5 秒节流，只落本地状态，不回评网站。
+  await pollClassifyRecheck(force);
+  // 老师 2026-12-02 09:13：还剩几份核对卷时，后台预判尾卷第一份，老师点一下就直接显示、不等 AI。
+  // 触发条件：核对卷剩 ≤2 份、离线批改已到留尾阶段、还没预判过。预判结果带卷号，进尾卷时校验匹配才用。
+  maybePrefetchTail(st);
+  // 老师 2026-12-02 11:59：波次换班软件兜底——某路心跳停超过 120 秒且没 stop.txt，
+  // 说明"说好要接的接班人没来"，提示老师（主控没及时派时不会无声卡住）。
+  try {
+    const off = await window.api.offlineStatus();
+    const stalled = (off && off.waveStalled) || [];
+    if (stalled.length && !window.__jyWaveStallWarned) {
+      window.__jyWaveStallWarned = true;
+      // F148：API 模式没有 WB 主控/换班（内置 worker 自己 tick），不弹「回 WB 让主控派接手」。
+      if (apiModeNow()) toast(`判分通道异常：${stalled.join('；')}。API 内置 worker 会自动重试，若持续不动请点「刷新状态」或重启软件续跑`, true);
+      else toast(`换班可能没接上：${stalled.join('；')}。请回 WorkBuddy 让主控派新的接手`, true);
+    } else if (!stalled.length) {
+      window.__jyWaveStallWarned = false;
+    }
+  } catch (e) {}
+  const set = (id, val) => {
+    const el = $(id);
+    if (!el) return;
+    const t = String(val);
+    if (el.textContent === t) return;
+    el.textContent = t;
+    pulseNum(el);
+  };
+  set('mTotal', st.total);
+  // F313（老师「上下两个数字不统一」）：refreshStats 每轮覆盖数字，收集期必须也走收集口径，
+  // 否则把 renderSession 写的"已收集142"覆盖回"已批改741"。与 renderSession 同一判据。
+  if (collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done') {
+    const extBase = Math.max(0, Number((cfg && cfg.siteExternalRead) || 0));
+    const cap = Math.max(0, (Number(currentView.total) || 0) - offlineKeepTail() - extBase);
+    const passed = Number(currentView.passed) || 0;
+    set('mDoneLabel', '已收集'); set('mDone', passed);
+    set('mTodoLabel', '待收集'); set('mTodo', Math.max(0, cap - passed));
+    set('mAvgLabel', '均分(未判)'); set('mAvg', '—');
+  } else {
+    if ($('mDoneLabel')) $('mDoneLabel').textContent = '已批改';
+    if ($('mTodoLabel')) $('mTodoLabel').textContent = '待批改';
+    if ($('mAvgLabel')) $('mAvgLabel').textContent = '批改均分';
+    set('mDone', st.offlinePassedOnly ? '—' : st.done);   // 老师 13:04：和均分无数据符号统一为 —
+    set('mTodo', st.todo);
+    // 批改均分：网站阅卷界面给多少就显示多少，没有就退回本地真分均值，再没有就 —
+    set('mAvg', st.avgScore != null && Number.isFinite(Number(st.avgScore))
+      ? Number(st.avgScore).toFixed(1)
+      : '—');
+  }
+  // 老师 2026-12-02 13:01：数据卡片不要悬停 tooltip，信息直接排版显示
+  // 「待核对」只算现在真的要老师动手的：闸门里没核完的 + AI 判不了等老师定分的。
+  // feedbackPending 是「等 AI 按新意见复核」，那是复核子代理的活，不该记在老师头上。
+  // 口径统一（老师 2026-12-01）：顶部「待核对」只算闸门里没看的卷（和下方 chip「核对」一致），
+  // 不再把「AI 判不了、等老师定分」加进来——以前 15+13=28，老师看着像两个不同的"核对"。
+  // 顶部「难卷」改用 pendingJudgement（和下方 chip「判」一致），不再用 r.hard 全量（11 vs 13 打架）。
+  // F124（2026-12-07 22:24，老师定）：顶部"抽检"显示本任务实际抽检份数（auditSampled 标记数），
+  // 不是闸门 unresolved（尾卷期 gate 变 tail 只剩1，老师看着像抽检卷没了）。
+  const marked = Number((currentView && currentView.auditSampled) || 0);
+  set('mCheck', marked > 0 ? marked : Number(st.pending || 0));
+  // 老师 16:10 截图：顶部难卷必须和下方「判 N 份」/难卷列表同口径。
+  // siteDone−done 把还在 sent/graded 排队的离线卷也算成难卷，列表里却只有 undecided，
+  // 所以这里直接用主进程给的 hard（= 真正要老师定分的难卷）。
+  set('mHard', Math.max(0, hardTodoOf(st)));
+  const todoN = Number(st.todo || 0);
+  const totalN = Number(st.total || 0);
+  const siteDoneN = Number(st.siteDone || 0);
+  const doneN = Number(st.done || 0);
+  const hardNow = Math.max(0, hardTodoOf(st));   // 和列表一致的难卷数（只数还要老师定分的）
+  // F208（老师「未批不是没有真分的卷吗？现在还剩十份没改分」）：未批 = 还没有真分的卷 = todo，
+  // 不是「网站没过卷」(total−siteDone)。网站已阅含0分占位/别的老师批的，比真分多，
+  // 用 total−siteDone 会少算（老师实际剩10份没改分，却显示9）。改用 todo（total−done，done=录入真分）。
+  const ungraded = Math.max(0, todoN);
+  // 老师 2026-12-03 19:10：截图「尾卷 33」是这里 tailNow=todo-hard 算的，
+  // 但那是「待批改减难卷」，根本不是尾卷份数（留尾固定 12）。数字口径和主按钮/横幅打架。
+  // 改用 tailLeftTotal()——和主按钮「判 N 份尾卷」、横幅同源（踩坑表：同数字只留一个来源）。
+  const tailNow = tailLeftTotal();
+  // 老师 2026-12-02 13:01：数据卡片不要悬停 tooltip，组成直接排版在数字旁边（可见）
+
+  const partsEl = $('mTodoParts');
+  if (partsEl) {
+    // F322（老师截图「待收集740下面显示未批212」显示错误）：收集期根本没有"未批"概念
+    // （那212是v.todo=total-done的判分口径，收集期不判分）。收集期小字只显示留尾数。
+    const inCollect = collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done';
+    if (inCollect) {
+      partsEl.textContent = `留尾 ${offlineKeepTail()}`;
+      partsEl.hidden = false;
+    } else {
+    // 到没到尾卷用同一个判据（tailPointReached），不再各自算一遍 —— 两处来源必然打架
+    const atTail = tailPointReached({ total: totalN, siteDone: siteDoneN, passed: Number(st.passed || 0) });
+    // 12 小时保护（老师 02:25）：进尾卷后长时间不处理，网站上可能已经被别人批完、回评入口会关，
+    // 尾卷那几份就再也写不回去。只提醒一次，不打断任何流程。
+    try {
+      const since = Date.parse((currentView || {}).tailSince || '');
+      if (atTail && Number.isFinite(since) && Date.now() - since > 12 * 3600 * 1000 && !window.__jyTailLongWarned) {
+        window.__jyTailLongWarned = true;
+        toast(`距进入尾卷已 ${Math.round((Date.now() - since) / 3600000)} 小时，网站上可能已经批完、回评入口会关；请先确认回评入口还在`, true);
+      }
+    } catch (e) {}
+    // 2026-12-05 F018：二评阶段（secondRecheck=true）不显示一评的尾卷/未批——二评没有尾卷设计，
+    // 是全量100份复核。小字改显示「二评 N/M」（N=已出结果数，纯读缓存不额外请求）。
+    const secondNow = !!(currentView && currentView.secondRecheck && !currentView.archived);
+    if (secondNow) {
+      const n = Number(window.__secondDone || 0), m = Number(window.__secondTotal || 100);
+      partsEl.textContent = `二评 ${n}/${m}`;
+      partsEl.hidden = false;
+    } else if (atTail && hardNow === 0) {
+      // 老师 2026-12-03 19:10 截图「尾卷 33」：改成显示真实剩余尾卷数（和主按钮同源），
+      // 不再用 todo-hard 那个错误口径。全交完显示「尾卷」不带数，避免「尾卷 0」误导。
+      partsEl.textContent = tailNow > 0 ? `尾卷 ${tailNow}` : '尾卷';
+      partsEl.hidden = false;
+    } else if (hardNow > 0) {
+      // F118（2026-12-07 21:37，老师定）：未批数正好等于留尾数时，那部分就是尾卷，文案要写"尾卷 N"而不是"未批 N"。
+      // 原来只看 atTail（done到987才算尾卷期），导致过卷已到988、剩12份明显是留尾时还显示"未批12"误导。
+      const ungradedIsTail = ungraded > 0 && ungraded === offlineKeepTail();
+      partsEl.textContent = atTail
+        ? `难卷 ${hardNow} + 尾卷 ${tailNow}`
+        : (ungradedIsTail ? `尾卷 ${ungraded} + 难卷 ${hardNow}` : `未批 ${ungraded} + 难卷 ${hardNow}`);
+      partsEl.hidden = false;
+    } else if (ungraded > 0 && !atTail) {
+      partsEl.textContent = `未批 ${ungraded}`;
+      partsEl.hidden = false;
+    } else {
+      partsEl.textContent = '';
+      partsEl.hidden = true;
+    }
+    }  // F322: inCollect else 结束
+  }
+  updateStartButton();
+  // 老师 2026-12-04 01:51：删掉「先复核同类卷，再继续」横幅——复核是后台活，
+  // 不再用横幅提示、也不再动态更新它的数字（gateBanner 本身仍用于真闸门，不动）。
+  if (Number(st.recheckTodo) === 0 && prevTodo > 0) {
+    // 复核跑完了：只在老师正看着同类卷时刷新那个统计区块（否则会把他从当前页面切走）
+    const sv = document.getElementById('view-similar');
+    if (sv && sv.classList.contains('active') && similarData && similarData.seed) {
+      openSimilar(similarData.seed.no).catch(() => {});
+    }
+  }
+  return st;
+}
+
+function findTeacherInput(no) {
+  return Array.from(document.querySelectorAll('.teacher-score')).find(el => el.dataset.no === no);
+}
+
+async function openLightbox(item) {
+  const rec = ((currentSession && currentSession.records) || []).find(r => r.no === item.no) || {};
+  const src = item.image || await recordImage(rec, item.sessionId);
+  if (!src) { toast('这份答卷没有保存原图', true); return; }
+  $('lightboxTitle').textContent = `${item.no} · 原卷${item.paperTitle ? ' · ' + item.paperTitle : ''}`;
+  $('lightboxImg').src = src;
+  $('lightbox').hidden = false;
+}
+
+function closeLightbox() {
+  $('lightbox').hidden = true;
+  $('lightboxImg').src = '';
+}
+
+// 一次看完整轮原卷：不用逐张点开，看完统一标记已看
+function openBatchView() {
+  const items = (currentView && currentView.gate && currentView.gate.items) || [];
+  const grid = $('batchGrid');
+  grid.innerHTML = '';
+  items.forEach(item => {
+    const rec = (currentSession && currentSession.records || []).find(r => r.no === item.no) || {};
+    const src = item.image || rec.image || '';
+    const card = document.createElement('div');
+    card.className = 'batch-card';
+    if (src) {
+      const im = document.createElement('img');
+      im.src = src;
+      im.alt = item.no + ' 原卷';
+      card.appendChild(im);
+      if (!src) fillImageElement(im, rec);
+    } else {
+      const none = document.createElement('div');
+      none.textContent = '这份卷没有保存原图';
+      card.appendChild(none);
+      fillImageElement(none, rec).then(src => {
+        if (!src) return;
+        none.textContent = '';
+        const im = document.createElement('img');
+        im.src = src;
+        im.alt = item.no + ' 原卷';
+        none.appendChild(im);
+      });
+    }
+    const label = document.createElement('div');
+    label.textContent = `${item.no}${item.paperTitle || rec.paperTitle ? ' · ' + (item.paperTitle || rec.paperTitle) : ''}${item.hard ? ' · 难卷' : ''}`;
+    card.appendChild(label);
+    grid.appendChild(card);
+  });
+  $('batchCount').textContent = String(items.length);
+  $('batchView').hidden = false;
+}
+
+function closeBatchView() { $('batchView').hidden = true; }
+
+// ---------- 逐份看改分（AI 改分清单）----------
+// 老师 2026-11-29：不用逐份确认，"有一个入口给我看就行，不一定必须要去看"。
+// 所以这里只做只读抽看：原卷 + 红框 + AI 为什么改分，绝不改分、不阻断同步。
+let changedZoomNo = '';
+
+function changedRecords() {
+  return ((currentSession && currentSession.records) || [])
+    .filter(r => r && r.no && r.recheckState === 'changed');
+}
+
+// 被老师退回的卷：撤回靠退回前的快照（v177 之前的老记录没有快照，
+// 主进程会按复核日志 + 分歧留档当场重建，所以这里只看「退回过、还没撤回过」）
+let changedMode = 'changed';     // changed = 待看改分；rejected = 已退回（可撤回）
+function rejectedRecords() {
+  return ((currentSession && currentSession.records) || [])
+    .filter(r => r && r.no && r.rejectChangedAt && !r.rejectUndoneAt);
+}
+
+// 卷号是长哈希，前 8 位常常撞车（同一道题的四份卷可能都是 FB333C64…），
+// 只显示前 8 位会让老师把两张不同的卷看成同一张（2026-11-29 03:31「退回了怎么还有这一个」）。
+// 优先显示网站上的密号，没有密号就「前 6 … 后 6」。
+function changedLabelOf(rec) {
+  const sec = String((rec && rec.paperSecret) || '').trim();
+  if (sec) return `密号 ${sec}`;
+  const no = String((rec && rec.no) || '');
+  return no.length > 14 ? `${no.slice(0, 6)}…${no.slice(-6)}` : no;
+}
+
+// 退回前那组红框：新记录直接存在 rejectUndo 里；老记录（v177 之前退回的）在复核日志的 fromAnnotations 里
+function rejectBoxesOf(r) {
+  if (r && r.rejectUndo && Array.isArray(r.rejectUndo.annotations)) return r.rejectUndo.annotations;
+  const logs = (r && Array.isArray(r.reviewLog) ? r.reviewLog : [])
+    .filter(x => !x.undone && (x.kind === 'reject' || /抽看后驳回/.test(String(x.comment || ''))));
+  const log = logs[logs.length - 1];
+  return log && Array.isArray(log.fromAnnotations) ? log.fromAnnotations : [];
+}
+
+function openChangedView() {
+  const rows = changedRecords();
+  const rej = rejectedRecords();
+  if (!rows.length && !rej.length) { toast('AI 还没改过任何一份的分', true); return; }
+  if (!rows.length && rej.length) changedMode = 'rejected';
+  renderChangedList();
+  $('changedView').hidden = false;
+}
+
+function closeChangedView() {
+  unzoomChangedCard();
+  const box = $('changedView');
+  if (box) box.hidden = true;
+}
+
+// ---------- 未给分的卷按答案归类（全局，不按批次；2026-11-29 老师口径） ----------
+let classifyData = null;
+
+async function openClassifyView() {
+  let r;
+  try { r = await window.api.sessionClassify({}); }
+  catch (e) { toast('归类失败：' + ((e && e.message) || e), true); return; }
+  if (!r || !r.ok) { toast((r && r.error) || '归类失败', true); return; }
+  classifyData = r;
+  renderClassifyView();
+  if ($('classifyView')) $('classifyView').hidden = false;
+}
+
+function renderClassifyView() {
+  const r = classifyData || {};
+  const sections = r.sections || [];
+  // 老师 2026-12-02：弹窗头部数字改成和顶部「已批改」完全一致（不再显示未给分数——
+  // 那个数含未回评占位卷，会大于已批改，老师看着困惑）。分类内容仍按未给分卷分组，不变。
+  if ($('classifyCount')) $('classifyCount').textContent = String((currentView && currentView.done) || 0);
+  if ($('classifyGroups')) $('classifyGroups').textContent = String(r.groupCount || 0);
+  // 老师 23:54：子代理漏掉的卷显式提示，不让卷悄悄消失（不放错误粗分）
+  if ($('classifyUncovered')) {
+    const n = Number(r.uncovered || 0);
+    $('classifyUncovered').hidden = !n;
+    if (n) $('classifyUncovered').textContent = `还有 ${n} 份没被同类卷代理分到组（等它下一轮补，暂不放本地粗分以免得分点归属错）`;
+  }
+  if ($('classifyFoot')) {
+    $('classifyFoot').textContent = `${r.source === 'mixed' ? '分类来源：同类卷子代理逐张看原卷分组（本地粗分不再并入，避免得分点归属错误）' : (r.source === 'classify-agent' ? '分类来源：同类卷子代理逐张看原卷分组' : (r.source === 'classify-agent-stale' ? '分类来源：同类卷子代理分组（快照仍在刷新，结果可能略旧；不退回本地）' : '分类来源：软件本地临时兜底（子代理结果未就绪，得分点归属仅供参考）'))}。除老师已给分的 ${r.teacherScored || 0} 份，其余 ${r.total || 0} 份按「哪个得分点 + 这个点上学生怎么写的 + 该点得分」分开看。同一张卡片里得分一致，只写这一个点的分，不拿整卷分来混；空白作答单独一格，不跟「写了但不够」的混一起。第一空内部再按得分点1（McG 比 WT 高）、得分点2（CO2 补偿点更低）分开归，这两点问的是两件事，不混一堆。`;
+  }
+  const grid = $('classifyGrid');
+  if (!grid) return;
+  if (!sections.length) { grid.innerHTML = '<div class="pmeta">还没有可归类的卷。</div>'; return; }
+  grid.innerHTML = sections.map(sec => `
+    <div class="classify-sec">
+      <div class="classify-sec-head"><b>${esc(sec.name)}</b>${sec.hint ? `<em class="classify-sec-hint">${esc(sec.hint)}</em>` : ''}<span>${sec.groupCount} 组 · 涉及 ${sec.total} 个作答</span></div>
+      <div class="classify-sec-grid">
+        ${sec.groups.map((g, gi) => {
+          // 这里只显示**这一空**的得分，不显示整卷分：
+          // 同一组本来就是「同一个空、同一种写法」，整卷分还混着别的空，看不出这一空给没给分。
+          const isBlank = String(g.key || '') === '~';
+          // 老师 09:34：一组里得分必须一致，卡片只说这一个得分点的分，不铺一长串 0 分/满分统计。
+          const scoreVals = Object.keys(g.scores || {}).filter(k => k !== '—');
+          const scoreVal = scoreVals.length === 1 ? scoreVals[0] : (g.pointScore != null ? String(g.pointScore) : '');
+          const scoreTag = scoreVal && scoreVal !== '—'
+            ? `<span class="${scoreVal === '0' ? 'classify-zero' : 'classify-tag'}">该点 ${esc(scoreVal)} 分</span>`
+            : '<span class="classify-tag">该点未给分</span>';
+          const bits = [];
+          if (isBlank) bits.push('这一空没写');
+          if (g.sampleText) bits.push(`例：${String(g.sampleText).slice(0, 40)}`);
+          // 组内分数不一致：这一组本来就是「同一空、同一写法」，理论上该同分。
+          // 少数那几份要么 AI 判错，要么是这一组把不同写法并了——都该抽那一份看，
+          // 而不是抽多数里那份（那份是对的，看了也看不出问题）。
+          const pickNo = (g.inconsistent && (g.minorityNos || []).length) ? g.minorityNos[0] : g.sampleNo;
+          const pickLabel = (g.inconsistent && (g.minorityNos || []).length)
+            ? `看少数那份（${esc(simShortNo(pickNo))}）`
+            : `抽一份看（${esc(simShortNo(g.sampleNo))}）`;
+          return `<div class="changed-card classify-card">
+            <div class="classify-top"><b>${g.count} 份</b>${g.source === 'local' ? '<span class="classify-tag">本地粗分</span>' : '<span class="classify-tag">看图分组</span>'}${scoreTag}${g.recheck ? `<span class="classify-tag">待复核 ${g.recheck}</span>` : ''}${g.inconsistent ? `<span class="classify-inc">同组不一致：${g.minority} 份 ${esc(String(g.minorityScore))} 分</span>` : ''}${g.blankScored ? `<span class="classify-inc">标为空白却有 ${g.blankScored} 份给分</span>` : ''}</div>
+            <div class="classify-text"><span class="classify-kind">${esc(g.label || '')}</span></div>
+            <div class="classify-meta">${esc(bits.join(' · '))}</div>
+            <div class="changed-acts"><button class="btn tiny primary classify-pick" data-sk="${esc(sec.k)}" data-g="${gi}" data-no="${esc(pickNo)}">${pickLabel}</button></div>
+          </div>`;
+        }).join('')}
+      </div>
+    </div>`).join('');
+}
+
+function closeClassifyView() {
+  const box = $('classifyView');
+  if (box) box.hidden = true;
+}
+
+function unzoomChangedCard() {
+  changedZoomNo = '';
+  const card = document.querySelector('#changedGrid .changed-card.zoom');
+  if (card) card.classList.remove('zoom');
+  const bd = document.querySelector('#changedView .changed-backdrop');
+  if (bd) bd.remove();
+}
+
+function renderChangedList() {
+  const grid = $('changedGrid');
+  if (!grid) return;
+  const rejRows = rejectedRecords();
+  const mode = changedMode === 'rejected' ? 'rejected' : 'changed';
+  const rows = mode === 'rejected' ? rejRows.slice() : changedRecords().slice();
+  grid.innerHTML = '';
+  // 顶部两个切换：待看改分（AI 改的）/ 已退回（能撤回）
+  const tabNew = document.querySelector('#changedTabs [data-mode="changed"]');
+  const tabRej = $('changedTabRejected');
+  if (tabNew) {
+    tabNew.classList.toggle('on', mode === 'changed');
+    tabNew.textContent = `待看改分 ${changedRecords().length} 份`;
+    tabNew.classList.toggle('ghost', mode !== 'changed');
+  }
+  if (tabRej) {
+    tabRej.hidden = !rejRows.length;
+    tabRej.classList.toggle('on', mode === 'rejected');
+    tabRej.classList.toggle('ghost', mode !== 'rejected');
+    tabRej.textContent = `已退回 ${rejRows.length} 份（可撤回）`;
+  }
+  if ($('changedBar')) {
+    $('changedBar').textContent = mode === 'rejected'
+      ? '这些是你退回过的卷。退错了点卡片底部的「撤回这次退回」，分数和红框会原样恢复成 AI 改过的样子。'
+      : CHANGED_BAR_TEXT;
+    $('changedBar').classList.remove('flash-ok', 'flash-err');
+  }
+  // 待同步的排前面：还没写进网站的，才是老师真正需要瞄一眼的
+  rows.sort((a, b) => {
+    const rank = r => (r.recheckStale ? 0 : (r.siteSyncPending ? 1 : 2));
+    return rank(a) - rank(b);
+  });
+  if ($('changedCount')) $('changedCount').textContent = String(rows.length);
+  if ($('changedSub')) {
+    const bits = [];
+    if (mode === 'rejected') {
+      bits.push('撤回后 AI 的改分会重新生效，并排进待同步');
+    } else {
+      const pending = rows.filter(r => r.siteSyncPending).length;
+      const stale = rows.filter(r => r.recheckStale).length;
+      const synced = rows.length - pending;
+      if (pending) bits.push(`还没同步到网站 ${pending} 份`);
+      if (synced) bits.push(`已同步 ${synced} 份`);
+      if (stale) bits.push(`判例改过后要重判 ${stale} 份`);
+    }
+    $('changedSub').textContent = bits.length ? '（' + bits.join(' · ') + '）' : '';
+  }
+  rows.forEach(r => {
+    const isRej = mode === 'rejected';
+    const score = r.score == null ? null : Number(r.score);
+    const ai = r.aiScore == null ? null : Number(r.aiScore);
+    const rejFrom = r.rejectChangedFrom == null ? null : Number(r.rejectChangedFrom);
+    const card = document.createElement('div');
+    card.className = 'changed-card';
+    card.dataset.no = String(r.no);
+    const shot = document.createElement('div');
+    shot.className = 'changed-shot';
+    if (r.image || r.imageFile) {
+      const im = document.createElement('img');
+      im.src = r.image || '';
+      im.alt = r.no + ' 原卷';
+      shot.appendChild(im);
+      if (!r.image) fillImageElement(im, r);
+    } else {
+      const none = document.createElement('div');
+      none.className = 'changed-why';
+      none.textContent = '这份没有保存原卷图';
+      shot.appendChild(none);
+    }
+    const layer = document.createElement('div');
+    layer.className = 'annotation-layer';
+    shot.appendChild(layer);
+    card.appendChild(shot);
+
+    const meta = document.createElement('div');
+    meta.className = 'changed-meta';
+    const delta = isRej
+      ? `<span class="changed-delta">已退回：AI 改的 ${rejFrom == null ? '—' : rejFrom} 分 → 现在 ${score == null ? '—' : score} 分</span>`
+      : ((ai != null && score != null && ai !== score)
+        ? `<span class="changed-delta">AI ${esc(String(ai))} 分 → 现在 ${esc(String(score))} 分</span>`
+        : `<b>${esc(score == null ? '—' : String(score))} 分</b>`);
+    // 已退回的卷，红框在退回时被作废了，这里画的是退回前那组，方便对照
+    const boxesArr = isRej
+      ? rejectBoxesOf(r)
+      : (Array.isArray(r.annotations) ? r.annotations : []);
+    const boxes = boxesArr.length;
+    const tag = isRej
+      ? '<span class="changed-tag stale">已退回</span>'
+      : (r.recheckStale
+        ? '<span class="changed-tag stale">待重判</span>'
+        : (r.siteSyncPending ? '<span class="changed-tag pending">待同步</span>' : '<span class="changed-tag">已同步</span>'));
+    const boxTag = boxes
+      ? `<span class="changed-tag">${isRej ? '原红框' : '红框'} ${boxes} 处</span>`
+      : '<span class="changed-tag">无红框</span>';
+    meta.innerHTML = `<b>${esc(changedLabelOf(r))}</b>${delta}${tag}${boxTag}`;
+    meta.title = `卷号 ${String(r.no)}${r.paperSecret ? `\n密号 ${r.paperSecret}` : ''}${r.paperTitle ? `\n${r.paperTitle}` : ''}`;
+    card.appendChild(meta);
+
+    const why = document.createElement('div');
+    why.className = 'changed-why';
+    if (isRej) {
+      const at = String(r.rejectChangedAt || '').slice(0, 16).replace('T', ' ');
+      why.textContent = `${at} 你退回了 AI 改的 ${rejFrom == null ? '—' : rejFrom} 分，现在按 AI 原分 ${score == null ? '—' : score} 分。撤回可以恢复成 AI 改的分数。`;
+      why.title = why.textContent;
+    } else {
+      why.textContent = String(r.recheckWhy || r.reason || r.teacherComment || '按判例改分').slice(0, 120);
+      why.title = String(r.recheckWhy || r.reason || '');
+    }
+    card.appendChild(why);
+
+    const acts = document.createElement('div');
+    acts.className = 'changed-acts';
+    if (isRej) {
+      // 撤回：把这次退回原样撤销（分数、红框、来源、AI 结论一起回来）
+      const unBtn = document.createElement('button');
+      unBtn.className = 'btn tiny changed-undo';
+      unBtn.type = 'button';
+      unBtn.dataset.undo = String(r.no);
+      unBtn.textContent = `撤回这次退回（恢复成 ${rejFrom == null ? 'AI 改的' : rejFrom + ' 分'}）`;
+      unBtn.title = '撤回后退回前的分数、红框、AI 复核结论都会回来，并排进待同步重写一次网站';
+      acts.appendChild(unBtn);
+    } else {
+      // 驳回：单份退回 AI 原分（相当于老师亲手定分），顺手把这个分歧记成判例
+      const rejBtn = document.createElement('button');
+      rejBtn.className = 'btn tiny ghost changed-reject';
+      rejBtn.type = 'button';
+      rejBtn.dataset.reject = String(r.no);
+      rejBtn.textContent = '这份不对，退回 AI 原分';
+      rejBtn.title = `驳回这份改分：${score == null ? '—' : score} 分 → 退回 AI 原分 ${ai == null ? '—' : ai} 分，并把这次分歧记成判例`;
+      acts.appendChild(rejBtn);
+    }
+    card.appendChild(acts);
+
+    grid.appendChild(card);
+    // 红框必须叠在原图上才能看出「分和框对不对得上」
+    boxesArr.forEach((a, i) => {
+      const d = document.createElement('div');
+      d.className = 'annotation-box';
+      d.style.left = (Number(a.x) || 0) + '%';
+      d.style.top = (Number(a.y) || 0) + '%';
+      d.style.width = (Number(a.w) || 0) + '%';
+      d.style.height = (Number(a.h) || 0) + '%';
+      d.textContent = annotationLabelOf(a, i);
+      layer.appendChild(d);
+    });
+  });
+}
+
+// 驳回一份 AI 改的分：退回 AI 原分，并把这次分歧记成判例（AI 下次按老师的口径判）
+// 只点一下，不弹二次确认——老师在抽看，流程不能比看一眼还重。
+// 反馈必须在弹窗里面：提示条（toast）以前是 z-index 99，被 z-index 130 的弹窗整块盖住，
+// 老师点了只看到「没反应」（2026-11-29 03:27 就是这么误会成按钮坏了）。
+const CHANGED_BAR_TEXT = '点任意一份放大看红框和理由；觉得不对就点卡片底部的「退回 AI 原分」，AI 改的分不会自己变成老师分。';
+function changedBarFlash(msg, isErr) {
+  const bar = $('changedBar');
+  if (!bar) return;
+  bar.textContent = msg;
+  bar.classList.remove('flash-ok', 'flash-err');
+  bar.classList.add(isErr ? 'flash-err' : 'flash-ok');
+  clearTimeout(changedBarFlash._t);
+  changedBarFlash._t = setTimeout(() => {
+    bar.textContent = CHANGED_BAR_TEXT;
+    bar.classList.remove('flash-ok', 'flash-err');
+  }, 6000);
+}
+
+async function rejectChangedScore(no, btn) {
+  if (!no) return;
+  if (!window.api.sessionRejectChange) { toast('当前版本不支持驳回，请更新软件', true); return; }
+  const recs = (currentSession && currentSession.records) || [];
+  const rec = recs.find(r => String(r.no) === String(no)) || {};
+  const oldScore = rec.score == null ? '—' : rec.score;
+  const aiScore = rec.aiScore == null ? '—' : rec.aiScore;
+  if (btn) { btn.disabled = true; btn.textContent = '驳回中…'; }
+  changedBarFlash(`正在退回 ${changedLabelOf(rec)}…（${oldScore} 分 → AI 原分 ${aiScore} 分）`, false);
+  let r;
+  try { r = await window.api.sessionRejectChange({ no, why: '抽看后驳回 AI 改分' }); }
+  catch (e) { r = { ok: false, error: String((e && e.message) || e) }; }
+  finally { if (btn) { btn.disabled = false; btn.textContent = '这份不对，退回 AI 原分'; } }
+  if (!r || !r.ok) {
+    changedBarFlash(`没能退回：${(r && r.error) || '未知原因'}`, true);
+    toast((r && r.error) || '驳回失败', true);
+    return;
+  }
+  unzoomChangedCard();       // 放大态指向的是旧卡片节点，列表重建前先收回
+  await refreshSession();
+  renderChangedList();
+  const tail = r.needWrite
+    ? '；这份已经写进网站了，同步时会把分改回去'
+    : '；网站还是原分，不用再同步这份';
+  const staleN = Number((currentView && currentView.caseStale) || 0);
+  const msg = `已退回 ${changedLabelOf(rec)}：${oldScore} 分 → AI 原分 ${aiScore} 分${tail}`
+    + (staleN ? `；另外 ${staleN} 份同类改分会按新判例重判` : '');
+  changedBarFlash(msg + '　退错了点上面「已退回」标签就能撤回', false);   // 弹窗内反馈，一定看得见
+  toast(msg);
+}
+
+// 撤回一次退回：分数、红框、AI 复核结论一起回来
+async function undoRejectedScore(no, btn) {
+  if (!no) return;
+  if (!window.api.sessionRejectUndo) { toast('当前版本不支持撤回，请更新软件', true); return; }
+  const recs = (currentSession && currentSession.records) || [];
+  const rec = recs.find(r => String(r.no) === String(no)) || {};
+  if (btn) { btn.disabled = true; btn.textContent = '撤回中…'; }
+  changedBarFlash(`正在撤回 ${changedLabelOf(rec)} 的退回…`, false);
+  let r;
+  try { r = await window.api.sessionRejectUndo({ no }); }
+  catch (e) { r = { ok: false, error: String((e && e.message) || e) }; }
+  finally { if (btn) { btn.disabled = false; } }
+  if (!r || !r.ok) {
+    changedBarFlash(`没能撤回：${(r && r.error) || '未知原因'}`, true);
+    toast((r && r.error) || '撤回失败', true);
+    return;
+  }
+  await refreshSession();
+  if (!rejectedRecords().length) changedMode = 'changed';
+  renderChangedList();
+  const bits = [`已撤回 ${changedLabelOf(rec)} 的退回：分数恢复成 ${r.score} 分`];
+  if (r.restoredBoxes) bits.push(`红框恢复 ${r.restoredBoxes} 处`);
+  if (r.clearedStale) bits.push(`收回了 ${r.clearedStale} 份「待重判」`);
+  bits.push('这份会重新排进待同步');
+  changedBarFlash(bits.join('；'), false);
+  toast(bits.join('；'));
+}
+
+function zoomChangedCard(card) {
+  if (!card) return;
+  if (card.classList.contains('zoom')) { unzoomChangedCard(); return; }
+  unzoomChangedCard();
+  const bd = document.createElement('div');
+  bd.className = 'changed-backdrop';
+  bd.addEventListener('click', unzoomChangedCard);
+  $('changedView').appendChild(bd);
+  card.classList.add('zoom');
+  changedZoomNo = card.dataset.no || '';
+}
+
+
+function markAllViewed() {
+  const items = (currentView && currentView.gate && currentView.gate.items) || [];
+  items.forEach(i => viewedItems.add(i.no));
+  closeBatchView();
+  renderSession();
+  toast(`本轮 ${items.length} 份原卷已标记查看，可直接核对或改分`);
+}
+
+function samePaperNo(a, b) {
+  const x = String(a == null ? '' : a).trim();
+  const y = String(b == null ? '' : b).trim();
+  if (!x || !y) return false;
+  if (x === y) return true;
+  if (/^\d+$/.test(x) && /^\d+$/.test(y)) return Number(x) === Number(y);
+  return false;
+}
+
+function normPaperUrl(u) {
+  const s = String(u || '').trim().split('#')[0];
+  if (!s) return '';
+  try {
+    const x = new URL(s, window.location.href);
+    // 只比「哪张扫描图 + 哪个裁剪区域」：签名、Expires、security-token 每次刷新都会变，
+    // 把它们算进去会导致同一份卷的旧记录 URL 永远对不上新读到的 URL（实测 414609268）。
+    const proc = x.searchParams.get('x-oss-process') || '';
+    const crop = (proc.match(/crop[^/]*/i) || [''])[0];
+    return x.pathname + (crop ? '|' + crop : '');
+  } catch { return s; }
+}
+
+function paperUrlMatches(rec, paper) {
+  const a = normPaperUrl(rec && rec.paperUrl);
+  const b = normPaperUrl(paper && paper.url);
+  if (!a || !b) return true;
+  return a === b;
+}
+
+// 原图指纹：不认 URL、不认文件字节，认「看起来是不是同一张图」。
+// 网站换 token 后同一张图会重新压缩；只比 base64 会漏，所以用 17×16 灰度 dHash（256 位）。
+async function imageFingerprint(dataURL) {
+  const src = String(dataURL || '');
+  if (!src) return '';
+  const img = await new Promise((resolve, reject) => {
+    const i = new Image();
+    i.onload = () => resolve(i);
+    i.onerror = reject;
+    i.src = src;
+  });
+  const w = 17, h = 16;
+  const cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const cx = cv.getContext('2d');
+  cx.drawImage(img, 0, 0, w, h);
+  const px = cx.getImageData(0, 0, w, h).data;
+  const gray = [];
+  for (let i = 0; i < px.length; i += 4) gray.push(0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2]);
+  let bits = '';
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w - 1; x++) bits += gray[y * w + x] > gray[y * w + x + 1] ? '1' : '0';
+  }
+  return bits;
+}
+
+function hammingBits(a, b) {
+  if (!a || !b || a.length !== b.length) return 999;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) d++;
+  return d;
+}
+
+// 同一张卷：先比原始 base64（最快），再比 dHash。不同卷实测距离通常 >30，同卷重编码 ≤12。
+async function samePaperImage(a, b) {
+  const da = String(a || ''), db = String(b || '');
+  if (!da || !db) return false;
+  const ba = da.includes(',') ? da.split(',')[1] : da;
+  const bb = db.includes(',') ? db.split(',')[1] : db;
+  if (ba && ba === bb) return true;
+  try {
+    const [fa, fb] = await Promise.all([imageFingerprint(da), imageFingerprint(db)]);
+    return hammingBits(fa, fb) <= 12;
+  } catch (e) {
+    return false;
+  }
+}
+
+// 网站首次进入阅卷页会弹「阅卷小提示」，自动点「不再提示」，不留给老师操作
+const SITE_DISMISS_TIP_CODE = `(() => {
+  const ns = Array.from(document.querySelectorAll('button,a,span,div'));
+  const b = ns.find(n => {
+    const t = (n.innerText || n.value || '').replace(/\\s/g, '');
+    return t === '不再提示' && n.offsetParent !== null;
+  });
+  if (b) { b.click(); return { ok: true, text: b.innerText }; }
+  return { ok: false };
+})()`;
+
+async function dismissSiteTips() {
+  try { await window.api.siteEval(SITE_DISMISS_TIP_CODE); } catch (e) {}
+}
+
+function fmtSiteTime(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: false
+  }).formatToParts(d);
+  const p = {};
+  parts.forEach(x => { if (x.type !== 'literal') p[x.type] = x.value; });
+  return `${p.year}/${p.month}/${p.day} ${Number(p.hour)}:${p.minute}`;
+}
+
+async function siteEvalSafe(code) {
+  try { return await window.api.siteEval(code); }
+  catch (e) { return { ok: false, error: e.message }; }
+}
+
+// 回评面板可能在任务列表/其它阅卷页不存在；先自动回到当前任务，再找「回评」按钮。
+// F272（老师 2026-12-10 01:47 真站确认：判完24题后有"已完成阅卷任务"弹窗挡着、回评入口在答题卡页顶部但被挡）：
+// F234 主流程里本就有针对性关这个弹窗的逻辑，但读回评表(ensureReviewPanel)用的是 F243 通用关法
+// （只认 ×/不再提示），关不掉"已完成阅卷任务"弹窗→诊断 modal-close closed:0 clicked:0→回评表读到0行。
+// 抽成公共函数，ensureReviewPanel 每轮先调它关掉判完弹窗，回评入口就露出来了（老师确认"留在本页、原位置"）。
+async function closeFinishModalIfAny() {
+  try {
+    const r = await siteEvalSafe(`(() => {
+      const vis = n => !!(n && n.offsetParent !== null);
+      const txt = document.body.innerText || '';
+      if (!/已完成阅卷任务|老师您辛苦|易错点描述/.test(txt)) return { ok:false, found:false };
+      // 只关"已完成阅卷任务"这个 modal，不碰其它、不点"返回任务列表"（留在本页）
+      const modals = Array.from(document.querySelectorAll('.modal.in, .modal.show, [role=dialog]')).filter(vis)
+        .filter(m => /已完成阅卷任务|老师您辛苦|易错点/.test(m.innerText || ''));
+      const closeOne = m => {
+        const c = Array.from(m.querySelectorAll('[data-dismiss=modal],.close,button,a,span'))
+          .find(n => vis(n) && (/^×$|^✕$|^X$|^关闭$/.test((n.innerText||'').trim()) || n.getAttribute('data-dismiss')==='modal'));
+        if (c) { c.click(); return true; }
+        return false;
+      };
+      // F348（老师18:18「是不是有两个弹窗」）：一些情况下"易错点描述"+"阅卷小提示"两个叠加，
+      // 旧 some() 只关第一个就返回→第二个还挡着→每轮关一个→网站再弹→死循环(诊断18次closed:true)。
+      // 改成遍历全关，一轮关干净；记录总数和关掉数便于诊断。
+      let closedN = 0;
+      for (const m of modals) { if (closeOne(m)) closedN++; }
+      const closed = closedN > 0;
+      if (!closed) {
+        const x = Array.from(document.querySelectorAll('button,a,span,div')).find(n =>
+          vis(n) && /^×$|^✕$/.test((n.innerText||'').trim()) && /已完成阅卷任务|老师您辛苦/.test((n.closest('.modal,[role=dialog]')||document.body).innerText||''));
+        if (x) { x.click(); closedN++; }
+      }
+      try { if (typeof jQuery !== 'undefined' && jQuery.fn.modal) jQuery('.modal.in,.modal.show').modal('hide'); } catch (e) {}
+      return { ok:true, found:true, closed: closedN > 0, modalN: modals.length, closedN };
+    })()`);
+    if (r && r.value && r.value.found) {
+      try { window.api.tailDiagWrite('reconcile-close-finish-modal', { closed: !!(r.value.closed), modalN: r.value.modalN, closedN: r.value.closedN }); } catch (e) {}
+      await sleep(600);
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+// F273 诊断（老师"还是读不出"）：第一次调用时把页面真实 DOM dump 到诊断文件——
+// 当前所有可见 modal 的文字/按钮、回评面板和回评按钮的实际情况。点一次就能定位，不再猜。
+let _reviewPanelDumpDone = false;
+async function dumpReviewPanelDomOnce() {
+  if (_reviewPanelDumpDone) return;
+  _reviewPanelDumpDone = true;
+  try {
+    // F274：软件重启后受控窗口可能没重建（诊断铁证"受控窗口未打开"）→ 读回评表全是空。
+    // 探测到窗口没开就用 openGradingSite 重建（它内部 ensureGradingWin + loadURL），再往下 dump/读。
+    let probe = await siteEvalSafe('(()=>location.pathname)()');
+    if (probe && probe.ok === false && /受控窗口未打开|未打开/.test(String(probe.error || ''))) {
+      try {
+        const site = (cfg && cfg.siteUrl) || '';
+        await window.api.openGradingSite(site);
+        for (let w = 0; w < 8; w++) { await sleep(500); probe = await siteEvalSafe('(()=>location.pathname)()'); if (probe && probe.ok) break; }
+        try { window.api.tailDiagWrite('reconcile-window-reopened', { site, ok: !!(probe && probe.ok), path: probe && probe.value }); } catch (e) {}
+      } catch (e) { try { window.api.tailDiagWrite('reconcile-window-reopen-fail', { error: String(e && e.message || e) }); } catch (e2) {} }
+    }
+    const r = await siteEvalSafe(`(() => {
+      const vis = n => !!(n && n.offsetParent !== null);
+      // 所有可见 modal / dialog 的文字与按钮
+      const modals = Array.from(document.querySelectorAll('.modal,[role=dialog],.layui-layer,[class*=dialog]'))
+        .filter(vis).filter(m => getComputedStyle(m).display !== 'none')
+        .slice(0, 8).map(m => ({
+          cls: (m.className || '').toString().slice(0, 120),
+          text: (m.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 300),
+          buttons: Array.from(m.querySelectorAll('button,a,span,[data-dismiss]')).filter(vis)
+            .slice(0, 20).map(b => ((b.innerText || '').trim() || b.getAttribute('data-dismiss') || b.className || '').slice(0, 60))
+        }));
+      // body 里跟"完成/辛苦/回评/阅卷"相关的文字片段
+      const body = (document.body.innerText || '').replace(/\\s+/g, ' ');
+      const hints = [];
+      for (const kw of ['已完成','辛苦','回评','阅卷任务','易错']) {
+        const i = body.indexOf(kw);
+        if (i >= 0) hints.push(kw + ':' + body.slice(Math.max(0,i-20), i+60));
+      }
+      // 回评入口按钮：所有含"回评"的可见元素
+      const reviewBtns = Array.from(document.querySelectorAll('a,button,span,div,li'))
+        .filter(vis).filter(n => /回评/.test((n.innerText||'')))
+        .slice(0, 15).map(n => ({ tag:n.tagName, text:(n.innerText||'').replace(/\\s+/g,' ').trim().slice(0,40), onclick:(n.getAttribute('onclick')||'').slice(0,80), cls:(n.className||'').toString().slice(0,60) }));
+      const panel = document.getElementById('reviewPanel');
+      return { ok:true, path:location.pathname, modals, hints, reviewBtns,
+        reviewPanelExists: !!panel, reviewPanelVisible: !!(panel && vis(panel) && getComputedStyle(panel).display !== 'none'),
+        reviewTabRows: document.querySelectorAll('#reviewTab tbody tr').length };
+    })()`);
+    try { window.api.tailDiagWrite('reconcile-dom-dump', r && r.value ? r.value : { raw: r }); } catch (e) {}
+  } catch (e) { try { window.api.tailDiagWrite('reconcile-dom-dump', { error: String(e && e.message || e) }); } catch (e2) {} }
+}
+
+async function ensureReviewPanel() {
+  // F302（老师诊断包「接管顺序有问题」：新建向导期间旧回评任务还在关弹窗/开面板、闪5秒）：
+  // 向导期间把网站让给向导——回评面板是本轮批改/复核的收尾操作，新任务开始时不该再碰网站。
+  // 放弃只影响"打开面板"（不改任何分数、不丢已录成绩），调用方 siteReviewRescore 会报失败。
+  if (newTaskWizard || siteAwaitTeacherStart) {
+    try { window.api.tailDiagWrite('F302-ensureReviewPanel-skip', { newTaskWizard, siteAwaitTeacherStart }); } catch (e) {}
+    return { ok: false, error: '新建任务向导期间不打开回评面板（旧任务收尾已停）' };
+  }
+  await dumpReviewPanelDomOnce();
+  for (let i = 0; i < 4; i++) {
+    // F349（老师18:21截图）：受控窗口停在"完成任务"弹窗关掉后的空白页(bodyLen=249、无工具栏/回评按钮)，
+    // 正常阅卷页 bodyLen 上万且有"下载图片/帮助/回评/设置"工具栏。空白页上找不到回评按钮→死循环。
+    // 检测到空白页就强制 ensureSiteOpen(true)：退出到 /mark/ → 重登 → 重进阅卷页，恢复正常页面。
+    try {
+      const blank = await siteEvalSafe(`(() => {
+        const len = (document.body && document.body.innerText || '').replace(/\\s+/g,'').length;
+        const hasBar = /下载图片|异常卷提交|回评|设置/.test(document.body ? document.body.innerText : '');
+        return { ok:true, len, hasBar, path: location.pathname };
+      })()`);
+      const bv = blank && blank.value;
+      if (bv && bv.ok && bv.len < 500 && !bv.hasBar && i < 2) {
+        try { window.api.tailDiagWrite('reconcile-blank-page-recover', { len: bv.len, path: bv.path, i }); } catch (e) {}
+        try { await ensureSiteOpen(true); } catch (e) {}
+        await sleep(1200);
+      }
+    } catch (e) {}
+    // F272：每轮先关掉"已完成阅卷任务"弹窗（挡住答题卡页顶部的回评入口）
+    await closeFinishModalIfAny();
+    // F243（老师三张截图：判完弹"赐稿点描述"+"阅卷小提示"两个叠加弹窗，挡住右上角回评入口）：
+    // 每轮先关掉所有可见 modal（点× / 不再提示 / jQuery modal hide），再找回评按钮。
+    // 关弹窗只点关闭控件，绝不点"提交/返回任务列表"（那会改网站数据/离页）。
+    const modalClose = await siteEvalSafe(`(() => {
+      const vis = n => !!(n && n.offsetParent !== null);
+      const modals = Array.from(document.querySelectorAll('.modal,[role=dialog]')).filter(vis)
+        .filter(m => getComputedStyle(m).display !== 'none');
+      let clicked = 0;
+      for (const m of modals) {
+        // 内层"阅卷小提示"有"不再提示"和×；外层"赐稿点描述"只有×
+        const closeBtn = Array.from(m.querySelectorAll('[data-dismiss=modal],.close,button,a,span'))
+          .find(n => vis(n) && (/^(×|✕|X)$/.test((n.innerText||'').trim()) || (n.innerText||'').trim()==='不再提示'));
+        if (closeBtn) { closeBtn.click(); clicked++; continue; }
+        try { if (typeof jQuery !== 'undefined' && jQuery.fn.modal) jQuery(m).modal('hide'); clicked++; } catch (e) {}
+      }
+      return { ok:true, closed: modals.length, clicked };
+    })()`);
+    try { window.api.tailDiagWrite('reconcile-modal-close', { i, closed: modalClose && modalClose.value && modalClose.value.closed, clicked: modalClose && modalClose.value && modalClose.value.clicked }); } catch (e) {}
+    const r = await siteEvalSafe(`(() => {
+      const panel = document.getElementById('reviewPanel')
+        || Array.from(document.querySelectorAll('[id]')).find(n => /review/i.test(n.id) && /panel/i.test(n.id) && n.offsetParent !== null);
+      const visible = !!panel && getComputedStyle(panel).display !== 'none';
+      const rowCount = document.querySelectorAll('#reviewTab tbody tr').length;
+      // 网站必须用真实「回评」按钮打开：Mark.showReview() 不带参数会初始化出空 DataTable
+      const all = Array.from(document.querySelectorAll('a,button,span,div,li'));
+      const realBtn = all.find(n => n.offsetParent !== null && /Mark\\.showReview\\(/.test(n.getAttribute('onclick') || ''));
+      const textBtn = !realBtn && all.find(n => {
+        const t = (n.innerText || '').replace(/\\s+/g, '').trim();
+        return n.offsetParent !== null && t && t.length <= 10
+          && (/^(回评|查看回评|回评记录|批阅记录)$/.test(t)
+            || (t.includes('回评') && !/待回评|已回评|回评意见/.test(t)));
+      });
+      if (visible && rowCount > 0) return { ok:true };
+      if (realBtn) { realBtn.click(); return { ok:true, opened:true, by:'real-button', text:(realBtn.innerText||'').trim() }; }
+      if (textBtn) { textBtn.click(); return { ok:true, opened:true, by:'button', text:(textBtn.innerText||'').trim() }; }
+      if (typeof Mark !== 'undefined' && typeof Mark.showReview === 'function') {
+        // 最后兜底：从页面已有 onclick 里解析网站自己传的参数
+        const html = document.documentElement.outerHTML;
+        const mm = html.match(/Mark\\.showReview\\(\\s*(['"])(.*?)\\1\\s*,\\s*(['"])(.*?)\\3/);
+        if (mm) { Mark.showReview(mm[2], mm[4]); return { ok:true, opened:true, by:'Mark.showReview(args)' }; }
+        Mark.showReview();
+        return { ok:true, opened:true, by:'Mark.showReview' };
+      }
+      return { ok:false, error:'未找到回评面板或回评按钮', href:location.href };
+    })()`);
+    if (r && r.ok && r.value && r.value.ok) {
+      // 原来固定 sleep 1200ms：假站/真站记录行常常 300ms 就渲染好了，白等近 1 秒。
+      // 改成 250ms 一查、查满 1200ms 为止：快就快走，慢的时候总等待不变，不牺牲正确性。
+      let rows = 0;
+      for (let w = 0; w < 5; w++) {
+        const check = await siteEvalSafe(`(() => {
+          const panel = document.getElementById('reviewPanel')
+            || Array.from(document.querySelectorAll('[id]')).find(n => /review/i.test(n.id) && /panel/i.test(n.id) && n.offsetParent !== null);
+          const rows = document.querySelectorAll('#reviewTab tbody tr').length;
+          return { ok: !!panel && getComputedStyle(panel).display !== 'none' && rows > 0, rows };
+        })()`);
+        rows = Math.max(0, Number(check && check.value && check.value.rows) || 0);
+        if (check && check.ok && check.value && check.value.ok) return { ok:true, rows };
+        // 最后一份还没出记录就别再睡满 250ms，直接落到外层重试（siteClickTask 再点一次任务）
+        if (w < 4) await sleep(250);
+      }
+    }
+    if (i < 3) {
+      try { await siteClickTaskForCurrent(); } catch (e) {}
+      await sleep(1600);
+    }
+  }
+  return { ok: false, error: '未找到回评面板或回评按钮（记录列表仍为空）' };
+}
+
+// 回评记录定位：密号 → 批改时间 → 目标分/AI 原分/旧分 → 逐张点开答题卡比对卷号/密号/原图地址。
+// 只认批阅记录表 #reviewTab 的数据行；DataTables 默认 15 行一页，先展开全部再找，避免误点页面上的其他表格。
+const REVIEW_ROW_SELECTOR = '#reviewTab tbody tr';
+
+async function locateReviewRow(secret, time, rec, targetScore) {
+  const rowsExpr = `Array.from(document.querySelectorAll('#reviewTab tbody tr')).filter(tr => tr.querySelector('td'))`;
+  // 分页会隐藏目标记录：用网站自己的 DataTables API 展开全部；兼容没有 DataTables 的站点
+  const prep = await siteEvalSafe(`(() => {
+    try {
+      if (window.jQuery && window.jQuery('#reviewTab').DataTable) {
+        const dt = window.jQuery('#reviewTab').DataTable();
+        if (dt && dt.page && dt.page.len) dt.page.len(-1).draw(false);
+      }
+    } catch (e) {}
+    return { ok:true, count:${rowsExpr}.length };
+  })()`);
+  let count = Math.max(0, Number(prep && prep.value && prep.value.count) || 0);
+  for (let w = 0; w < 12 && !count; w++) {
+    const c = await siteEvalSafe(`(() => ${rowsExpr}.length)()`);
+    count = Math.max(0, Number(c && c.value) || 0);
+    if (count > 0) break;
+    await sleep(300);
+  }
+  if (!count) {
+    return { ok: false, error: '回评记录列表为空或未能识别批阅记录表，请确认已点开网站「回评」', rows: 0 };
+  }
+
+  // 回评列表是**分页**的（实测一页 15 条 × 31 页；`page.len(-1)` 有时生效有时不生效），
+  // 目标那一行大概率不在当前页。认行规则不变（密号 = 行 id `row_<密号>`），
+  // 这里只是先把那一页翻出来 —— 否则「行找不到」会被误报成「网页未显示对应密号」。
+  // 注意：密号不在 id 里时**不能马上判「不在列表」**。网站的回评表是「先有 0 分提交、后有这一行」，
+  // 有时 0 分落地比回评晚几十秒；这一次找不到，下一次（或按提交时间前后找）就能找到。
+  // 所以这里只记 `secretMissing`，继续走「提交时间 → 分数 → 逐张比对原卷」的兜底。
+  let secretMissing = false;
+  if (secret && !(await siteEvalSafe(`(() => !!document.getElementById(${JSON.stringify('row_' + secret)}))()`))?.value) {
+    const flipped = await siteEvalSafe(`(() => {
+      const secret = ${JSON.stringify(secret)};
+      const jq = window.jQuery;
+      if (!jq || !jq('#reviewTab').DataTable) return { ok:false, reason:'no-datatable' };
+      const dt = jq('#reviewTab').DataTable();
+      let info = dt.page.info();
+      // 先试着一次全展开；不行就一页页翻，翻到那一份为止
+      try { if (info.pageSize > 0 && info.pages > 1) { dt.page.len(-1).draw(false); } } catch (e) {}
+      if (document.getElementById('row_' + secret)) return { ok:true, by:'len-all' };
+      info = dt.page.info();
+      const pages = Math.max(1, Number(info.pages) || 1);
+      for (let i = 0; i < pages; i++) {
+        dt.page(i).draw(false);
+        if (document.getElementById('row_' + secret)) return { ok:true, by:'page', page:i, pages };
+      }
+      return { ok:false, reason:'not-in-list', pages };
+    })()`);
+    const fv = flipped && flipped.value;
+    if (fv && fv.ok) await sleep(500);
+    else secretMissing = true;
+  }
+
+  const scoreSet = [...new Set([targetScore, rec && rec.aiScore, rec && rec.score]
+    .map(v => Number(v)).filter(v => Number.isFinite(v)))]
+    // 0 分不能当兜底线索：回评列表里 0 分一大片，按 0 分筛必然挑中别人那一行。
+    .filter(v => Math.abs(v) > 1e-6);
+  // 同分多行时，用卷号/密号再筛一次，避免点错人
+  const hints = [...new Set([rec && rec.paperTitle, rec && rec.no]
+    .map(v => String(v || '').trim()).filter(v => v && v.length <= 40))];
+  // 反推：会话里其它卷已经占用的密号先排除。回评表里同分钟、同分的行很多，
+  // 「不是已知任何一份」本身就是一条很强的线索；剩下的再用原图指纹确认。
+  // 注意要把「这一份自己」排除在排除名单之外，否则候选会被自己挤掉。
+  const selfSecret = String((rec && (rec.paperSecret || rec.secret)) || '').trim();
+  const knownSecrets = [...new Set((((typeof currentSession !== 'undefined' && currentSession) || {}).records || [])
+    .map(r => String((r && r.paperSecret) || '').trim())
+    .filter(s => s && s !== selfSecret))];
+
+  // 密号能在 id 里找到时，先用「密号 → 提交时间 → 分数」快速认行。
+  // 密号不在 id 里时不能拿「时间/分数」直接点第一行：同分、同分钟的行很多，必须点开比对原卷，
+  // 所以下面会先按提交时间前后 5 分钟圈出候选，再逐张比对卷号/密号/原图地址。
+  if (!secretMissing) {
+    const fast = await siteEvalSafe(`(() => {
+    const secret = ${JSON.stringify(secret)};
+    const time = ${JSON.stringify(time)};
+    const scoreSet = ${JSON.stringify(scoreSet)};
+    const hints = ${JSON.stringify(hints)};
+    const norm = s => String(s || '').replace(/\\s+/g, '').replace(/[-/]/g, '');
+    // 分值列必须按表头定位；直接扫所有单元格会把「序号 003」误当成 3 分
+    const ths = Array.from(document.querySelectorAll('#reviewTab thead th'));
+    let scoreIdx = ths.findIndex(th => /分值|分数|得分/.test((th.innerText || '')));
+    if (scoreIdx < 0) scoreIdx = 1;
+    const scoreOf = tr => {
+      const c = (tr.cells || [])[scoreIdx];
+      if (!c) return null;
+      const m = /^\\s*(\\d+(?:\\.\\d+)?)\\s*分?\\s*$/.exec((c.innerText || '').trim());
+      return m ? Number(m[1]) : null;
+    };
+    const rows = ${rowsExpr};
+    let cand = [];
+    if (secret) cand = rows.filter(tr => tr.id === 'row_' + secret || norm(tr.innerText).includes(norm(secret)));
+    if (!cand.length && time) {
+      cand = rows.filter(tr => Array.from(tr.cells || []).some(c => norm(c.innerText).includes(norm(time))));
+    }
+    if (!cand.length && time) {
+      const hm = ((time.match(/(?:^|\\s)(\\d{1,2}:\\d{2})/) || [])[1]) || time.slice(-5);
+      cand = rows.filter(tr => Array.from(tr.cells || []).some(c => String(c.innerText || '').includes(hm)));
+    }
+    if (!cand.length && scoreSet.length) {
+      cand = rows.filter(tr => scoreSet.some(v => Math.abs(scoreOf(tr) - v) < 1e-6));
+    }
+    if (cand.length > 1 && scoreSet.length) {
+      const sc = cand.filter(tr => scoreSet.some(v => Math.abs(scoreOf(tr) - v) < 1e-6));
+      if (sc.length) cand = sc;
+    }
+    if (cand.length > 1 && hints.length) {
+      const hi = cand.filter(tr => hints.some(h => norm(tr.innerText).includes(norm(h))));
+      if (hi.length) cand = hi;
+    }
+    const row = cand[0] || null;
+    if (!row) return { ok:false, error:'未在批阅记录列表中按密号/时间/分数找到对应记录', rows:rows.length };
+    // 回评表可能滚到很下面：先滚到可视区，再用真实鼠标事件点，
+    // 单靠 row.click() 在某些行上不触发（实测过：行找到了、卷没打开，后面被密号校验拦下）
+    try { row.scrollIntoView({ block: 'center' }); } catch (e) {}
+    try {
+      for (const t of ['mousedown', 'mouseup', 'click']) {
+        row.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window }));
+      }
+    } catch (e) {}
+    return { ok:true, by:'fast', rowId:row.id, candidates:cand.length, cells:Array.from(row.cells || []).map(c => (c.innerText || '').trim()) };
+  })()`);
+    if (fast && fast.ok && fast.value && fast.value.ok) return fast.value;
+  }
+
+  // 密号不在 id 里：按提交时间前后 5 分钟圈候选。圈不到就直接如实说「当初 0 分没提交成功」，
+  // 别再扫 499 行、也别再说成「网页未显示对应密号」—— 老师看不懂。
+  let order = null;
+  if (secretMissing) {
+    const picked = await siteEvalSafe(`(() => {
+      const rows = ${rowsExpr};
+      const time = ${JSON.stringify(time)};
+      const known = new Set(${JSON.stringify(knownSecrets)});
+      const t0 = Date.parse(String(time || '').replace(/-/g, '/'));
+      const near = [];
+      rows.forEach((tr, i) => {
+        const id = String(tr.id || '').replace(/^row_/, '');
+        if (known.has(id)) return; // 已被会话里别的卷占用，不可能是这一份
+        const cells = Array.from(tr.cells || []).map(c => (c.innerText || '').trim());
+        // 不靠正则认时间：日期可能写成 2026/11/29 或 2026-11-29，长度 + Date.parse 更稳
+        const cell = cells.find(x => x.length >= 16 && x.indexOf(':') > 0 && Number.isFinite(Date.parse(x.replace(/-/g, '/'))));
+        if (!cell) return;
+        const t = Date.parse(cell.replace(/-/g, '/'));
+        if (Number.isFinite(t) && Number.isFinite(t0) && Math.abs(t - t0) <= 5 * 60000) near.push({ i, d: Math.abs(t - t0) });
+      });
+      // 离提交时间最近的先看，少点几张图
+      near.sort((a, b) => a.d - b.d);
+      return { ok: true, near: near.map(x => x.i), total: rows.length };
+    })()`);
+    const pv = picked && picked.value;
+    const near = (pv && Array.isArray(pv.near)) ? pv.near : [];
+    if (!near.length) {
+      return {
+        ok: false,
+        noRow: true,
+        rows: count,
+        error: `密号 ${secret || '(空)'} 不在批阅记录里，提交时间 ${time || '(空)'} 前后 5 分钟也没有记录`
+          + `（共 ${count} 条）—— 这份当初的 0 分没有提交成功，网站没有它可改`
+      };
+    }
+    order = near;
+  } else {
+    order = Array.from({ length: count }, (_, i) => i);
+  }
+
+  for (const i of order) {
+    const click = await siteEvalSafe(`(() => {
+      const tr = ${rowsExpr}[${i}];
+      if (!tr) return { ok:false };
+      tr.click();
+      return { ok:true, rowId:tr.id, cells:Array.from(tr.cells || []).map(c => (c.innerText || '').trim()) };
+    })()`);
+    if (!(click && click.ok && click.value && click.value.ok)) continue;
+    // 反推第二道：万一候选里混进了别的卷已占用的密号，直接跳过，绝不点开改分
+    const rowSecret = String(click.value.rowId || '').replace(/^row_/, '');
+    if (rowSecret && knownSecrets.includes(rowSecret)) continue;
+    // 点行后只留很短的渲染时间；下面还会用卷号/密号/原卷图三重校验，不靠加长 sleep 保正确。
+    await sleep(200);
+    let paper = null;
+    try { paper = await window.api.siteReadPaper(); } catch (e) { paper = null; }
+    if (!paper || !paper.ok) continue;
+    const sameNo = !!rec && !!paper.no && String(paper.no) === String(rec.no);
+    const sameSecret = !!secret && String(paper.secret || '') === secret;
+    const sameUrl = !!rec && !!paper.url && paperUrlMatches(rec, paper);
+    let sameImg = false;
+    // 真比对图片本身：URL 路径/裁剪区域相同也可能因为网站重发而换图，
+    // 原图指纹（dHash）才是「同一张卷」的直接证据；候选行一律验一次。
+    if (rec && (rec.image || rec.imageFile)) {
+      try {
+        const local = rec.image || await recordImage(rec);
+        const im = await window.api.siteImage();
+        if (local && im && im.ok && im.dataURL) sameImg = await samePaperImage(local, im.dataURL);
+      } catch (e) {}
+    }
+    if (sameNo || sameSecret || sameUrl || sameImg) {
+      return {
+        ...click.value,
+        by: sameImg ? 'paper-image' : 'paper',
+        index: i,
+        candidates: order.length,
+        paperNo: paper.no,
+        secret: paper.secret || '',
+        imageMatched: sameImg
+      };
+    }
+  }
+  return { ok: false, error: `未在批阅记录列表中找到对应记录（已逐张比对 ${order.length} 份答题卡）`, rows: count };
+}
+
+// 走网站自带的「回评」：打开批阅记录列表 → 按密号/时间定位记录 → 改分提交 → 关闭回评
+// 教师只需在软件核对页填分，全程不弹任何窗口
+// F353：skipOpen=true 时跳过开头的 ensureSiteOpen——批处理(offlineRescoreBatch)开头已整体恢复过，
+// 每份再调会在"关掉回评面板后的空白页"误判掉线、走8秒全流程重登重进，导致每份回评慢到不可用。
+async function siteReviewRescore(no, score, rec, skipOpen) {
+  let silentOn = false;
+  try {
+    // 静默模式：整个回评链路都在后台受控窗口执行，老师桌面上不出现网站窗口
+    if (window.api.siteSetSilent) { await window.api.siteSetSilent(true); silentOn = true; }
+    if (!skipOpen) {
+      const opened = await ensureSiteOpen();
+      if (!opened.ok) return opened;
+    }
+    const secret = String((rec && (rec.paperSecret || rec.secret)) || '').trim();
+    const time = fmtSiteTime(rec && (rec.submittedAt || rec.createdAt));
+
+    const openedPanel = await ensureReviewPanel();
+    if (!openedPanel.ok) {
+      return { ok: false, error: '打开回评失败：' + openedPanel.error };
+    }
+    // ensureReviewPanel() 已经等到 #reviewTab 有行才返回，这里原来再等 700ms 是纯浪费；
+    // 端到端 1分32秒/份里，固定 sleep 占了很大一块，改成短等待 + 后面的密号校验兜底。
+    await sleep(250);
+    const located = await locateReviewRow(secret, time, rec, score);
+    if (!located || !located.ok) {
+      return { ok: false, error: (located && located.error) || '定位回评记录失败' };
+    }
+    await sleep(250);
+
+    if (secret && located.by === 'fast') {
+      // 校验「点开的确实是这一份」。注意：回评列表里密号**只存在于行 id**，
+      // 单元格文字里是看不到的，所以只能看「点开之后」——优先读当前答题卡的密号，
+      // 读不到再退回页面文字（有些站会把密号渲染在标题栏）。
+      let same = false;
+      try {
+        const pp = await window.api.siteReadPaper();
+        if (pp && pp.ok && String(pp.secret || '') === secret) same = true;
+      } catch (e) {}
+      if (!same) {
+        const v = await siteEvalSafe(`(() => (document.body.innerText || '').indexOf(${JSON.stringify(secret)}) >= 0)()`);
+        same = !!(v && v.ok && v.value);
+      }
+      // F354（老师18:58「把改架构前回评核对表逐份抓图，抓图换成提交分数」）：
+      // 备份抓图模式是 row_密号.click()+抓图、不校验点开的是谁——稳定。回评多这道密号校验，
+      // 真站点开回评行后 siteReadPaper 读不到密号（站改版/密号不在原位置）→26份卡"网页未显示对应密号"
+      // →分数压根没提交、却标了rescored→网站均分卡0.5。按老师口径改成像抓图一样信任行定位、
+      // 校验失败只记诊断不拦截，继续提交分数（保留诊断可追溯串卷）。
+      if (!same) {
+        try { window.api.tailDiagWrite('rescore-secret-mismatch-continue', { secret, by: located.by, score }); } catch (e) {}
+      }
+    }
+
+    // 回评改分（尤其改成 0）不走正常阅卷的「0 分确认弹窗」硬校验：
+    // 网站在回评页直接提交，硬等弹窗会把改分误报成失败（v218）。
+    const submit = await window.api.siteSubmitScore(score, { review: true });
+    if (!submit || !submit.ok) {
+      return { ok: false, error: '回评提交失败：' + ((submit && submit.error) || '未知错误') };
+    }
+    // siteSubmitScore 已经等过网站确认；这里原来固定再等 900ms，批量回评时按 100 份算白等 90 秒。
+    await sleep(350);
+    await siteEvalSafe(`(() => {
+      if (typeof Mark !== 'undefined' && Mark.closeReview) Mark.closeReview();
+      return { ok:true };
+    })()`);
+    await dismissSiteTips();
+    return { ok: true, reviewed: true };
+  } finally {
+    if (silentOn) {
+      try { await window.api.siteHideWindow(); } catch (e) {}
+      // 保持静默，直到老师显式点「打开网站 / 重新读取」才恢复显示
+    }
+  }
+}
+
+// F281：siteAlreadyHasScore 已删（拿本地分当网站分→假成功跳过提交，2026-12-10 170份差异根因）。
+// 同分确认一律走 siteReviewRescore（review:true 对 0 分不硬等确认框），由它内部处理。
+
+// 受控窗口没开时自动恢复：打开网站 → 自动登录 → 自动点任务 → 自动放行接管确认 → 继续核对
+// 全程在软件内完成，不要求老师操作网站；恢复期间禁止软件自己的确认框阻塞主进程
+async function ensureSiteOpen(force) {
+  let probe;
+  // 只检查受控窗口对象是否存在，不执行网页脚本
+  try { probe = await window.api.siteWindowStatus(); }
+  catch (e) { probe = { ok: false, error: e.message }; }
+  // 窗口开着 ≠ 能用：重启/掉线后窗口可能还挂着、但页面掉回了登录页。
+  // 以前只看 siteWindowStatus.ok 就直接返回，主循环以为能过卷，其实卡在登录页空转
+  // （2026-12-01 反复出现，每次都要手动登录）。这里多读一次页面：登录页/任务页都补做登录+点任务。
+  let pageState = null;
+  if (probe && probe.ok) {
+    try { pageState = await window.api.siteReadStatus(); } catch (e) { pageState = null; }
+    // allDone（批改完成页）也满足「三无」，但要排除：它不需要重新登录
+    const onLogin = !!(pageState && !pageState.allDone
+      && (pageState.loginPage || (!pageState.hasPaper && !pageState.ready && !pageState.taskList)));
+    // F253：force=true（tinyint 溢出等网站报错）时，即使页面看着"在答题卡页"也要强制重登——
+    // 报错层盖在阅卷页上，hasPaper/editor 可能还在，但网站已停止换卷，只能重登恢复。
+    if (!onLogin && !force) return { ok: true, recovered: false };
+  }
+  const url = (cfg.siteUrl || (currentSession && currentSession.config && currentSession.config.siteUrl) || '').trim();
+  if (!url) return { ok: false, error: '阅卷网址为空，请在阅卷向导填写' };
+  siteRecovering = true;
+  try {
+    if (probe && probe.ok) toast('阅卷窗口停在登录页，正在自动重新登录并接管…');
+    else toast('阅卷窗口已关闭，正在自动恢复并接管…');
+    if (!(probe && probe.ok)) await window.api.openGradingSite(url);
+    await sleep(2500);
+    // F310（老师「溢出后有没有马上回任务列表页再进阅卷页继续过卷」）：
+    // tinyint 溢出的解药就是"退出阅卷页再重进"（网站那个计数随连续停留累加、退进归零）。
+    // force=true 时先把窗口导航回 /mark/ 任务列表——真正的退出；再走登录+点任务重进。
+    // 只在窗口已开时做（新开窗口本来就从首页进）。
+    if (force && probe && probe.ok) {
+      try { await window.api.siteEval("(()=>{try{location.href=new URL('/mark/',location.origin).href;}catch(e){}return 1;})()").catch(() => null); } catch (e) {}
+      await sleep(2000);
+    }
+    // 两段式自动登录：第一次点首页入口，第二次填账号密码提交
+    try { await window.api.siteAutofillLogin(); } catch (e) {}
+    await sleep(1200);
+    try { await window.api.siteAutofillLogin(); } catch (e) {}
+    await sleep(1800);
+    // 自动点任务；finishWorkspaceLogin 在 siteRecovering 期间不会弹确认框、不会隐藏窗口
+    try { await siteClickTaskForCurrent(); } catch (e) {}
+    await sleep(2500);
+    await dismissSiteTips();
+    // v364：自动登录失败必须显性报错，不能假装"已恢复"。
+    // 典型场景：site-credentials.json 是从别的电脑拷来的 safeStorage 密文，
+    // 本机 DPAPI 解不开 → 账号密码填不进去 → 页面还在登录页 → 过卷永远 0。
+    let af = null;
+    try { af = await window.api.siteAutofillLogin(); } catch (e) {}
+    let st2 = null;
+    try { st2 = await window.api.siteReadStatus(); } catch (e) { st2 = null; }
+    if (st2 && !st2.allDone && st2.loginPage) {
+      const msg = (af && af.ok === false && af.error) ? af.error : '自动登录未成功';
+      toast('登录未完成：' + msg + '。请在阅卷窗口登录一次（登录后会自动记住）', true);
+      return { ok: false, needLogin: true, error: msg };
+    }
+    wsLoggedIn = true;
+    wsInfoConfirmed = true;
+    if (siteHardSilent) {
+      try { await window.api.siteSetSilent(true); } catch (e) {}
+      try { await window.api.siteHideWindow(); } catch (e) {}
+    }
+    toast('阅卷网站已自动恢复，正在核对答题卡…');
+    return { ok: true, recovered: true, needConfirm: false };
+  } finally {
+    siteRecovering = false;
+  }
+}
+
+// 改分前把受控网页切到这张卷，并双重校验卷号 + 原图地址，防止串卷
+async function locatePaperForCheck(no, rec) {
+  const want = String(no || '').trim();
+  if (!want) return { ok: false, error: '卷号为空' };
+  const ready = p => !!(p && p.ok && samePaperNo(p.no, want) && paperUrlMatches(rec, p));
+  // 窗口没开时先恢复，避免任何 site* 读卷调用先报"受控窗口未打开"
+  try {
+    const win = await window.api.siteWindowStatus();
+    if (win && !win.ok) {
+      const rec0 = await ensureSiteOpen();
+      if (!rec0.ok) return rec0;
+      // 刚自动打开网站会弹「接管前请确认」模态框，此刻读卷会卡死；先请老师点掉确认框再重试
+      if (rec0.needConfirm) return { ok: false, error: rec0.hint, needConfirm: true };
+    }
+  } catch (e) {}
+  const read = async () => {
+    try { return await window.api.siteReadPaper(); } catch (e) { return { ok: false, error: e.message }; }
+  };
+  let cur = await read();
+  // 窗口没开（读卷/jump 都报受控窗口未打开）时自动恢复
+  if ((!cur || !cur.ok) && String((cur && cur.error) || '').includes('受控窗口')) {
+    const rec0 = await ensureSiteOpen();
+    if (!rec0.ok) return rec0;
+    // 刚自动打开网站会弹「接管前请确认」模态框，此刻读卷会卡死；先请老师点掉确认框再重试
+    if (rec0.needConfirm) return { ok: false, error: rec0.hint, needConfirm: true };
+    cur = await read();
+  }
+  if (!ready(cur)) {
+    let jumped;
+    try { jumped = await window.api.siteGotoPaper(want); }
+    catch (e) { jumped = { ok: false, error: e.message }; }
+    if (!jumped || !jumped.ok) return { ok: false, error: '跳转答题卡失败：' + ((jumped && jumped.error) || '未知错误') };
+    for (let i = 0; i < 12; i++) {
+      await sleep(300);
+      cur = await read();
+      if (ready(cur)) break;
+    }
+  }
+  if (!ready(cur)) {
+    const shown = cur && cur.no ? cur.no : '未识别';
+    return { ok: false, error: `网页当前答题卡是 ${shown}，不是 ${want}，已停止提交。请在受控窗口手动切到 ${want} 后重试` };
+  }
+  if (cur.url && rec && rec.paperUrl && !paperUrlMatches(rec, cur)) {
+    return { ok: false, error: '网页原图与记录的原卷不一致，已停止提交' };
+  }
+  await dismissSiteTips();
+  return { ok: true, paper: cur };
+}
+
+// 提交一份核对决定：AI分通过只确认本地；教师改分要先跳到对应答题卡核对卷号再提交
+async function applyDecision(no, act, scoreOverride, teacherComment = '', annotations = [], all = false, pointTag = null) {
+  if (!viewedItems.has(no)) { toast('请先在核对窗口查看这份原卷', true); return false; }
+  const rec = (currentSession.records || []).find(r => r.no === no) || {};
+  let score;
+  if (act === 'confirm') {
+    score = rec.aiScore != null ? Number(rec.aiScore) : NaN;
+  } else {
+    score = Number(scoreOverride);
+    if (!Number.isFinite(score)) { toast('请填写教师分数', true); return false; }
+    score = clampMaxScore(roundStep(score, cfg.scoreStep));
+  }
+  if (!Number.isFinite(score)) { toast('AI 没有给出分数，难卷请用教师打分', true); return false; }
+
+  let submitted = '';
+  if (act === 'correct') {
+    // F281（2026-12-10 假成功bug）：原先用 siteAlreadyHasScore(rec,score) 拿**本地分**当网站分，
+    // 本地分==目标分就跳过网站提交→今天170份"本地有真分、网站还是0"被误判"网站已是这个分"直接跳过，
+    // 假成功写回。改为一律走 siteReviewRescore（带密号校验+提交回读），只有网站确实已是该分时才由它内部短路。
+    const reviewed = await siteReviewRescore(no, score, rec);
+    if (!reviewed.ok) { toast(reviewed.error, true); return false; }
+    submitted = `已通过网站回评将 ${score} 分改到答题卡 ${no}；`;
+  }
+  // 改分已经通过网站回评提交，写回时用 session-review-score：
+  // 它会保留 siteSubmitted=true，并同样保存教师意见、标注、闸门状态和新意见复核标记。
+  const r = act === 'confirm'
+    ? await window.api.sessionConfirm({ no, teacherComment, annotations, all, pointTag })
+    : await window.api.sessionReviewScore({ no, score, reason: '教师看原卷后核对改分', teacherComment, annotations, all, pointTag,
+        // 核对页改分已经由 siteReviewRescore 写回网站，主进程别再把它塞进回评队列重录一遍
+        siteReviewed: true });
+  if (!r.ok) { toast(r.error, true); return false; }
+  // F224（老师要求）：三类改分（核对卷/难卷/尾卷）产生判例导致的复核，都要明确提醒进二评，
+  // 不能只说"标出N份待复核"——软件绝不自己按判例改分（那等于绕过二评、AI 自己给自己打分）。
+  const fbTip = r.feedbackCount
+    ? `；已标出 ${r.feedbackCount} 份同类卷待按判例复核——请重开 WorkBuddy 会话进二评，由新子代理复核（软件不会自己改分）`
+    : '';
+  toast(submitted + (act === 'confirm' ? '已确认，没问题' : '已按教师分通过') + fbTip, false, r.feedbackCount ? 8000 : undefined);
+  await refreshSession();
+  return true;
+}
+
+// 回评难卷：跳到对应卷、核对卷号与原图、用教师分重新提交到网站，再写回本地记录
+async function submitReviewScore(no) {
+  const input = $('reviewPendingBody')
+    ? Array.from($('reviewPendingBody').querySelectorAll('input.teacher-score')).find(el => el.dataset.no === no)
+    : findTeacherInput(no);
+  const raw = input && input.value;
+  const score = Number(raw);
+  if (!Number.isFinite(score)) { toast('请先在教师分里填一个有效分数', true); return; }
+  const rec = ((currentSession && currentSession.records) || []).find(r => r.no === no);
+  if (!rec) { toast('未找到这份答卷', true); return; }
+  // 老师写的判断依据（为什么这么给分）：跟着分数一起写回，后面同类卷就有判例可依
+  const noteEl = $('reviewPendingBody')
+    ? Array.from($('reviewPendingBody').querySelectorAll('input.pending-note')).find(el => el.dataset.no === no)
+    : null;
+  const note = String((noteEl && noteEl.value) || '').trim();
+  const finalScore = clampMaxScore(roundStep(score, cfg.scoreStep));
+  // F281：不再用 siteAlreadyHasScore（拿本地分当网站分→假成功跳过提交）。一律走 siteReviewRescore，
+  // 它内部 review:true 对 0 分不硬等确认框、并带密号校验+提交回读，同分确认也不会误报失败。
+  const reviewed = await siteReviewRescore(no, finalScore, rec);
+  if (!reviewed.ok) { toast(reviewed.error || '回评失败', true); return; }
+  const r = await window.api.sessionReviewScore({
+    no, score: finalScore,
+    reason: note ? '教师看原卷后回评难卷：' + note : '教师看原卷后回评难卷',
+    teacherComment: note || rec.teacherComment || '', annotations: rec.annotations || [],
+    siteReviewed: true
+  });
+  if (!r.ok) { toast(r.error || '回评写回失败', true); return; }
+  toast(sameScore
+    ? `已确认 ${finalScore} 分；网站本来就是这个分，无需重复回评`
+    : `已将 ${finalScore} 分回评提交到答题卡 ${no}`);
+  await refreshSession();
+}
+
+// 连续核对模式：一份原卷 + 两个选项，选完自动下一份，可回看
+let reviewItems = [];
+let reviewIndex = 0;
+// F232（真站诊断铁证）：直判模式 reviewItems 只有1份（[cur]），reviewIndex 必须是0。
+// 旧代码把 reviewIndex 设成"已交份数"（F217 为了显示分子），交到10份时 reviewIndex=10 →
+// reviewItems[10]=undefined → reviewDecide 的 `if(!item)return` 静默返回 → 点提交完全没反应（老师实测 A）。
+// 现在数组索引和显示序号分离：reviewIndex 固定0，reviewSeq = 已交份数+1 只用于显示"第N份"。
+let reviewSeq = 0;
+let reviewTailMode = false;   // 尾卷「一卷一阅」：列表是全部尾卷，但每确认一份就走闸门放行，不在列表里顺延
+let reviewAllMode = false;
+let reviewOnlyMode = false;   // 只判 AI 判不了的那几份（不进闸门）
+let reviewBlockerMode = false; // 主按钮「处理待办」：难卷 + 新意见合在一起逐份处理
+let reviewPickMode = false;   // 从「同类卷」某组里抽着看（不进闸门，判完回同类卷接着挑）
+let reviewReadOnly = false;   // 归档后的核对页：只看原卷/分数/意见，不显示任何提交操作
+let reviewPointTag = null;    // 这一组的得分点（k/name/label），只写进判例，不改打分口径
+let draftAnnotations = [];
+
+// F140（2026-12-08）：评分细则.docx 常把全卷所有题的答案表都解析进来（1~16 题 ABCD…），
+// 核对页只该显示当前这道 assignment（如「17（3）」）的细则——按题号裁块、按小题号裁段。
+// F192（老师 2026-12-09 12:31「还是没按题号输出答案」）：转抄 PDF 的答案是竖排
+// 「题号/1/2/.../答案/C/A/...」，渲染时每行独立成行 + 双列 CSS → 变成截图里题号列与答案列错位的乱象。
+// 这里把这种答案表按题号配对成「1.C 2.A ...」一段，老师一眼能对照。
+function formatAnswerTable(raw) {
+  const lines = String(raw || '').split('\n').map(x => x.trim()).filter(Boolean);
+  const out = []; let i = 0, changed = false;
+  const isNum = x => /^\d{1,3}$/.test(x);
+  const isAns = x => /^[A-D]{1,4}$/i.test(x);
+  while (i < lines.length) {
+    if (lines[i] === '题号') {
+      const nums = []; let j = i + 1;
+      while (j < lines.length && isNum(lines[j])) { nums.push(lines[j]); j++; }
+      if (j < lines.length && lines[j] === '答案' && nums.length) {
+        const ans = []; j++;
+        while (j < lines.length && isAns(lines[j])) { ans.push(lines[j].toUpperCase()); j++; }
+        if (ans.length) {
+          out.push('【选择题答案】' + nums.map((n, k) => `${n}.${ans[k] || '?'}`).join('  '));
+          changed = true; i = j; continue;
+        }
+      }
+    }
+    out.push(lines[i]); i++;
+  }
+  return changed ? out.join('\n') : String(raw || '');
+}
+
+// F202：PDF 逐 token 转抄的评分细则（每个标点/数字独占一行）重排成通顺段落，
+// 只保留 assignment 指定的那一道题（如「17（3-4）」→ 只留 17 题，去掉 18-20 题）。
+function reflowRubricForQuestion(text, assign) {
+  const toks = String(text || '').split('\n').map(x => x.trim()).filter(Boolean);
+  if (!toks.length) return String(text || '');
+  const q = String((assign || [])[0] && assign[0].no || '').match(/(\d{1,3})/);
+  let list = toks;
+  if (q) {
+    // 只保留目标题号段：从「17.」到下一道「18.」
+    const start = toks.findIndex(x => new RegExp('^' + q[1] + '[.．、]$').test(x));
+    if (start >= 0) {
+      let end = toks.length;
+      for (let i = start + 1; i < toks.length; i++) {
+        // 边界必须是「题号+句点」独占一行（纯数字是小题/分值，不能当题号边界）
+        if (/^\d{1,3}[.．、]$/.test(toks[i])) { end = i; break; }
+      }
+      list = toks.slice(start, end);
+    }
+  }
+  // assignment 里的小题范围（如「17（3-4）」→ 只留 3、4 小问）
+  const subRange = String((assign || [])[0] && assign[0].no || '').match(/[（(]\s*(\d+)\s*[-~～至]\s*(\d+)\s*[）)]/);
+  const out = []; let buf = '', curSub = null;
+  const flush = () => { if (buf.trim() && (curSub == null || !subRange || Number(curSub) >= Number(subRange[1]) && Number(curSub) <= Number(subRange[2]))) { out.push(buf.trim()); } buf = ''; };
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
+    if (/^---.*页.*---$/.test(t)) continue;              // 页标记
+    // 小题标记 (1)/(2)/(3)：可能拆成 "(" "1" ")" 三行 → 合并后另起一段
+    if ((t === '(' || t === '（') && i + 2 < list.length
+        && /^\d{1,2}$/.test(list[i + 1]) && /^[)）]/.test(list[i + 2])) {
+      flush();
+      curSub = list[i + 1];
+      buf = '(' + curSub + ')';
+      i += 2;
+      continue;
+    }
+    buf += t;
+  }
+  flush();
+  return out.length ? out.join('\n') : String(text || '');
+}
+
+function sliceRubricForAssignment(raw, assign) {
+  const text = String(raw || '');
+  const want = (Array.isArray(assign) ? assign : []).map(a => String((a && a.no) || '').trim()).filter(Boolean);
+  if (!want.length) return text;
+  // 题块边界：形如「17.【答案】」「18.【答案】」，也兼容「17.【」「第17题」。
+  const starts = [];
+  const re = /(?:^|\n)\s*(\d{1,3})\s*[.．、]\s*【/g;
+  let m;
+  while ((m = re.exec(text))) starts.push({ q: m[1], at: m.index + (m[0].startsWith('\n') ? 1 : 0) });
+  if (!starts.length) {
+    // F171（2026-12-08 23:33，老师「答案没按题号截取」）：转抄图片/文档常是
+    // 「一、单项选择题 + 1~20 答案表 + 二、化学参考答案 + 大题文字」，没有「17.【】」题块标记。
+    // 这种格式裁不到就退到「大题答案区」起点，至少把前面整页选择题答案表去掉——
+    // 那是老师截图里占满下半屏的干扰源。找不到分节就原样，不瞎裁。
+    const major = /(?:^|\n)\s*[二2][、.．]\s*[^\n]{0,12}(?:综合|非选择|化学|生物|物理|参考)?\s*答案/;
+    const mm = text.match(major);
+    if (mm && mm.index > 0) return text.slice(mm.index).trim();
+    return text;
+  }
+  const out = [];
+  for (const a of want) {
+    const q = a.match(/(\d{1,3})/);
+    if (!q) continue;
+    const idx = starts.findIndex(s => s.q === q[1]);
+    if (idx < 0) continue;
+    let block = text.slice(starts[idx].at, idx + 1 < starts.length ? starts[idx + 1].at : text.length).trim();
+    // 小题号：assignment 里的（3）/ (3) / 3）——只截这一段，避免整题其它小题干扰
+    const sub = a.match(/[（(]\s*(\d+)\s*[）)]/);
+    if (sub) {
+      const subMarks = [];
+      const re2 = /(?:^|\n)\s*（?\s*(\d{1,2})\s*）?\s*(?=\n|$|[\u4e00-\u9fa5A-Za-z])/g;
+      let m2;
+      while ((m2 = re2.exec(block))) {
+        // 只要真正的小题标记行（（1）（2）（3）），不要正文里混的数字
+        if (/^[（(]\s*\d+\s*[）)]/.test(block.slice(m2.index).trimStart())) subMarks.push({ n: m2[1], at: m2.index });
+      }
+      const sidx = subMarks.findIndex(s => s.n === sub[1]);
+      if (sidx >= 0) {
+        block = block.slice(subMarks[sidx].at, sidx + 1 < subMarks.length ? subMarks[sidx + 1].at : block.length).trim();
+      }
+    }
+    if (block) out.push(`【${a}】\n${block}`);
+  }
+  return out.length ? out.join('\n\n') : text;
+}
+
+// F172（2026-12-08 23:45，老师「答案优先由评分细则里面截取」）：
+// offline/rubric.json 里是软件已按当前题号裁剪好的评分细则；核对页优先用它，
+// 而不是上传的转抄图片全文（整页答案表）再自己裁。缓存起来，进入核对页前 load 一次。
+let focusedRubricCache = null;
+async function loadFocusedRubric() {
+  focusedRubricCache = null;
+  try {
+    if (!window.api.offlineRubricRead) return;
+    const r = await window.api.offlineRubricRead();
+    // unfocused=true 表示没读到题号、是整套卷全文，不能用（会误导老师看错题的细则）
+    if (r && r.ok && !r.unfocused && String(r.rubric || '').trim()) focusedRubricCache = String(r.rubric);
+  } catch (e) {}
+}
+
+// 核对窗口里展示评分标准，方便老师对照原卷核对/改分；同类卷页复用同一套渲染
+function renderReviewRubric(boxId = 'reviewRubricText', metaId = 'reviewRubricMeta') {
+  const box = $(boxId);
+  const meta = $(metaId);
+  if (!box) return;
+  const assign = (cfg.assignment || []).map(a => `${a.no || '题目'}${a.fullScore != null ? '（' + a.fullScore + '分）' : ''}`).join('、');
+  if (meta) meta.textContent = assign ? '· ' + assign : '';
+  // F127（2026-12-07 22:56）：评分标准可能只存在 materials.rubric.files[].text（上传的评分细则.docx 解析文本），
+  // 而 cfg.rubric 是空的——旧代码只读 cfg.rubric 就显示"本次未上传"，但材料其实传了（实测3821字）。
+  // 兜底从 materials.rubric 的字符串/text/files[].text 拼出来，和后端 rubricTextOf 同口径。
+  // F172：优先用软件已按题号裁剪好的评分细则（offline/rubric.json），
+  // 它才是"当前这道题"的核对依据；没有或不适用才退回上传的评分细则全文。
+  let raw = String(focusedRubricCache || '').trim();
+  if (!raw) raw = String(cfg.rubric || '').trim();
+  if (!raw) {
+    const m = cfg.materials || {};
+    const parts = [];
+    if (typeof m.rubric === 'string') parts.push(m.rubric);
+    if (m.rubric && typeof m.rubric.text === 'string') parts.push(m.rubric.text);
+    for (const f of ((m.rubric && m.rubric.files) || [])) {
+      if (f && typeof f.text === 'string' && f.text.trim()) parts.push(f.text);
+    }
+    raw = parts.join('\n\n').trim();
+  }
+  if (!raw) { box.innerHTML = '<span class="rb-empty">本次未上传评分标准</span>'; return; }
+  // F192：先把竖排答案表按题号配对成「1.C 2.A...」，再按题号裁剪
+  raw = formatAnswerTable(raw);
+  // F140：按当前 assignment 题号裁剪——整份 docx 前段是选择题答案表，不是本题评分细则
+  raw = sliceRubricForAssignment(raw, cfg.assignment);
+  // F202（老师「我要的只是改的这道题的答案，排版要做好」）：PDF逐token转抄的细则
+  // 每个标点/数字独占一行，双列渲染成碎片。这里只保留目标题号、把碎片重排成通顺段落。
+  raw = reflowRubricForQuestion(raw, cfg.assignment);
+  // 轻量 markdown：去空行、每段独立成行便于双列排版
+  const lines = raw.split('\n').filter(line => line.trim() !== '').map(line => {
+    const h = line.match(/^(#{1,4})\s+(.*)$/);
+    if (h) return '<div class="rb-h">' + inlineBold(h[2]) + '</div>';
+    // 不给分/不能得分的边界行标红，老师核对时一眼能看到扣分情形
+    const neg = t => (/(不给分|不能得分|不得分|不给\b|此题0分|此空0分)/.test(t) || /^边界/.test(t.trim())) ? ' rb-neg' : '';
+    // 得分点行：「**得分点X（N分）**：具体内容」→ 标签普通、冒号后的具体内容加粗
+    const pt = line.match(/^\s*-\s*\*\*(得分点[^*]+)\*\*\s*[:：]\s*(.+)$/);
+    if (pt) return '<div class="rb-li rb-point' + neg(pt[2]) + '">' + escHtml(pt[1]) + '：<strong>' + escHtml(pt[2]) + '</strong></div>';
+    // 等效给分：「具体内容」加粗
+    const eq = line.match(/^\s*-\s*(等效给分[^：:]*)\s*[:：]\s*(.+)$/);
+    if (eq) {
+      const marked = eq[1] + '：' + eq[2].replace(/「([^」]+)」/g, '\u0001$1\u0002');
+      return '<div class="rb-li rb-equiv' + neg(eq[2]) + '">' + escHtml(marked).replace(/\u0001/g, '<strong>').replace(/\u0002/g, '</strong>') + '</div>';
+    }
+    // 等效给分的编号项（1. 2. 3. 4.）：整条表述加粗
+    const num = line.match(/^\s*(\d+)\.\s*(.+)$/);
+    if (num) return '<div class="rb-li rb-equiv-item' + neg(num[2]) + '">' + escHtml(num[1]) + '. <strong>' + escHtml(num[2]) + '</strong></div>';
+    const clean = line.replace(/^\s*-\s*/, '');
+    return '<div class="rb-li' + neg(clean) + '">' + inlineBold(clean) + '</div>';
+  });
+  box.innerHTML = lines.join('');
+}
+
+function escHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// **加粗** → <strong>，用于评分标准里的得分点强调
+function inlineBold(s) {
+  return escHtml(s).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+}
+
+function reviewRecToItem(r) {
+  return {
+    no: r.no, aiScore: r.aiScore, score: r.score, placeholder: isPlaceholderScore(r),
+    reason: r.reason, image: r.image, hard: r.hard,
+    tailDirect: !!r.tailDirect,   // F178：老师直判尾卷，填分走 tail-direct-submit
+    resolved: !!r.allReviewed || !!r.reviewedAt, needsRecheck: !!r.needsRecheck,
+    feedbackComment: r.feedbackComment || '', doubt: r.offlineDoubt || r.recheckDoubt || '',
+    hardOpinion: r.hardOpinion || '',
+    hasBoxes: Array.isArray(r.annotations) && r.annotations.length > 0
+  };
+}
+
+// 尾卷「一卷一阅」专用：新落库的尾卷直接把核对页当前这份换掉，不跳回工作台。
+// 老师 2026-12-02 13:52：尾卷改完应该在核对页切下一份，不是被弹到工作台再点一次。
+function openTailReviewInPlace(no) {
+  const rec = ((currentSession && currentSession.records) || []).find(r => String(r.no) === String(no));
+  if (!rec) return false;
+  reviewReadOnly = !!(currentView && currentView.archived);
+  reviewAllMode = false;
+  reviewOnlyMode = false;
+  reviewBlockerMode = false;
+  reviewPickMode = false;
+  reviewPointTag = null;
+  reviewTailMode = true;
+  // 老师 2026-12-02 14:05：核对页顶部应该显示「核对 12 / 12」这样的尾卷进度，
+  // 不是每份都「1 / 1」。列表放全部尾卷，当前指针落在这一份，但一次只放行一份。
+  const allTail = ((currentSession && currentSession.records) || [])
+    .filter(r => r && (r.tailPred || r.tailConfirm))
+    .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')))
+    .map(reviewRecToItem);
+  // F217（老师纠正「分子不是恒1，应该是剩下尾卷中的第几份」）：
+  // 直判尾卷分子 = 本次已交的直判份数 + 1（第一份=1、判完一份下一份=2…）。
+  // 只数本次直判流程的 hash 卷号且已交的记录——老记录(第N份)不算，所以刚点进去是第1份。
+  // 分母仍=todo（剩余尾卷数）。核对页列表只放当前这一份，一卷一阅。
+  if (rec.tailDirect) {
+    const cur = allTail.find(i => String(i.no) === String(no)) || reviewRecToItem(rec);
+    reviewItems = [cur];
+    const submittedNow = ((currentSession && currentSession.records) || []).filter(r =>
+      r && r.tailDirect && /^尾卷-[A-Z0-9]+$/.test(String(r.no || ''))
+      && r.score != null && (r.siteSubmitState === 'submitted' || r.siteSubmitted)).length;
+    reviewSeq = submittedNow + 1;   // 显示序号：已交0份→第1份，已交1份→第2份
+    reviewIndex = 0;                // F232：reviewItems 只有1份，索引必须0（不能拿 submittedNow 当索引）
+  } else {
+    reviewItems = allTail;
+    reviewIndex = Math.max(0, reviewItems.findIndex(i => String(i.no) === String(no)));
+  }
+  switchView('review');
+  // 尾卷核对页的标题固定写清楚是哪一类（老师 2026-12-03 08:20：三类卷要分得开）
+  if ($('reviewTitle')) $('reviewTitle').textContent = reviewReadOnly ? '归档答卷（只读）' : '核对尾卷（一卷一阅）';
+  renderReviewRubric();
+  renderReviewItem();
+  return true;
+}
+
+// F185：老师直判尾卷连续模式——抓当前卷→核对页→老师填分提交→自动等网站换卷→再抓下一份。
+// 点一次按钮就连续判完，不用每份重点。tailDirectLoop 由主按钮开关控制。
+let tailDirectLoop = false;
+let tailDirectBusy = false;
+// F212（老师「点主按钮进去尾卷，不应该是新卷吗？」）：抽成唯一共用函数——
+// 点主按钮首次进入 / 提交后进下一份，都走同一套「回任务列表→点开始阅卷→抓最新卷」。
+// 保证每次点进去拿到的都是网站新分配的卷，不会停在刚判过/回评页的旧卷。
+async function fetchNextTailPaper(label) {
+  // F213（老师「这份不是改过了吗」+「希望只需一次点击进核对页」）：
+  // 首次进入(first)：抓到任何答题卡就直接进核对页（哪怕已判过，显示真成绩），一次点击到位。
+  // 提交后换卷(next)：必须等新图(reused=false)，避免停在刚提交那份。
+  const isFirst = label === 'first';
+  const deadline = Date.now() + (isFirst ? 15000 : 30000);
+  let tries = 0;
+  while (Date.now() < deadline) {
+    // F219：换卷模式下老师中途停止（tailDirectLoop=false）→ 立即退出，不空转30秒
+    if (!isFirst && !tailDirectLoop) return null;
+    tries++;
+    // ① 回任务列表页（等价点「退出核对」）——无论停在回评页还是阅卷页
+    try { await window.api.siteEval("(()=>{if(location.pathname.indexOf('/mark/')<0||location.pathname.indexOf('/view/')>=0)location.href='/mark/';return 1;})()"); } catch (e) {}
+    await new Promise(r => setTimeout(r, isFirst ? 1200 : 2200));
+    // F219：网站已判完（allDone）→ 不再点开始阅卷，提前停，避免最后一份后空转30秒假失败
+    if (!isFirst) {
+      const st = await window.api.siteReadStatus().catch(() => null);
+      // F233（老师真站"回评入口变了位置"）：allDone 靠页面文字正则判，网站改版/入口一变就
+      // 识别不到"判完"→ 换卷循环不提前停 → 一直点开始阅卷但网站没卷 → 30秒超时误报"没能进入阅卷页"。
+      // 改用网站权威数据：已阅量 readCount >= 分发量 totalPapers 就算判完，不受页面文字/按钮位置影响。
+      const readN = Number(st && st.readCount);
+      const totalN = Number(st && st.totalPapers);
+      const siteAllRead = Number.isFinite(readN) && Number.isFinite(totalN) && totalN > 0 && readN >= totalN;
+      // F234（老师真站截图：判完弹"已完成阅卷任务，老师您辛苦了！"modal，挡住页面）：
+      // 这个 modal 挡住页面、allDone 文字正则认不到，且点开始阅卷被挡 → 死循环报"没能进入阅卷页"。
+      // 老师明确："回评入口在这个页面、关掉弹窗后就在原来的位置"——所以关弹窗、留在本页，
+      // 不返回任务列表；关掉后 ensureReviewPanel 现成逻辑就能找到回评入口。
+      const finishModal = await siteEvalSafe(`(() => {
+        const txt = document.body.innerText || '';
+        const modal = /已完成阅卷任务|老师您辛苦|易错点描述/.test(txt);
+        if (!modal) return { ok:false };
+        return { ok:true };
+      })()`);
+      const hasFinishModal = !!(finishModal && finishModal.value && finishModal.value.ok);
+      if (st && (st.allDone || siteAllRead || hasFinishModal)) {
+        tailDirectLoop = false;
+        // 关掉判完弹窗（通用关法：data-dismiss / .close / ×按钮 / bootstrap modal），留在本页。
+        if (hasFinishModal) {
+          await siteEvalSafe(`(() => {
+            const vis = n => !!(n && n.offsetParent !== null);
+            // 只关"已完成阅卷任务"这个 modal，不碰其它
+            const modals = Array.from(document.querySelectorAll('.modal.in, .modal.show, [role=dialog]')).filter(vis)
+              .filter(m => /已完成阅卷任务|老师您辛苦|易错点/.test(m.innerText || ''));
+            const closeOne = m => {
+              const c = Array.from(m.querySelectorAll('[data-dismiss=modal],.close,button,a,span'))
+                .find(n => vis(n) && (/^×$|^✕$|^X$|^关闭$/.test((n.innerText||'').trim()) || n.getAttribute('data-dismiss')==='modal'));
+              if (c) { c.click(); return true; }
+              return false;
+            };
+            let closed = modals.some(closeOne);
+            if (!closed) {
+              const x = Array.from(document.querySelectorAll('button,a,span,div')).find(n =>
+                vis(n) && /^×$|^✕$/.test((n.innerText||'').trim()) && /已完成阅卷任务|老师您辛苦/.test((n.closest('.modal,[role=dialog]')||document.body).innerText||''));
+              if (x) { x.click(); closed = true; }
+            }
+            try { if (typeof jQuery !== 'undefined' && jQuery.fn.modal) jQuery('.modal.in,.modal.show').modal('hide'); } catch (e) {}
+            return { closed };
+          })()`);
+          await new Promise(r => setTimeout(r, 600));
+          // 留在本页重读状态（进度同步）；回评入口在原位置，ensureReviewPanel 会自己找。
+          await window.api.siteReadStatus().catch(() => null);
+          await refreshStats(true).catch(() => {});
+        }
+        toast('本轮尾卷已全部判完');
+        // F250：删掉 F229 的"判完自动跑旧比对补外部卷"——已被 F244/F247 的新口径取代：
+        // 比对=主按钮触发建二评表单（三要素齐），旧自动比对会建残缺批次、抢表单的锁/抓图。
+        // 老师点主按钮「核对回评表并进入二评」时才建表单。
+        return null;
+      }
+    }
+    // ② 点「开始阅卷」进阅卷页——网站分配当前最新的一份
+    const clicked = await siteClickTaskForCurrent().catch(() => null);
+    await new Promise(r => setTimeout(r, isFirst ? 1200 : 1800));
+    // ③ 抓当前页的图
+    const r = await window.api.tailDirectFetch();
+    try { await window.api.tailDiagWrite('fetch-next-cycle', { label, tries, clicked: !!(clicked && clicked.ok), ok: !!(r && r.ok), reused: !!(r && r.reused), no: r && r.no, error: r && r.error }); } catch (e) {}
+    if (r && r.ok && (isFirst || !r.reused)) {
+      // 首次：任何卷都进（已判过的显示真成绩）；换卷：只进新图
+      await refreshSession();
+      openTailReviewInPlace(r.no);
+      return r;
+    }
+    if (tries === 2) toast('正在从任务列表进入阅卷…');
+  }
+  toast('没能进入阅卷页。请确认网站任务列表还有卷', true, 8000);
+  return null;
+}
+
+async function tailDirectFetchAndShow() {
+  if (tailDirectBusy) return;
+  tailDirectBusy = true;
+  try {
+    // F209：抓新卷前先清掉上次没给分就退出的假记录，避免"退出一次多一份"累积
+    if (window.api.tailCleanUnscored) { try { await window.api.tailCleanUnscored(); } catch (e) {} }
+    toast('正在进入阅卷网站，读取最新一份尾卷…');
+    const r = await fetchNextTailPaper('first');
+    if (!r) { tailDirectLoop = false; return; }
+    tailDirectLoop = true;
+    toast('已读到一份尾卷：看原卷填教师分、点「按此分通过」。提交后会自动抓网站下一份，连续判完不用再点');
+  } finally { tailDirectBusy = false; }
+}
+
+// 提交成功后由 reviewDecide 调用：等网站换卷、抓下一份、切到核对页。判完（网站不再换卷）就停。
+// F185：新卷 data-stu 常是 '0'，waitNextPaper 靠卷号比对会超时——改等固定间隔后抓图，
+// 由后端 tailDirectFetch 的 paperUrl 查重判断是不是新卷（同一份=网站还没换/已判完）。
+async function tailDirectAdvance(submittedNo) {
+  if (!tailDirectLoop) return false;
+  try {
+    // F212：和首次进入共用同一个「回列表→点开始阅卷→拿最新卷」函数，逻辑只有一份。
+    const r = await fetchNextTailPaper('next');
+    if (r) {
+      toast('下一份已就绪，继续看原卷填分即可');
+      return true;
+    }
+    tailDirectLoop = false;
+    return false;
+  } catch (e) {
+    tailDirectLoop = false;
+    return false;
+  }
+}
+
+function openReview(startNo, all = false, onlyNos = null, pick = false, pointTag = null, readOnly = false, blocker = false) {
+  // F172：异步加载"已按题号裁剪的评分细则"，加载完重渲染一次（优先显示它）
+  if (window.api.offlineRubricRead) {
+    loadFocusedRubric().then(() => renderReviewRubric()).catch(() => {});
+  }
+  // 尾卷闸门当前是一份一闸门：走专用入口，列表里放全部尾卷，顶部才显示真实进度（12 / 12）。
+  if (!all && !onlyNos && !pick && !readOnly && currentView && currentView.gate
+      && currentView.gate.type === 'tail') {
+    const it0 = (currentView.gate.items || [])[0];
+    const no0 = it0 && (typeof it0 === 'string' ? it0 : it0.no);
+    if (no0 && openTailReviewInPlace(no0)) return;
+  }
+  // 归档会话无论从哪个入口进核对页都只读：只看内容，不显示打分/回评/标注操作。
+  reviewReadOnly = !!readOnly || !!(currentView && currentView.archived);
+  reviewAllMode = !!all;
+  reviewOnlyMode = !!(onlyNos && onlyNos.length) && !pick;
+  reviewBlockerMode = !!blocker;
+  reviewPickMode = !!pick && !!(onlyNos && onlyNos.length);
+  // 只记「从哪个得分点点进来的」，判例要用它；打分框仍是整卷分，不做任何换算。
+  reviewPointTag = reviewPickMode && pointTag && pointTag.k ? pointTag : null;
+  reviewTailMode = false;
+  // 已标好红框的卷排前面：只影响「辅助批阅（全部记录）」和归档只读，不碰闸门/待判顺序。
+  const boxesFirst = (a, b) => Number(!!b.hasBoxes) - Number(!!a.hasBoxes);
+  if (reviewOnlyMode) {
+    // 只判 AI 判不了的那几份：不进闸门、不改闸门状态，判完就回去
+    const set = new Set(onlyNos.map(String));
+    reviewItems = ((currentSession && currentSession.records) || []).filter(r => set.has(String(r.no))).map(reviewRecToItem);
+  } else if (reviewPickMode) {
+    // 从「未给分归类」某一组里抽着看：只看这几份，不进闸门，判完回同类卷接着挑
+    const set = new Set(onlyNos.map(String));
+    reviewItems = ((currentSession && currentSession.records) || []).filter(r => set.has(String(r.no))).map(reviewRecToItem);
+  } else if (all) {
+    reviewItems = ((currentSession && currentSession.records) || []).map(reviewRecToItem).sort(boxesFirst);
+  } else {
+    reviewItems = ((currentView && currentView.gate && currentView.gate.items) || []).slice();
+  }
+  if (!reviewItems.length) { toast(all ? '本次任务还没有批改记录' : (reviewOnlyMode ? '没有待判的卷了' : '本轮没有待核对答卷'), true); return; }
+  const at = startNo ? reviewItems.findIndex(i => i.no === startNo) : 0;
+  reviewIndex = at >= 0 ? at : 0;
+  if ($('reviewTitle')) {
+    // 尾卷暂停期这三类老师是分开点的：抽检池就叫「核对抽检卷」，
+    // 别再统一写「核对答卷」，老师分不清自己在看哪一类（2026-12-03 08:20）。
+    const isAuditPool = !!(currentView && currentView.gate && currentView.gate.blocking === false);
+    $('reviewTitle').textContent = reviewReadOnly ? '归档答卷（只读）'
+      : (reviewPickMode ? '抽一份看（同类卷里挑的）'
+        : (reviewBlockerMode ? '处理待办（难卷 + 新意见）'
+          : (reviewOnlyMode ? '判 AI 判不了的'
+            : (all ? '辅助批阅（全部记录）' : (isAuditPool ? '核对抽检卷' : '核对答卷')))));
+  }
+  if ($('view-review')) $('view-review').classList.toggle('readonly', reviewReadOnly);
+  switchView('review');
+  renderReviewRubric();
+  renderReviewItem();
+  // 原卷不该让老师去网站上点「下载原卷」：这几份记录里缺图的，软件按记录的原图地址自己拉一遍，
+  // 拉回来直接换掉列表里的图，页面不用重开。归档后不再碰网站，这一步必须跳过。
+  if (!reviewReadOnly && reviewItems.some(it => !it.image) && window.api.paperRefetchImages) {
+    window.api.paperRefetchImages().then(async rf => {
+      if (!rf || !rf.filled) return;
+      await refreshSession();
+      const keep = new Set(reviewItems.map(i => String(i.no)));
+      reviewItems = ((currentSession && currentSession.records) || [])
+        .filter(r => keep.has(String(r.no))).map(reviewRecToItem);
+      if (reviewAllMode) reviewItems.sort(boxesFirst);
+      renderReviewItem();
+      toast(`已由软件自动下载 ${rf.filled} 份原卷`);
+    }).catch(() => {});
+  }
+  // 老师 2026-12-02 09:04：核对页与复核并行——老师在这看卷，主控同时唤醒子代理
+  // 复核有改变的同类卷。只触发一次（recheckStartedWhileReviewing 去重），不阻塞核对。
+  if (!reviewReadOnly && !recheckRunning && Number((currentView || {}).recheckTodo || 0) > 0
+      && !window.__recheckStartedWhileReviewing) {
+    window.__recheckStartedWhileReviewing = true;
+    (async () => {
+      try {
+        const ok = await recheckBeforeGrading(Number(currentView.recheckTodo));
+        if (ok) toast('老师核对卷的同时，已让子代理并行复核有改变的同类卷');
+      } catch (e) {}
+    })();
+  }
+}
+
+// 退出核对页：主按钮必须跟着变（老师 2026-12-03 08:20）。
+// 「改完某一种卷中途退出核对页，则变成当时对应的按钮」——switchView 本身不刷按钮，
+// 所以这里补一次 refreshStats + updateStartButton，否则退出来还写着进去前那一类的文案。
+function closeReview() {
+  // F209：退出核对页时清掉没给分的直判假记录（老师「没给分的尾卷不要进记录」「退出一次多一份」）
+  if (window.api.tailCleanUnscored) {
+    window.api.tailCleanUnscored().then((r) => {
+      if (r && r.removed > 0) refreshSession();
+    }).catch(() => {});
+  }
+  switchView('dashboard');
+  refreshStats(true).then(() => updateStartButton()).catch(() => updateStartButton());
+}
+function reviewCurrent() { return reviewItems[reviewIndex] || null; }
+
+// 红框标签统一口径（老师 2026-11-30）：只显示「得分点·分值」，不显示学生答案原话/判语。
+// 旧记录里可能还留着「不认同该观点」这类自由文字，渲染时在这里强制归一。
+function annotationLabelOf(a, i = 0) {
+  const sc = Number(a && (a.score != null ? a.score : String(a.label || '').replace(/[^\d.-]/g, '')));
+  const scoreTxt = Number.isFinite(sc)
+    ? (Number.isInteger(sc) ? String(sc) : String(Math.round(sc * 10) / 10))
+    : '';
+  const rawLabel = String((a && a.label) || '');
+  let point = String((a && (a.point || a.id)) || '').replace(/\s+/g, '').slice(0, 12);
+  if (!point && rawLabel.includes('·')) point = rawLabel.split('·')[0].replace(/\s+/g, '').slice(0, 12);
+  // v373：得分点 id 可能是 p1 / point2 / 纯数字，统一显示成「得分点N」；
+  // 自由文字（旧记录里的判语）也退回「得分点N」，绝不把 id 或判语画到框上。
+  // v375：v373 那个分支把「不是得分点N」的一律改写成得分点N，
+  // 会把自定义名称（如「列式正确」「①过程分」）全部抹掉——旧机长期用自定义名，会显示错。
+  // 现在只处理两类：p1/point2 这类 id，和空/纯数字；其余原样保留。
+  const idm = point.match(/^(?:p|point|pt)\s*(\d+)$/i);
+  if (idm) point = `得分点${idm[1]}`;
+  else if (!point || /^\d+(\.\d+)?分?$/.test(point)) {
+    const lm = rawLabel.match(/^(得分点\s*\d+)/);
+    point = lm ? lm[1].replace(/\s+/g, '') : `得分点${i + 1}`;
+  }
+  return scoreTxt ? `${point}·${scoreTxt}分` : point;
+}
+
+function renderAnnotations(list, layerId = 'annotationLayer') {
+  const layer = $(layerId);
+  if (!layer) return;
+  layer.innerHTML = '';
+  (list || []).forEach((a, i) => {
+    const d = document.createElement('div');
+    d.className = 'annotation-box';
+    d.style.left = (Number(a.x) || 0) + '%';
+    d.style.top = (Number(a.y) || 0) + '%';
+    d.style.width = (Number(a.w) || 0) + '%';
+    d.style.height = (Number(a.h) || 0) + '%';
+    d.textContent = annotationLabelOf(a, i);
+    // F141/F165：API 内置 AI 有时把框画在顶部题干/标签上（y<20% 且扁）——标「?」提醒。
+    // 但 WB 子代理标框准确、且这套卷的答案本就写在卷面第一行（y≈10%）——
+    // WB 模式下标「?」全是误报，反而误导老师（老师 10:27 截图问「怎么和别的不一样」）。
+    // 所以只有 API 模式（apiAutoMode）才标可疑框。
+    const yy = Number(a.y) || 0, hh = Number(a.h) || 0;
+    if (apiModeNow() && apiAutoMode && yy < 20 && hh <= 12) {
+      d.classList.add('ann-suspect');
+      d.title = '⚠ 可疑红框：位置贴顶（y=' + yy + '%），可能框到印刷体题干而非手写答案；请对照原卷核对，忽略此框自行定分';
+      d.textContent = '? ' + d.textContent;
+    }
+    layer.appendChild(d);
+  });
+}
+
+// 就地改一条批阅意见：分数、待复核标记都不动，只把这句话改准确。
+// 别处（判例、同类卷依据、待回评表）读的都是同一个字段，改完自动跟上。
+async function saveOpinionEdit(no, text, after, alsoNos, opts = {}) {
+  const r = await window.api.sessionFeedbackEdit({ no, comment: text, alsoNos: alsoNos || [] });
+  if (!r || !r.ok) { toast((r && r.error) || '改意见失败', true); return false; }
+  // skipNos：老师选了「跳过本来就 0 分的那几份」，要说清楚跳了几份，别让他以为整批都改了
+  const skipN = (opts.skipNos || []).length;
+  const tail = skipN ? `；按你的选择跳过了 ${skipN} 份该点本来就 0 分的` : '';
+  toast(r.synced ? `已改，并同步到同类的 ${r.synced} 份${tail}` : `这条意见已改，判例和同类卷依据同步更新${tail}`);
+  if (after) await after();
+  return true;
+}
+
+// 生成一个就地编辑器：保存成功走 onSaved，取消/Esc 走 onCancel
+// extra：{ label, nos } —— 多给一个「连同同类一起改」的按钮（同类卷页面用）
+function buildOpinionEditor(no, current, onSaved, onCancel, extra) {
+  const wrap = document.createElement('div');
+  wrap.className = 'op-edit';
+  const extraBtn = extra && extra.nos && extra.nos.length
+    ? `<button class="btn tiny" data-op="save-all">${esc(extra.label || '连同同类一起改')}</button>`
+    : '';
+  wrap.innerHTML = `<textarea rows="3" placeholder="把这条批阅意见改准确；不想留就点「撤回」"></textarea>
+    <div class="op-edit-ops">
+      <button class="btn tiny primary" data-op="save">保存</button>
+      ${extraBtn}
+      <button class="btn tiny ghost" data-op="cancel">取消</button>
+      <span class="hint-inline">分数不变；后续判例和同类卷都按这句话算</span>
+    </div>`;
+  const ta = wrap.querySelector('textarea');
+  ta.value = String(current || '');
+  const close = () => { wrap.remove(); };
+  // 批量改之前先照一眼：这批里有几份「这个点本来就 0 分」。
+  // 一次会话可能连点好几次保存，暂停节流只防连点，不拦真的想改。
+  let askStash = null;
+  const askRow = () => {
+    let box = wrap.querySelector('.op-ask');
+    if (box) return box;
+    box = document.createElement('div');
+    box.className = 'op-ask';
+    wrap.appendChild(box);
+    return box;
+  };
+  const clearAsk = () => { const b = wrap.querySelector('.op-ask'); if (b) b.remove(); };
+  wrap.addEventListener('click', async ev => {
+    const b = ev.target && ev.target.closest ? ev.target.closest('[data-op]') : null;
+    if (!b) return;
+    const op = b.dataset.op;
+    if (op === 'cancel') { close(); if (onCancel) onCancel(); return; }
+    if (op === 'ask-cancel') { clearAsk(); return; }
+    b.disabled = true;
+    let alsoNos = op === 'save-all' ? extra.nos : [];
+    let skipZero = false;
+    if (op === 'ask-skip' && askStash) { alsoNos = askStash.all; skipZero = true; }
+    if (op === 'ask-all' && askStash) { alsoNos = askStash.all; }
+    // 第一次点「连同同类一起改」：先问该得分点已 0 分的那几份要不要一起标
+    if (op === 'save-all' && extra && extra.nos && extra.nos.length) {
+      try {
+        const pv = await window.api.sessionFeedbackPreview({ no, alsoNos: extra.nos });
+        if (pv && pv.ok && pv.resolved && pv.zero > 0) {
+          askStash = { all: pv.zeroNos && pv.zeroNos.length ? extra.nos.filter(x => !pv.zeroNos.includes(x)) : extra.nos, zero: pv.zero, zeroNos: pv.zeroNos || [] };
+          const rest = askStash.all.length;
+          const box = askRow();
+          box.innerHTML = `<span class="op-ask-text">这 ${pv.total} 份里有 <b>${pv.zero}</b> 份「${esc(pv.point || '该得分点')}」本来就 0 分，也要一起标吗？</span>
+            <span class="op-ask-ops">
+              <button class="btn tiny primary" data-op="ask-all">一起标（${pv.total} 份）</button>
+              <button class="btn tiny ghost" data-op="ask-skip">跳过这 ${pv.zero} 份（标 ${rest} 份）</button>
+              <button class="btn tiny ghost" data-op="ask-cancel">先不标</button>
+            </span>`;
+          b.disabled = false;
+          return;
+        }
+      } catch (e) { /* 拿不到统计就照旧整批标，不要因此卡住老师 */ }
+    }
+    if (skipZero && askStash && askStash.zeroNos && askStash.zeroNos.length) {
+      alsoNos = askStash.all;
+    }
+    clearAsk();
+    const ok = await saveOpinionEdit(no, ta.value, onSaved, alsoNos, { skipNos: skipZero && askStash ? askStash.zeroNos : [] });
+    b.disabled = false;
+    if (!ok) return;
+    // 保存成功后页面会整体重绘，编辑器可能已被移除，这里不再手动 close
+  });
+  ta.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape') { ev.preventDefault(); close(); if (onCancel) onCancel(); }
+    if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); wrap.querySelector('[data-op="save"]').click(); }
+  });
+  setTimeout(() => { try { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } catch (e) {} }, 0);
+  return wrap;
+}
+
+// host 是被替换掉的那段文字容器；改完把 host 换回来
+function openOpinionEditor(host, no, current, after) {
+  if (!host || !no) return;
+  if (host.dataset.editing === '1') return;
+  host.dataset.editing = '1';
+  const prevDisplay = host.style.display;
+  host.style.display = 'none';
+  const wrap = buildOpinionEditor(no, current, after, () => {
+    host.style.display = prevDisplay;
+    delete host.dataset.editing;
+  });
+  host.after(wrap);
+}
+
+// 已提交的批改意见按时间倒序列出；最新一条可撤销
+function renderCommentLog(rec, item) {
+  const box = $('reviewCommentLog');
+  if (!box) return;
+  const all = Array.isArray(rec && rec.reviewLog) ? rec.reviewLog.slice().reverse() : [];
+  // 闸门里的 item 可能没带 needsRecheck（它是发闸门那一刻的快照），以记录本身为准
+  const needsRe = !!((rec && rec.needsRecheck) || (item && item.needsRecheck));
+  const pending = needsRe
+    ? String((rec && rec.feedbackComment) || (item && item.feedbackComment) || '')
+    : '';
+  if (!all.length && !pending) { box.hidden = true; box.innerHTML = ''; return; }
+  box.hidden = false;
+  const rows = [];
+  if (pending) {
+    // 这条来自 feedback 链路（或同类卷批量标记），结构上原本没有撤销按钮；
+    // 撤回只清标记、不动分数，避免老师填错意见后无从下手。
+    const noAttr = esc((item && item.no) || (rec && rec.no) || '');
+    // 判例状态要说实话：只有老师核定过的才会进 prompt
+    const inCases = !!(rec && (rec.allReviewed || rec.reviewedAt || /教师/.test(String(rec.source || ''))));
+    const caseText = inCases ? ' · 已纳入后续判例' : ' · 复核后进判例';
+    // 老师意见是对 AI 判分理由的补充，这里把 AI 原判一并摆出来，避免看起来像另起一条结论
+    const aiLine = rec && rec.aiScore != null
+      ? `<div class="rl-sub">AI 原判 ${esc(rec.aiScore)} 分${String(rec.reason || '').trim() ? '：' + esc(clip60(rec.reason)) : ''}</div>`
+      : '';
+    const pendPt = pointTagText(rec && (rec.feedbackPoint || rec.teacherPoint));
+    rows.push(`<div class="rl-item rl-pending">
+      <span class="rl-tag">老师补充</span>
+      ${pendPt ? `<span class="rl-tag">针对 ${esc(pendPt)}</span>` : ''}
+      <span class="rl-text">${esc(pending)}${aiLine}<span class="rl-flag">待按此复核${caseText}</span></span>
+      <button class="btn tiny ghost rl-undo" data-fbedit="${noAttr}" title="就地改这条意见，分数和待复核标记都不动">改</button>
+      <button class="btn tiny ghost rl-undo" data-fbundo="${noAttr}" title="撤回这条判例：意见、得分点、判例副作用一起收回，按它改过的同类卷标待重判">撤回判例</button>
+    </div>`);
+  }
+  all.forEach((l, i) => {
+    // at 是 ISO(UTC)，必须按本地时区显示，否则老师看到的时间差 8 小时
+    let t = '';
+    if (l.at) {
+      const d = new Date(l.at);
+      t = Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+    }
+    const scoreText = l.score == null ? '难卷' : `${l.score} 分`;
+    const undone = !!l.undone;
+    const canUndo = i === 0 && !undone;
+    // 最新一条对应的就是 record 上那个点位；旧的日志没存，不硬猜
+    const rowPt = i === 0 && rec ? pointTagText(rec.teacherPoint) : '';
+    rows.push(`<div class="rl-item${undone ? ' rl-undone' : ''}">
+      <span class="rl-time">${esc(t)}</span>
+      <span class="rl-score">${esc(scoreText)}</span>
+      ${rowPt ? `<span class="rl-tag">${esc(rowPt)}</span>` : ''}
+      <span class="rl-text">${esc(l.comment || '（没写意见）')}</span>
+      ${canUndo ? `<button class="btn tiny ghost rl-undo" data-undo="${esc(rec.no || '')}" title="撤回这条判例：分数、意见、得分点、判例副作用一起收回，当场写回网站">撤回判例</button>` : (undone ? '<span class="rl-flag">已撤回</span>' : '')}
+    </div>`);
+  });
+  box.innerHTML = `<div class="rl-head">已提交判例 · 最新在上，可撤回最近一条（改分 + 意见 + 得分点一起撤）</div>` + rows.join('');
+}
+
+// 撤销最近一次提交：先把网站回评改回提交前的分数，成功后才回退本地
+let undoArmed = { no: '', at: 0 };
+
+async function undoReviewDecision(no, btn) {
+  const rec = ((currentSession && currentSession.records) || []).find(r => r.no === no);
+  if (!rec) { toast('未找到这份答卷', true); return; }
+  const logs = Array.isArray(rec.reviewLog) ? rec.reviewLog.filter(x => !x.undone) : [];
+  const log = logs[logs.length - 1];
+  if (!log) { toast('这份没有可撤销的记录', true); return; }
+  // 二次点击确认：撤销会把网站回评也改回去，避免误触
+  if (undoArmed.no !== no || Date.now() - undoArmed.at > 4000) {
+    undoArmed = { no, at: Date.now() };
+    if (btn) { btn.textContent = '再点一次撤销'; btn.classList.add('danger'); }
+    toast('撤销会把分数改回提交前并同步网站，确认请再点一次');
+    setTimeout(() => {
+      if (undoArmed.no === no) {
+        undoArmed = { no: '', at: 0 };
+        const b = document.querySelector(`#reviewCommentLog [data-undo="${no}"]`);
+        if (b) { b.textContent = '撤销'; b.classList.remove('danger'); }
+      }
+    }, 4000);
+    return;
+  }
+  undoArmed = { no: '', at: 0 };
+  if (btn) { btn.disabled = true; btn.textContent = '撤销中…'; }
+  try {
+    // 这条记录来自「抽看后退回」：走专门的撤回，分数/红框/AI 结论/状态一起还原。
+    // 老师 2026-12-03 21:00：同步按钮已删，撤回必须当场把分写回网站——
+    // 原来只排 siteSyncPending 等老师点同步，现在没人点，分就丢在网站上了。
+    if (log.kind === 'reject' || /抽看后驳回/.test(String(log.comment || ''))) {
+      const target = log.fromScore;
+      const rec0 = ((currentSession && currentSession.records) || []).find(r => r.no === no);
+      if (Number.isFinite(Number(target)) && rec0 && Number(rec0.score) !== Number(target)) {
+        const reviewed = await siteReviewRescore(no, Number(target), rec0);
+        if (!reviewed.ok) { toast(reviewed.error || '回评写回失败，撤回未生效', true); return; }
+      }
+      const rr = await window.api.sessionRejectUndo({ no });
+      if (!rr || !rr.ok) { toast((rr && rr.error) || '撤回失败', true); return; }
+      toast(`已撤回这次退回，分数恢复成 ${rr.score} 分并写回网站`);
+      await refreshSession();
+      renderReviewItem();
+      return;
+    }
+    let syncTip = '';
+    if (log.siteSynced) {
+      if (log.fromScore == null) {
+        // 原来这份没有分数（难卷），网站上已被改成具体分数，只能提示老师手动撤回
+        syncTip = '；这份原来没有分，网站上的分数需要你在网站手动撤回';
+      } else {
+        const r = await siteReviewRescore(no, log.fromScore, rec);
+        if (!r.ok) { toast('网站回评改回失败：' + (r.error || '未知错误'), true); return; }
+        syncTip = `，网站分数已改回 ${log.fromScore} 分`;
+      }
+    }
+    const res = await window.api.sessionReviewUndo({ no });
+    if (!res.ok) { toast(res.error, true); return; }
+    toast('已撤回这条判例（分数、意见、得分点一起收回）' + syncTip);
+    await refreshSession();
+    renderReviewItem();
+  } finally {
+    if (btn && btn.isConnected) btn.disabled = false;
+  }
+}
+
+// 撤回一条「待按此意见复核」标记：只清标记不改分；要改分请用右侧「教师打分」
+async function undoFeedbackOpinion(no, btn) {
+  if (!no) { toast('找不到这份答卷', true); return; }
+  if (btn) { btn.disabled = true; btn.textContent = '撤回中…'; }
+  try {
+    const r = await window.api.sessionFeedbackUndo({ no });
+    if (!r.ok) { toast(r.error || '撤回失败', true); return; }
+    toast(`已撤回这条判例${r.affected ? `，${r.affected} 份按它改过的同类卷将重判` : ''}`);
+    await refreshSession();
+    const item = reviewItems.find(i => String(i.no) === String(no));
+    if (item) { item.needsRecheck = false; item.feedbackComment = ''; }
+    renderReviewItem();
+  } finally {
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = '撤回此意见'; }
+  }
+}
+
+// 难卷/待办清单：老师点一下卷号就跳过去，不用靠「上一份/下一份」慢慢翻。
+function renderReviewCaseList(activeNo) {
+  const list = $('reviewCaseList');
+  if (!list) return;
+  if (!reviewOnlyMode || !reviewItems.length) { list.hidden = true; return; }
+  list.hidden = false;
+  if ($('reviewCaseListTitle')) $('reviewCaseListTitle').textContent = reviewBlockerMode ? '待处理清单' : '难卷清单';
+  if ($('reviewCaseListCount')) $('reviewCaseListCount').textContent = `共 ${reviewItems.length} 份`;
+  const items = $('reviewCaseListItems');
+  if (!items) return;
+  items.innerHTML = reviewItems.map(it => {
+    const done = !!it.resolved && !it.needsRecheck;
+    const cls = ['review-case-chip', it.no === activeNo ? 'active' : '', done ? 'done' : ''].filter(Boolean).join(' ');
+    const tip = it.hardOpinion ? 'AI 已给辅助意见' : (it.hard ? 'AI 判不了' : '有新批改意见');
+    return `<button class="${cls}" data-case-no="${esc(it.no)}" title="${tip}">${esc(simShortNo(it.no))}${done ? ' ✓' : ''}</button>`;
+  }).join('');
+}
+
+function renderHardOpinionBox(rec, hard) {
+  const box = $('reviewAiOpinion');
+  if (!box) return;
+  const opinion = String(rec.hardOpinion || '').trim();
+  const show = !reviewReadOnly && (hard || !!opinion);
+  box.hidden = !show;
+  if (!show) return;
+  const text = $('reviewAiOpinionText');
+  if (text) {
+    text.textContent = opinion
+      ? `${opinion}${rec.hardOpinionPossibleScore != null ? `\n倾向分数：${rec.hardOpinionPossibleScore} 分（仅供参考，分数由你定）` : ''}`
+      : `${String(rec.offlineDoubt || rec.reason || rec.recheckDoubt || 'AI 未能唯一确定给分')}\n可以点「生成意见」让 AI 再看一遍原卷，给你一份辅助判卷意见；它不会改分。`;
+  }
+  const btn = $('btnGenHardOpinion');
+  if (btn) {
+    btn.hidden = reviewReadOnly;
+    btn.textContent = opinion ? '重生成意见' : '生成意见';
+  }
+}
+
+function renderReviewItem() {
+  const item = reviewCurrent();
+  if (!item) return;
+  const rec = ((currentSession && currentSession.records) || []).find(r => r.no === item.no) || {};
+  viewedItems.add(item.no);
+  // 尾卷是一卷一阅：列表里只放「已经判好、等老师放行」的那几份，所以一判好就只有 1 份，
+  // 顶栏写成 1 / 1 老师会以为尾卷只剩一份（2026-12-03 08:51 截图问的就是这个）。
+  // F193（老师 2026-12-09 12:32「数量没和尾卷对应上」）：直判模式下分母不能用写死的 12——
+  // 网站已阅453/总463 时只剩10份，却显示核对 1/12，老师一眼看出对不上。
+  // 分母用真实剩余尾卷数 tailLeftTotal()（按网站还差多少 + 已判未交取大），
+  // 保底不小于当前序号，避免分母小于分子。老版固定12只在"还没读到网站进度"时兜底。
+  let tailDenom = reviewItems.length;
+  const isTailDirect = !!(rec && rec.tailDirect);
+  if (reviewTailMode) {
+    try {
+      const v = currentView || {};
+      // F214（老师「核对页分母10 和 待批改9 对不上」）：直接用 v.todo（=total−done，
+      // done=录入真分），和仪表盘「未批」完全同一个字段、同一口径，必然一致。
+      // 旧版用 total−v.done 单独算，和 todo 差1（核对10 vs 未批9）。
+      // todo 不可用时（没读到进度）退回 tailLeftTotal/keepTail 兜底。
+      let realLeft = Number(v.todo);
+      if (!Number.isFinite(realLeft) || realLeft < 0) {
+        realLeft = Number(tailLeftTotal()) || Number(offlineKeepTail()) || 0;
+      }
+      // F218（老师「分母按这次点进去的份数固定」）：直判尾卷分母 = 本次已交份数 + 当前剩余。
+      // 交一份→已交+1、剩余−1，两者之和恒定 = 点进去那一刻的剩余总数（如9），
+      // 所以显示 1/9→2/9→…→9/9，分母不随判卷递减。
+      // F232：分子用 reviewSeq（显示序号=已交+1），不再用 reviewIndex（已固定0做数组索引）。
+      const denomBase = isTailDirect ? (reviewSeq - 1) + realLeft : realLeft;
+      tailDenom = Math.max(denomBase || reviewItems.length, reviewSeq);
+    } catch (e) { tailDenom = Math.max(offlineKeepTail(), reviewItems.length); }
+  }
+  $('reviewIndex').textContent = `${isTailDirect ? reviewSeq : reviewIndex + 1} / ${tailDenom}`;
+  if ($('reviewScope')) {
+    const siteDone = Number((currentView && currentView.done) || 0);
+    const localDone = Number((currentView && currentView.localDone) || ((currentSession && currentSession.records) || []).length);
+    $('reviewScope').textContent = `本次记录 ${reviewItems.length} · 网站已阅 ${siteDone}${siteDone > localDone ? `（差 ${siteDone - localDone} 份是别的老师/任务开始前已改的）` : ''}${item.needsRecheck ? ' · 需按新意见复核' : ''}`;
+  }
+  $('reviewNo').textContent = String(item.no);
+  $('reviewAi').textContent = item.aiScore == null ? '—（难卷）' : String(item.aiScore);
+  // 归档只读：打分框被隐藏，教师分要在右侧明确显示，不能让老师看不到最终结果
+  if ($('archiveScoreLine')) {
+    $('archiveScoreLine').hidden = !reviewReadOnly;
+    if (reviewReadOnly) $('archiveScoreVal').textContent = item.score == null ? '—' : String(item.score);
+  }
+  // F164（老师 10:26「得分点明细不用写」）：撤销 F157 机械明细，只显示 AI 理由本身。
+  // 理由已由 F158 要求逐点写「学生写了什么→得/不得分原因」，不需要再列 got/max。
+  $('reviewReason').textContent = String(item.reason || rec.reason || '').trim() || 'AI 判断';
+  $('reviewImg').src = item.image || rec.image || '';
+  if (!item.image && !rec.image) fillImageElement($('reviewImg'), rec);
+  draftAnnotations = Array.isArray(rec.annotations) ? rec.annotations.map(a => ({ ...a })) : [];
+  renderAnnotations(draftAnnotations);
+  // 已提交的意见不再回填输入框（避免误以为没提交），记录统一显示在下方
+  if ($('teacherComment')) {
+    $('teacherComment').value = '';
+    $('teacherComment').placeholder = rec.teacherComment
+      ? '本次已提交的意见见下方记录；在这里再写会追加一条并同步网站'
+      : '写给后续评分参考：这份为什么给/不给分。提交后自动清空，下面留记录';
+  }
+  renderCommentLog(rec, item);
+  const done = !!item.resolved;
+  // 记录上的标记比闸门快照新：以记录为准
+  const needs = !!(item.needsRecheck || rec.needsRecheck);
+  const status = $('reviewStatus');
+  status.textContent = needs
+    ? '需按教师新意见复核'
+    : (done ? (item.score != null && item.score !== item.aiScore ? '已核对：教师分 ' + item.score : '已核对：没问题') : '未核对');
+  status.className = 'review-status' + (done && !needs ? ' ok' : '');
+  // F119：第三批（尾卷期）显示 AI 接管状态——start.flag 存在=AI 已接管；缓存由定时器刷新。
+  try {
+    const bs = $('batch3AiStatus');
+    if (bs && atTailPause()) {
+      bs.hidden = false;
+      // F143：API 模式全程不需要 WB——不显示"点核对按钮复制指令"那套 WB 话术。
+      if (cfg && cfg.aiMode && cfg.aiMode !== 'wbproxy') {
+        bs.innerHTML = 'API 内置 AI：<b>批改中 · 无需 WorkBuddy</b>（核对页直接确认，AI 自动继续判下一份）';
+        bs.style.color = '#047857';
+      } else {
+        const on = !!window.__batch3AiOn;
+        $('batch3AiState').textContent = on ? 'AI 已接管' : '等待 AI 接管（点核对按钮会复制指令）';
+        $('batch3AiState').style.color = on ? '#047857' : '#b45309';
+      }
+    } else if (bs) { bs.hidden = true; }
+  } catch (e) {}
+  // 打分框一律是**整卷总分**：网站回评只认整卷分，
+  // 只有「同类卷」列表上的分数才是这一空的得分（老师 14:4x 纠正：只改列表，不动这里）。
+  const scoreInput = $('reviewScore');
+  scoreInput.removeAttribute('max');
+  scoreInput.step = '0.5';
+  if (item.placeholder) {
+    scoreInput.value = '';
+    scoreInput.placeholder = PLACEHOLDER_MARK;
+    scoreInput.title = '这是 0 分占位，还没有真分；填了教师分才会改';
+  } else {
+    scoreInput.value = item.score == null ? '' : String(item.score);
+    scoreInput.placeholder = '';
+    scoreInput.title = '';
+  }
+  if ($('reviewScoreLabel')) $('reviewScoreLabel').textContent = '教师打分';
+  if ($('reviewScoreOk')) $('reviewScoreOk').textContent = '按此分通过';
+  if ($('reviewTip')) {
+    $('reviewTip').textContent = reviewReadOnly
+      ? '本任务已归档（只读）：左边是原卷与得分点红框，右边是 AI 分、判断理由和教师意见。可以上一份/下一份查看，改分、回评、标注、找同类卷等操作已关闭。'
+      : '没问题的卷不用改，点「没问题」确认；有问题或要改分数，填教师分走网站回评。提交后意见进下面的记录，填错了点「撤回判例」会把分数、意见、得分点一起收回并同步到网站。同一条意见涉及多份卷时，点「找同类卷」把这些卷一次找出来批量改分。选完自动切下一份，随时可回看重改。';
+  }
+  const hard = !!(item.hard || item.aiScore == null || rec.offlineState === 'undecided');
+  // 老师 2026-12-04 14:19：尾卷点「没问题」或提交分数后，确认按钮不能再按——
+  // 不能再按出下一份卷的进度态（判卷中/正在标注得分点）。已确认就锁住两个确认按钮，
+  // 状态明确写"已确认、待交卷"，让老师清楚这份等主按钮交卷、不是已经进到下一份。
+  const tailLocked = !!(reviewTailMode && item.resolved);
+  for (const id of ['reviewOk', 'reviewScoreOk']) {
+    const el = $(id);
+    if (!el) continue;
+    if (tailLocked) el.dataset.locked = '1'; else delete el.dataset.locked;
+  }
+  $('reviewOk').disabled = tailLocked || hard;
+  $('reviewScoreOk').disabled = tailLocked;
+  $('reviewOk').title = tailLocked
+    ? '这份尾卷已确认，等主按钮交卷；交完才会切到下一份'
+    : (hard ? '难卷没有 AI 分，请用教师打分' : '');
+  renderReviewCaseList(item.no);
+  renderHardOpinionBox(rec, hard);
+  // 尾卷一次只放行一份：不让它在这个列表里前后跳，避免把已放行的旧尾卷再交一次。
+  $('reviewPrev').disabled = reviewTailMode || reviewIndex <= 0;
+  $('reviewNext').disabled = reviewTailMode || reviewIndex >= reviewItems.length - 1;
+}
+
+// 给按钮挂一个「忙态」：跑起来先变灰改字，跑完恢复。
+// 复核/改分这类要等网站回评的操作，没有忙态老师会以为没点上。
+function bindBusy(id, fn, busyText) {
+  const el = $(id);
+  if (!el) return;
+  el.onclick = async () => {
+    if (el.dataset.busy === '1') return;
+    const old = el.textContent;
+    const wasDisabled = el.disabled;
+    el.dataset.busy = '1';
+    el.disabled = true;
+    el.textContent = busyText || '处理中…';
+    try { await fn(); }
+    catch (e) { toast((e && e.message) || String(e), true); }
+    finally {
+      // 老师 2026-12-04 14:19：尾卷确认后 renderReviewItem 会把确认按钮锁住（已确认待交卷），
+      // 不能再无条件解开——否则按钮又可按、跳成下一份的进度态。
+      // 恢复原则：fn 里若重渲染过（dataset.busy 还在但 disabled 已被 renderReviewItem 改写），
+      // 以 renderReviewItem 的最终状态为准；否则恢复点击前的状态。
+      if (el.isConnected) {
+        delete el.dataset.busy;
+        // 老师 2026-12-04 15:31：文案必须先恢复——点击前是「没问题」，提交后不该永远停在
+        // 「提交中…」。尾卷确认后按钮锁住（data-locked）只锁 disabled、不锁文案：
+        // 文案恢复成「没问题」（或 renderReviewItem 写的新文案），只是不能再按。
+        if (el.dataset.locked === '1') {
+          el.textContent = old;   // 恢复点击前文案，绝不停在"提交中…"
+          return;
+        }
+        el.disabled = wasDisabled;
+        el.textContent = old;
+      }
+    }
+  };
+}
+
+async function reviewDecide(act) {
+  if (reviewReadOnly) { toast('本任务已归档，不能改分或回评', true); return; }
+  const item = reviewCurrent();
+  if (!item) return;
+  let override;
+  if (act === 'correct') {
+    const raw = $('reviewScore').value;
+    if (String(raw).trim() === '') { toast('请填写教师分数', true); return; }
+    override = Number(raw);
+  }
+  const comment = ($('teacherComment') && $('teacherComment').value || '').trim();
+  // F178：老师直判尾卷——走专用提交（直接交网站，不依赖主控/AI/回评路径）
+  if (item.tailDirect && act === 'correct') {
+    const dr = await window.api.tailDirectSubmit({ no: item.no, score: override, reason: comment });
+    if (!dr || !dr.ok) { toast((dr && dr.error) || '提交失败', true); return; }
+    toast('已按教师分 ' + override + ' 直接交到网站');
+    item.resolved = true;
+    item.score = override;
+    // F182b（老师纠正）：直判模式有判例、没连 WB 时，**软件绝不自己复核改分**——
+    // 那等于绕过二评、AI 自己给自己打分。只提醒老师连 WB 走正规二评流程。
+    try {
+      const pendN = ((currentSession && currentSession.records) || [])
+        .filter(r => r && r.needsRecheck && !r.allReviewed && !r.recheckState).length;
+      if (pendN) {
+        toast(`已按老师分交网站。有 ${pendN} 份同类卷待按判例复核——请重开 WorkBuddy 会话进二评，由新子代理复核（软件不会自己改分）`, true, 8000);
+      }
+    } catch (e) {}
+    await refreshSession();
+    // F185：连续模式——提交成功后等网站换卷、自动抓下一份（不重复点按钮）
+    const advanced = await tailDirectAdvance(item.no);
+    if (!advanced) {
+      // F250：删掉 F235 的"判完自动比对"（同 F229）——比对改主按钮触发建二评表单（F244/F247），
+      // 自动比对会建残缺批次、和表单抢锁/抓图。advance 失败只重画核对列表，不再自动比对。
+      renderReviewItem();
+    }
+    return;
+  }
+  const ok = await applyDecision(item.no, act, override, comment, draftAnnotations, reviewAllMode, reviewPointTag);
+  if (!ok) return;
+  if (reviewPointTag && comment) toast('已记为「' + pointTagText(reviewPointTag) + '」的判例');
+  // 提交成功：意见进下方记录，输入框清空
+  if ($('teacherComment')) $('teacherComment').value = '';
+  item.resolved = true;
+  if (act === 'correct') item.score = clampMaxScore(roundStep(override, cfg.scoreStep));
+  const last = reviewIndex >= reviewItems.length - 1;
+  // 尾卷一卷一阅：列表里虽然还有别的尾卷，这一份放行后也要走闸门流水线，
+  // 不能在列表里顺延到下一份（下一份由软件提交后再原地切进来）。
+  if (!last && !reviewTailMode) {
+    reviewIndex++;
+    renderReviewItem();
+    return;
+  }
+  renderReviewItem();
+
+  // 判 AI 判不了的那几份：判完最后一份就回去，把接下来的动作交回主按钮（它已经知道下一步是复核还是同步）
+  if (reviewOnlyMode) {
+    toast(reviewBlockerMode ? '这批待办都处理完了，剩下的交给主按钮就行' : '这几份都判完了，剩下的交给主按钮就行');
+    await refreshStats(true);
+    closeReview();
+    const leftJudge = Number((currentView || {}).pendingJudgement || 0);
+    const leftFeedback = reviewBlockerMode ? Number((currentView || {}).feedbackPending || 0) : 0;
+    if (!leftJudge && !leftFeedback) autoContinueAfterJudge();
+    return;
+  }
+  // 从归类里抽着看：判完就回去接着挑，不触发任何自动流水线
+  if (reviewPickMode) {
+    toast('这份看完了；写下的批改意见已经进判例，回同类卷按这句话改');
+    await refreshStats(true);
+    return;
+  }
+  // 闸门最后一份：不再让老师点「核对完成，继续批改」，直接放行 → 复核 → 同步 → 接着批改
+  if (!reviewAllMode && gateBlocking()) {
+    await afterGateDone();
+  } else if (!reviewAllMode && currentView && currentView.gate) {
+    // 抽检池：看一份销一份，剩下的攒着；批改一直在跑，不需要放行
+    const left = pendingAudit();
+    toast(left > 0
+      ? `这份看完了，待核对还剩 ${left} 份攒着，随时回来看；批改没停`
+      : '这批待核对的都销完了；抽到的攒够判例再按同类卷批量改，批改没受影响');
+    // 尾卷暂停期：抽检卷核完就自动跳到难卷、再跳到尾卷（老师 2026-12-03 08:20）
+    if (left <= 0 && await openNextTailQueue()) return;
+  } else {
+    toast('本轮已全部核对');
+  }
+}
+
+function reviewGo(delta) {
+  const next = reviewIndex + delta;
+  if (next < 0 || next >= reviewItems.length) return;
+  reviewIndex = next;
+  renderReviewItem();
+}
+
+// 核对页快速跳转：卷号 / 密号 / 第几份；只切换显示，不提交、不改分
+function reviewJump() {
+  const input = $('reviewJumpInput');
+  const raw = (input && input.value || '').trim();
+  if (!raw) { toast('请输入卷号、密号或第几份', true); return; }
+  if (!reviewItems.length) { toast('当前没有可跳转的答卷', true); return; }
+  const records = (currentSession && currentSession.records) || [];
+  const low = raw.toLowerCase();
+  let idx = -1;
+
+  // 1) 卷号 / 密号精确匹配
+  const exact = records.find(r => String(r.no || '') === raw || String(r.paperSecret || r.secret || '') === raw);
+  if (exact) idx = reviewItems.findIndex(it => String(it.no || '') === String(exact.no));
+
+  // 2) 「5」「第5份」「#5」按当前列表第几份
+  if (idx < 0) {
+    const m = raw.match(/^(?:第\s*)?#?\s*(\d+)\s*份?$/);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n >= 1 && n <= reviewItems.length) idx = n - 1;
+    }
+  }
+
+  // 3) 卷号 / 密号模糊匹配
+  if (idx < 0) {
+    const rec = records.find(r =>
+      String(r.no || '').toLowerCase().includes(low) ||
+      String(r.paperSecret || r.secret || '').toLowerCase().includes(low)
+    );
+    if (rec) idx = reviewItems.findIndex(it => String(it.no || '') === String(rec.no));
+  }
+
+  if (idx < 0) { toast('没有找到这份答卷', true); return; }
+  reviewIndex = idx;
+  renderReviewItem();
+  if (input) input.value = '';
+  toast(`已跳到第 ${idx + 1} 份`);
+}
+
+// 防闪：批改中每次 refreshSession 都会调这里，整表 innerHTML 重建会让滚动位置/缩略图/老师
+// 正在填的输入全重置（老师 2026-12-01 截图「表格一直闪」）。内容没变就直接跳过。
+let _gateTableSig = null;
+function renderGateTable(v) {
+  const body = $('checkBody');
+  if (!body) return;
+  // F129（2026-12-07 23:17）：尾卷期 gate 变 tail（items 只剩1份尾卷），35 份未核抽检卷从列表消失。
+  // 有 auditPool 时优先显示它——和老师点主按钮「核对 N 份抽检卷」进去看到的是同一批卷（同一口径）。
+  // 用卷号数组伪装成 gate.items，点「核对这份」走 openReview(no) 的 onlyNos 链路，不碰尾卷放行。
+  const auditPool = (v && v.auditPool) || [];
+  const items = auditPool.length
+    ? auditPool.map(no => ({ no: String(no), reason: '抽检卷（尾卷期补核）' }))
+    : ((v && v.gate && v.gate.items) || []);
+  // 指纹只看数据：题号+分数+核对状态+红框数；不含老师正在输入的内容。
+  const sig = String((currentSession && currentSession.id) || '') + '|' + checkPage + '|'
+    + String((v && v.gate && v.gate.type) || '') + '|' + (auditPool.length ? 'audit:' + auditPool.join(',') : '') + '|'
+    + items.map(it => {
+      const rec = (currentSession && currentSession.records || []).find(r => String(r.no) === String(it.no)) || {};
+      return [it.no, rec.score, rec.aiScore, rec.checked, rec.siteReviewed, rec.hard,
+        Array.isArray(rec.annotations) ? rec.annotations.length : 0].join('~');
+    }).join('||');
+  if (sig === _gateTableSig) return;
+  _gateTableSig = sig;
+  body.innerHTML = '';
+  const gateKey = currentSession
+    ? `${currentSession.id}|${v.gate ? v.gate.type + '|' + v.gate.createdAt + '|' + v.gate.items.join(',') : ''}`
+    : '';
+  if (gateKey !== viewedGateKey) {
+    viewedGateKey = gateKey;
+    viewedItems = new Set();
+  }
+  if (!v.gate || !v.gate.items.length) {
+    body.innerHTML = '<tr><td colspan="6" class="empty">暂无待核对答卷</td></tr>';
+    const pg = $('checkPager'); if (pg) pg.hidden = true;
+    return;
+  }
+  checkPage = bindSimplePager('checkPager', 'checkPrev', 'checkNext', 'checkPageInfo',
+    v.gate.items.length, REVIEW_PAGE_SIZE, checkPage,
+    (p) => { checkPage = p; renderGateTable(currentView); jumpToTableHead('checkTable'); }) || 1;
+  const pageItems = v.gate.items.slice((checkPage - 1) * REVIEW_PAGE_SIZE, checkPage * REVIEW_PAGE_SIZE);
+  pageItems.forEach(item => {
+    const rec = (currentSession.records || []).find(r => r.no === item.no) || {};
+    const viewed = viewedItems.has(item.no);
+    const tr = document.createElement('tr');
+    const tdPaper = document.createElement('td');
+    const src = item.image || rec.image || '';
+    if (src || rec.imageFile) {
+      const im = document.createElement('img');
+      im.className = 'paper-thumb';
+      im.src = src;
+      if (!src) fillImageElement(im, rec);
+      im.alt = '原卷缩略图';
+      im.title = '点击查看原卷大图';
+      im.dataset.act = 'view';
+      im.dataset.no = item.no;
+      im.dataset.title = item.paperTitle || rec.paperTitle || '';
+      tdPaper.appendChild(im);
+    } else {
+      tdPaper.innerHTML = '<span class="paper-none">无原图</span>';
+    }
+    if (viewed) {
+      const seen = document.createElement('div');
+      seen.className = 'paper-seen';
+      seen.textContent = '已看原卷';
+      tdPaper.appendChild(seen);
+    }
+    tr.appendChild(tdPaper);
+    const tdReason = document.createElement('td');
+    if (item.hard) {
+      const tag = document.createElement('span');
+      tag.className = 'tag hard';
+      tag.textContent = '难卷 ';
+      tdReason.appendChild(tag);
+    }
+    if (rec.needsRecheck && !rec.allReviewed) {
+      const tag = document.createElement('span');
+      tag.className = 'tag hard';
+      tag.textContent = '新意见待复核 ';
+      tdReason.appendChild(tag);
+    }
+    tdReason.appendChild(document.createTextNode(item.reason || rec.reason || 'AI 判断'));
+    tr.appendChild(tdReason);
+    const tdAi = document.createElement('td');
+    tdAi.textContent = item.aiScore == null ? '—' : item.aiScore;
+    tr.appendChild(tdAi);
+    const tdTeacher = document.createElement('td');
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.className = 'teacher-score';
+    input.step = String(cfg.scoreStep || 0.5);
+    if (item.placeholder) {
+      input.value = '';
+      input.placeholder = PLACEHOLDER_MARK;
+      input.title = '这是 0 分占位，还没有真分；填了教师分才会改';
+    } else {
+      input.value = item.score == null ? '' : String(item.score);
+    }
+    input.dataset.no = item.no;
+    input.style.width = '72px';
+    input.style.padding = '5px 6px';
+    input.style.border = '1px solid #d5d9de';
+    input.style.borderRadius = '6px';
+    tdTeacher.appendChild(input);
+    tr.appendChild(tdTeacher);
+    const tdOp = document.createElement('td');
+    tdOp.className = 'row-actions';
+    if (item.resolved) {
+      const ok = document.createElement('span');
+      ok.className = 'tag ok';
+      ok.textContent = '已核对 ';
+      tdOp.appendChild(ok);
+    }
+    const rb = document.createElement('button');
+    rb.dataset.act = 'review';
+    rb.dataset.no = item.no;
+    rb.textContent = item.resolved ? '回看' : '核对这份';
+    rb.title = '打开核对窗口，看原卷后选「没问题」或填教师分，选完自动下一份';
+    tdOp.appendChild(rb);
+    tr.appendChild(tdOp);
+    body.appendChild(tr);
+  });
+}
+
+// 历史答卷表跟「待核对答卷」同款：左边原卷占一半，右边是理由 / AI 分 / 教师分。
+// 不再显示 32 位密号；来源、难卷、0 分占位这类信息改成理由前面的小标签。
+const RECORD_PAGE_SIZE = 10;
+let recordPage = 1;
+let recordRowsSource = [];
+
+function updateRecordPager(total) {
+  const pager = $('recordPager');
+  const info = $('recordPageInfo');
+  const prev = $('recordPrev');
+  const next = $('recordNext');
+  if (!pager) return;
+  const pages = Math.max(1, Math.ceil(total / RECORD_PAGE_SIZE));
+  recordPage = Math.min(Math.max(1, Number(recordPage) || 1), pages);
+  pager.hidden = total <= RECORD_PAGE_SIZE;
+  if (info) info.textContent = `第 ${recordPage} / ${pages} 页 · 每页 ${RECORD_PAGE_SIZE} 份 · 共 ${total} 份`;
+  if (prev) prev.disabled = recordPage <= 1;
+  if (next) next.disabled = recordPage >= pages;
+}
+
+function renderRecordRows(rows, page) {
+  recordRowsSource = rows || [];
+  if (Number(page) > 0) recordPage = Number(page);
+  const body = $('recordBody');
+  body.innerHTML = '';
+  updateRecordPager(recordRowsSource.length);
+  if (!recordRowsSource.length) {
+    body.innerHTML = '<tr><td colspan="4" class="empty">暂无记录</td></tr>';
+    return;
+  }
+  // 只渲染当前页，历史任务上千份也不一次铺满屏幕。
+  // 排序（老师 2026-12-01 定的）：已标红框的卷在前，新卷在表格末尾；组内保持原录入倒序。
+  // 以前这里无条件 reverse，把历史页 selectHistoryRecord 做的「红框在前」排序整个颠倒，
+  // 变成新卷在前、红框在后——老师截图反馈没生效，根因就在这。
+  const all = recordRowsSource.slice().map((r, i) => ({ r, i })).sort((a, b) => {
+    const ab = Array.isArray(a.r.annotations) && a.r.annotations.length > 0 ? 1 : 0;
+    const bb = Array.isArray(b.r.annotations) && b.r.annotations.length > 0 ? 1 : 0;
+    return bb - ab || b.i - a.i;   // 红框在前；同组内后录入的排前（原 reverse 效果）
+  }).map(x => x.r);
+  const from = (recordPage - 1) * RECORD_PAGE_SIZE;
+  all.slice(from, from + RECORD_PAGE_SIZE).forEach(r => {
+    const tr = document.createElement('tr');
+
+    const tdPaper = document.createElement('td');
+    const src = r.image || '';
+    if (src || r.imageFile) {
+      // 历史答卷表也和核对页一样把红框叠在原卷上：老师翻历史时能看到当时判在哪里得分。
+      const wrap = document.createElement('div');
+      wrap.className = 'paper-thumb-wrap';
+      const im = document.createElement('img');
+      im.className = 'paper-thumb';
+      im.src = src;
+      if (!src) fillImageElement(im, r, historySelectedId);
+      im.alt = '原卷缩略图';
+      im.title = '点击查看原卷大图';
+      im.dataset.act = 'view';
+      im.dataset.no = r.no || '';
+      im.dataset.title = r.paperTitle || '';
+      im.loading = 'lazy';
+      im.decoding = 'async';
+      wrap.appendChild(im);
+      const layer = document.createElement('div');
+      layer.className = 'annotation-layer record-annotation-layer';
+      wrap.appendChild(layer);
+      tdPaper.appendChild(wrap);
+      // 标签走和核对页同一个归一化函数，旧记录里的自由文字在这里就收敛成「得分点N·X分」。
+      (Array.isArray(r.annotations) ? r.annotations : []).forEach((a, i) => {
+        const d = document.createElement('div');
+        d.className = 'annotation-box record-annotation-box';
+        d.style.left = (Number(a.x) || 0) + '%';
+        d.style.top = (Number(a.y) || 0) + '%';
+        d.style.width = (Number(a.w) || 0) + '%';
+        d.style.height = (Number(a.h) || 0) + '%';
+        d.textContent = annotationLabelOf(a, i);
+        layer.appendChild(d);
+      });
+    } else {
+      const none = document.createElement('span');
+      none.className = 'paper-none';
+      none.textContent = '无原图';
+      tdPaper.appendChild(none);
+    }
+    tr.appendChild(tdPaper);
+
+    const tdReason = document.createElement('td');
+    const addTag = (text, cls) => {
+      if (!text) return;
+      const tag = document.createElement('span');
+      tag.className = 'tag' + (cls ? ' ' + cls : '');
+      tag.textContent = text + ' ';
+      tdReason.appendChild(tag);
+    };
+    if (r.hard) addTag('难卷', 'hard');
+    if (r.source) addTag('来源：' + r.source, 'muted');
+    if (Array.isArray(r.annotations) && r.annotations.length) addTag(`红框 ${r.annotations.length} 处`, 'muted');
+    if (isPlaceholderScore(r)) addTag('待补真分', 'hard');
+    tdReason.appendChild(document.createTextNode(r.reason || r.teacherReason || 'AI 判断'));
+    tr.appendChild(tdReason);
+
+    const tdAi = document.createElement('td');
+    tdAi.textContent = r.aiScore == null ? '—' : r.aiScore;
+    tr.appendChild(tdAi);
+
+    const tdTeacher = document.createElement('td');
+    tdTeacher.textContent = isPlaceholderScore(r) ? PLACEHOLDER_MARK : (r.score == null ? '待教师批改' : r.score);
+    tr.appendChild(tdTeacher);
+
+    body.appendChild(tr);
+  });
+}
+
+// 防闪：记录表同样每次 refreshSession 全量重建，内容没变就跳过。
+let _recordsSig = null;
+function renderRecords() {
+  const rows = (currentSession && currentSession.records) || [];
+  const sig = String((currentSession && currentSession.id) || '') + '|' + recordPage + '|'
+    + rows.map(r => [r.no, r.score, r.aiScore, r.resolved, r.hard, r.pendingReview,
+      Array.isArray(r.annotations) ? r.annotations.length : 0].join('~')).join('||');
+  if (sig === _recordsSig) return;
+  _recordsSig = sig;
+  renderRecordRows(rows, recordPage);
+}
+
+let historySelectedId = null;
+function resetHistorySelection() {
+  historySelectedId = null;
+  pendingDeleteId = null;
+  recordPage = 1;
+  recordRowsSource = [];
+  const panel = $('historyRecordsPanel');
+  if (panel) panel.hidden = true;
+  const pager = $('recordPager');
+  if (pager) pager.hidden = true;
+  const body = $('recordBody');
+  if (body) body.innerHTML = '<tr><td colspan="4" class="empty">先从上面选中一条任务，才显示这份任务的答卷记录</td></tr>';
+  document.querySelectorAll('#sessionList .profile-card').forEach(c => c.classList.remove('selected'));
+}
+
+// 点卡片本体只选中看答卷，再点同一张就取消；切换当前任务只靠「打开」按钮。
+async function selectHistoryRecord(id) {
+  if (historySelectedId === id) {
+    resetHistorySelection();
+    await renderSessionList();
+    return;
+  }
+  // 卡片上还展开着删除提醒时，点卡片本体先收起提醒，免得误删。
+  if (pendingDeleteId) {
+    pendingDeleteId = null;
+    await renderSessionList();
+  }
+  const r = await window.api.sessionHistoryRecords(id);
+  if (!r || !r.ok) { toast((r && r.error) || '读取历史记录失败', true); return; }
+  historySelectedId = id;
+  document.querySelectorAll('#sessionList .profile-card').forEach(c => c.classList.toggle('selected', c.dataset.id === id));
+  const panel = $('historyRecordsPanel');
+  if (panel) panel.hidden = false;
+  const rows = r.records || [];
+  // 历史记录同辅助批阅：已标好红框的卷排前；只改列表顺序，不改记录内容。
+  rows.sort((a, b) => Number(Array.isArray(b && b.annotations) && b.annotations.length > 0)
+    - Number(Array.isArray(a && a.annotations) && a.annotations.length > 0));
+  if ($('historyRecordsTitle')) $('historyRecordsTitle').textContent = `${r.config.subject || '未分科'} · ${r.config.teacher || '未署名'} 的答卷`;
+  if ($('historyRecordsMeta')) $('historyRecordsMeta').textContent = `${r.view.phaseLabel} · ${rows.length} 份 · ${String((r.view.archivedAt || '')).slice(0, 16).replace('T', ' ')}`;
+  recordPage = 1;
+  const pager = $('recordPager');
+  if (pager) pager.hidden = true;
+  if (!rows.length) {
+    $('recordBody').innerHTML = '<tr><td colspan="4" class="empty">这条任务还没有答卷记录</td></tr>';
+    return;
+  }
+  renderRecordRows(rows, 1);
+}
+
+async function renderSessionList() {
+  const list = await window.api.sessionList();
+  const box = $('sessionList');
+  box.innerHTML = '';
+  if (!list.length) {
+    box.innerHTML = '<div class="pmeta">还没有历次批阅记录</div>';
+    return;
+  }
+  // 一个任务 = 一张卡片；点卡片本体只是选中看下面的答卷，按钮才做切换/同类卷。
+  list.slice(0, 20).forEach(s => {   // F260：多显示几条，避免有数据的老任务被挤出列表
+    const card = document.createElement('div');
+    card.className = 'profile-card' + (historySelectedId === s.id ? ' selected' : '');
+    card.dataset.id = s.id;
+    card.onclick = () => selectHistoryRecord(s.id);
+    const name = document.createElement('div');
+    name.className = 'pname';
+    // F260b：题号 + 创建时间放前面，老师一眼看清是哪次任务、什么时候建的
+    const created = String(s.createdAt || s.updatedAt || '').slice(0, 16).replace('T', ' ');
+    name.textContent = `${s.question || '未填题号'} · ${s.subject || '未分科'} · ${s.teacher || '未署名'}`;
+    const meta = document.createElement('div');
+    meta.className = 'pmeta';
+    meta.textContent = `${created} · ${s.phase} · ${s.done}/${s.total} 份 · 难卷 ${s.hard}`;
+    card.appendChild(name);
+    card.appendChild(meta);
+    const ops = document.createElement('div');
+    ops.className = 'history-card-ops';
+    const open = document.createElement('button');
+    open.className = 'btn tiny';
+    open.textContent = '打开';
+    open.title = '切到这条批阅记录；归档任务进去只能看';
+    open.onclick = e => { e.stopPropagation(); openHistorySession(s.id); };
+    const sim = document.createElement('button');
+    sim.className = 'btn tiny ghost';
+    sim.textContent = '同类卷';
+    sim.title = '打开这条记录并按已有教师意见看同类卷（归档任务只读）';
+    sim.onclick = e => { e.stopPropagation(); openHistorySession(s.id, true); };
+    // F296：历史任务再次二评（归档只读不显示）——重建该任务的二评表单+批次
+    let again = null;
+    if (!s.archived) {
+      again = document.createElement('button');
+      again.className = 'btn tiny ghost';
+      again.textContent = '再次二评';
+      again.title = '用这条任务的记录和网站回评表重建二评批次，重新复核打分（会切到这条任务）';
+      again.onclick = e => { e.stopPropagation(); restartSecondReview(s.id); };
+    }
+    const del = document.createElement('button');
+    del.className = 'btn tiny ghost danger';
+    del.textContent = pendingDeleteId === s.id ? '取消删除' : '删除';
+    del.title = '删除这条批阅记录及其全部相关内容（删除前有提醒）';
+    del.onclick = e => { e.stopPropagation(); pendingDeleteId === s.id ? cancelDelete() : armDelete(card, s); };
+    ops.appendChild(open);
+    ops.appendChild(sim);
+    if (again) ops.appendChild(again);
+    ops.appendChild(del);
+    card.appendChild(ops);
+    box.appendChild(card);
+  });
+}
+
+// 删除是两步：先点「删除」在卡片上展开提醒 + 确认/取消，绝不一点就删。
+let pendingDeleteId = null;
+function cancelDelete() {
+  pendingDeleteId = null;
+  renderSessionList();
+}
+function armDelete(card, s) {
+  pendingDeleteId = s.id;
+  card.classList.add('delete-armed');
+  const ops = card.querySelector('.history-card-ops');
+  if (!ops) return;
+  ops.innerHTML = '';
+  const warn = document.createElement('div');
+  warn.className = 'delete-warn';
+  warn.textContent = `确定删除「${s.subject || '未分科'} · ${s.teacher || '未署名'}」这条任务及其全部相关数据？`
+    + (currentSession && currentSession.id === s.id ? '当前任务的代理目录和离线队列也会一起清走。' : '')
+    + ' 文件会移到 _trash，误删可找回。';
+  const yes = document.createElement('button');
+  yes.className = 'btn tiny danger';
+  yes.textContent = '确认删除';
+  yes.onclick = e => { e.stopPropagation(); deleteHistorySession(s); };
+  const no = document.createElement('button');
+  no.className = 'btn tiny';
+  no.textContent = '取消';
+  no.onclick = e => { e.stopPropagation(); cancelDelete(); };
+  ops.appendChild(warn);
+  ops.appendChild(yes);
+  ops.appendChild(no);
+}
+
+// 删除历史任务：提醒已经在卡片上展开，只有点「确认删除」才真正动手。
+async function deleteHistorySession(s) {
+  const r = await window.api.sessionDelete(s.id);
+  if (!r || !r.ok) { toast((r && r.error) || '删除失败', true); return; }
+  resetHistorySelection();
+  await refreshSession();
+  if (r.isCurrent) {
+    switchView('workspace');
+    toast(`已删除本任务，相关文件移到 ${r.trash}`);
+  } else {
+    toast('已删除这条历史记录，相关文件已移到回收目录');
+  }
+}
+
+// 从历史记录切换会话：主进程只改当前指针和该会话的配置，成绩一个不动。
+async function openHistorySession(id, wantSimilar = false) {
+  const r = await window.api.sessionOpen(id);
+  if (!r || !r.ok) { toast((r && r.error) || '打开历史记录失败', true); return; }
+  cfg = await window.api.readConfig();
+  currentSession = r.session;
+  currentView = r.view;
+  await refreshSession();
+  switchView('dashboard');
+  if (wantSimilar) {
+    await openSimilar('');
+    return;
+  }
+  toast(currentView && currentView.archived
+    ? '已打开归档记录（只读）：可查看答卷和同类卷，不能再操作网站'
+    : '已切换到这条历史记录');
+}
+
+// F296（老师 12-10「增加历史任务的再次二评功能」）：从历史卡片直接重建某任务的二评批次。
+// 场景：旧任务二评没做完被新任务清掉信号(F295)、或改了口径想重评——切到那条会话，
+// 用它的记录+网站回评表重建二评表单/批次（复用 reconcileThenSecond），不需要重走四步向导。
+// 归档任务只读，不提供此入口。
+async function restartSecondReview(id) {
+  if (!id) return;
+  // 先确认这条任务不是归档（归档只读，不能建二评批次）
+  const list = await window.api.sessionList().catch(() => []);
+  const target = (list || []).find(s => String(s.id) === String(id));
+  if (target && target.archived) { toast('这条任务已归档、成绩只读，不能再发起二评', true); return; }
+  const r = await window.api.sessionOpen(id);
+  if (!r || !r.ok) { toast((r && r.error) || '打开历史记录失败', true); return; }
+  // 双保险：sessionOpen 后会话本身标记归档 → 停（已切指针，但只切回去看、不建批次）
+  if (r.session && r.session.archived) {
+    toast('这条任务已归档、成绩只读，不能再发起二评', true);
+    cfg = await window.api.readConfig();
+    currentSession = r.session; currentView = r.view;
+    try { await refreshSession(); } catch (e) {}
+    switchView('dashboard');
+    return;
+  }
+  cfg = await window.api.readConfig();
+  currentSession = r.session;
+  currentView = r.view;
+  // 清掉本会话的二评进度残留（若之前有），让重建从0开始
+  window.__secondComplete = false;
+  window.__secondDone = 0;
+  window.__secondTotal = 0;
+  if (_secondProgressTimer) { try { clearInterval(_secondProgressTimer); } catch (e) {} _secondProgressTimer = null; }
+  await refreshSession();
+  switchView('dashboard');
+  toast(`已切到「${String(r.session.question || r.session.subject || '历史任务')}」，正在重建二评表单…`, false, 5000);
+  await reconcileThenSecond();
+}
+
+function fillDashSummary() {
+  const sc = (currentSession && currentSession.config) || cfg || {};
+  const set = (id, val) => { const el = $(id); if (el) el.textContent = val || '—'; };
+  const who = [sc.subject || cfg.subject, sc.teacher || cfg.teacher].filter(Boolean).join(' · ');
+  const list = sc.assignment || cfg.assignment || assignment || [];
+  const items = (Array.isArray(list) ? list : []).map(a => a && a.no).filter(Boolean).join('、');
+  let host = '';
+  try { host = new URL(sc.siteUrl || cfg.siteUrl || '').hostname; } catch (e) {}
+  set('dashWho', who);
+  set('dashItems', items);
+  set('dashAiMode', cfg.aiMode === 'wbproxy' ? 'WorkBuddy 代理' : (cfg.aiMode === 'workbuddy' ? 'WorkBuddy 模型' : '自带密钥'));
+  set('dashSite', host);
+}
+
+function fmtPerPaper(ms) {
+  const sec = Math.round(ms / 1000);
+  if (sec < 60) return `${sec} 秒/份`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s ? `${m} 分 ${s} 秒/份` : `${m} 分/份`;
+}
+
+// ---------- 已批改数字的变化速度 ----------
+// 老师说「批改速度与已批改的数字变化速度要有关联」：界面上「已批改」这个数现在严格等于
+// 网站已阅，所以速度就该是这个数涨得多快，而不是我们内部记的耗时（那个数在别人也一起批、
+// 或者回评脉冲的时候会和数字对不上，看着像瞎报）。
+// 采 session-stats 回来的 speedDone（网站已阅扣除尾卷逐份确认），滑动窗口 3 分钟算斜率（份/分钟）。
+// 尾卷「一卷一阅」由老师逐份放行，不计入批阅速度；窗口里没有非尾卷完成时直接不报速率。
+let doneSamples = [];
+function noteDoneSample(done) {
+  const n = Number(done);
+  if (!Number.isFinite(n)) return;
+  const now = Date.now();
+  const last = doneSamples[doneSamples.length - 1];
+  // 数字没动也记，但 5 秒记一次就够；动了立刻记，斜率才跟得上
+  if (last && last.n === n && now - last.t < 5000) return;
+  doneSamples.push({ t: now, n });
+  while (doneSamples.length > 240) doneSamples.shift();
+  while (doneSamples.length > 2 && now - doneSamples[0].t > 180000) doneSamples.shift();
+}
+function doneRatePerMin() {
+  if (doneSamples.length < 2) return 0;
+  const a = doneSamples[0], b = doneSamples[doneSamples.length - 1];
+  const dt = (b.t - a.t) / 1000;
+  const dn = b.n - a.n;
+  // 窗口不到 10 秒、或者数字在倒退（网站改派/重新计数），都不报速度
+  if (dt < 10 || dn <= 0) return 0;
+  return (dn / dt) * 60;
+}
+function fmtRate(r) {
+  return r >= 10 ? String(Math.round(r)) : r.toFixed(1);
+}
+
+// 速度按「真正完成」的卷算：
+// - 普通批改：task.json 写入 → result.json 写入（evalMs）；
+// - 离线批改：过卷占位 → 回评把真分写回（offlineQueuedAt → offlineRescoredAt）即「录入」，
+//   0 分占位不算完成，也不把等待回评的时间藏起来。
+function gradingSpeedText() {
+  const rate = doneRatePerMin();
+  const swapTxt = siteSwap.n >= 3 ? `（换卷 ${(siteSwap.avgMs / 1000).toFixed(1)} 秒/份）` : '';
+  const rateTxt = rate > 0 ? `约 ${fmtRate(rate)} 份/分钟${swapTxt}` : '';
+  const all = (currentSession && currentSession.records) || [];
+  // 只取本轮（本次点开始/继续之后）过卷的：中断再开始就是一张白纸，不背上一轮的账。
+  const thisRun = all.filter(r => inThisRun(r.offlineQueuedAt, r.createdAt));
+  const off = thisRun.filter(r => r.offlineState === 'rescored' && r.offlineQueuedAt && r.offlineRescoredAt)
+    .map(r => Math.max(0, new Date(r.offlineRescoredAt).getTime() - new Date(r.offlineQueuedAt).getTime()))
+    .filter(ms => Number.isFinite(ms) && ms > 0);
+  const avg = arr => arr.reduce((a, b) => a + b, 0) / arr.length;
+  if (off.length) {
+    const near = off.slice(-20);
+    const parts = [];
+    if (rateTxt) parts.push(rateTxt);
+    // 录入耗时包含「等子代理接活、等凑批回评」的时间，老师说慢的时候要看得出慢在哪，
+    // 所以能拿到子代理自报的判分耗时就把它单列出来（judgeMs，看图→写结论）。
+    const judged = thisRun.filter(r => Number(r.offlineJudgeMs) > 0 && r.offlineRescoredAt)
+      .map(r => Number(r.offlineJudgeMs));
+    if (judged.length >= 3) {
+      const jAvg = avg(judged.slice(-20));
+      window.__jyLastJudgeMs = Number(jAvg) || 0;   // 换卷耗时对比判分速度时要用
+      parts.push(`判分 ${fmtPerPaper(jAvg)}`);
+    }
+    // 老师 2026-11-30：不要叫「端到端」，直接叫「录入」——它说的就是 0 分占位被真分替换掉的速度。
+    parts.push(`录入 ${fmtPerPaper(avg(near))}（近 ${near.length} 份）`);
+    if (off.length > near.length) parts.push(`整轮平均 ${fmtPerPaper(avg(off))}（${off.length} 份）`);
+    return parts.join(' · ');
+  }
+  const recs = thisRun.filter(r => Number(r.evalMs) > 0);
+  if (!recs.length) return rateTxt || (gradingRunStartedAt ? '本轮统计中…' : '—');
+  const near = recs.slice(-20);
+  const parts = rateTxt ? [rateTxt] : [];
+  parts.push(`${fmtPerPaper(avg(near))}（近 ${near.length} 份）`);
+  if (recs.length > near.length) parts.push(`整轮平均 ${fmtPerPaper(avg(recs))}（${recs.length} 份）`);
+  return parts.join(' · ');
+}
+
+// 完整口径放悬浮说明里，不占版面
+function gradingSpeedTitle() {
+  const rate = doneRatePerMin();
+  const rateTxt = rate > 0
+    ? `近 3 分钟涨 ${fmtRate(rate)} 份/分钟（网站已阅扣掉尾卷逐份确认，只算并行批改进度）`
+    : '最近 3 分钟没有非尾卷录入（或刚开始跑），暂时没有批阅增速；尾卷「一卷一阅」不计速度';
+  const all = (currentSession && currentSession.records) || [];
+  const thisRun = all.filter(r => inThisRun(r.offlineQueuedAt, r.createdAt));
+  const off = thisRun.filter(r => r.offlineState === 'rescored' && r.offlineQueuedAt && r.offlineRescoredAt).length;
+  const judged = thisRun.filter(r => Number(r.offlineJudgeMs) > 0 && r.offlineRescoredAt).length;
+  if (!off) return `${rateTxt}；单份耗时只统计本次开始后的 evalMs，中断后重新开始会清零`;
+  return `${rateTxt}；判分=子代理看图到出结论（近 ${Math.min(20, judged)} 份实测）；录入=0分占位写回真分（近 ${Math.min(20, off)} 份）；整轮平均=本次开始后全部已录入份（${off} 份），和「近 20 份」对比能看出最近变快还是变慢`;
+}
+
+// ---------- 预计完成时间 ----------
+// 老师最关心的两个数：还要多久、几点能走。所以别只给百分比。
+// 口径（跟「阅卷速度」那张卡分开写，免得两个数对不上时说不清）：
+//   没判完的（wait + sent）按「单份判分耗时 ÷ 在线路数」估；
+//   判好待回评的按每份 1.5 秒估（回评是一轮脉冲、几十份连写，比单份开页面快得多）。
+// 拿不到 judgeMs（新任务刚开始/子代理还没自报）时退回观测吞吐：最近几分钟判完了多少份。
+// 阅卷速度只算「本轮」：每次点开始/继续都重置，中断后再开始不沿用上一轮样本。
+let gradingRunStartedAt = 0;
+let etaSamples = [];
+function inThisRun(iso, fallback) {
+  // 还没点过开始：历史样本一律不算，界面显示「—」，避免把上一轮速度当成当前速度。
+  if (!gradingRunStartedAt) return false;
+  const t = new Date(iso || fallback || '').getTime();
+  return Number.isFinite(t) && t >= gradingRunStartedAt;
+}
+function etaObservedRate(status) {
+  const c = (status && status.counts) || {};
+  // F342（老师17:41）：速度按**回评录入**算——只认 rescored（真分写回网站）的增量，
+  // 不再把 graded(判完待录)/undecided(判不了)算进吞吐。难卷交老师直判、不算机器速度。
+  const finished = Number(c.rescored) || 0;
+  const now = Date.now();
+  etaSamples.push({ t: now, finished });
+  while (etaSamples.length > 60) etaSamples.shift();               // 3 秒一采，最多留 3 分钟
+  while (etaSamples.length > 2 && now - etaSamples[0].t > 300000) etaSamples.shift();
+  const a = etaSamples[0], b = etaSamples[etaSamples.length - 1];
+  const dt = (b.t - a.t) / 1000;
+  if (dt < 15 || b.finished <= a.finished) return 0;
+  return (b.finished - a.finished) / dt;                          // 份/秒
+}
+function fmtEtaDur(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return `${Math.max(1, s)} 秒`;
+  if (s < 3600) {
+    const m = Math.floor(s / 60), r = s % 60;
+    return r ? `${m} 分 ${r} 秒` : `${m} 分`;
+  }
+  const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60);
+  return m ? `${h} 小时 ${m} 分` : `${h} 小时`;
+}
+function offlineEtaInfo(status) {
+  const c = (status && status.counts) || {};
+  const v = currentView || {};
+  const poolJudge = (Number(c.wait) || 0) + (Number(c.sent) || 0);
+  const rescoring = Number(c.graded) || 0;
+  const undecided = Number(c.undecided) || 0;
+  const lanesTotal = Number(status && status.lanes) || offlineLanesN() || 1;
+  // 老师 2026-11-30 定的口径：预计结束时间算「所有待批改 - 尾卷」，
+  // 也就是整轮离线阶段还剩多少份，不是只看已经过卷、进池子的那几份。
+  // 旧代码只看 counts.wait/sent/graded，所以还有十几份没过卷时会说「约 2 秒写完」。
+  // 尾卷走「一卷一阅」（另一套 onlineEtaInfo），难卷要老师定分，都不算机器时间。
+  const todo = Math.max(0, Number(v.todo) || 0);
+  const tailN = offlineKeepTail();
+  const etaPages = Math.max(0, todo - tailN);
+  // 池子里的几种状态都还没写回真分，算在 etaPages 里；差额就是还没过卷的。
+  const inPool = poolJudge + rescoring + undecided;
+  const notFed = Math.max(0, etaPages - inPool);
+  const judging = poolJudge + notFed;
+  const pending = judging + rescoring;
+  if (!pending) return { done: true, pending: 0, undecided, etaPages, tailN };
+  // 在线路数只用来「打折」：刚派活时子代理还没写心跳，这时候按总路数算才不会吓人；
+  // 已经判起来以后（有路在线）就按真在线的算，掉了的路不该被算进产能。
+  const laneStates = (status && status.laneState) || [];
+  // 只按「手上还有活的路」算产能：第 3 路判完 10/10 后没来得及写最后心跳，
+  // 不代表拖慢剩下 2 份。把它算进 7/8 只会吓老师，ETA 也跟着虚高。
+  const activeLanes = laneStates.filter(x => x && Number(x.pending) > 0);
+  const onlineActive = activeLanes.filter(x => x && x.online).length;
+  const onlineN = activeLanes.length ? onlineActive : laneStates.filter(x => x && x.online).length;
+  const effLanes = Math.max(1, onlineActive || activeLanes.length || onlineN || lanesTotal);
+  const all = (currentSession && currentSession.records) || [];
+  const jm = all.filter(r => inThisRun(r.offlineQueuedAt, r.createdAt) && Number(r.offlineJudgeMs) > 0
+    && (r.offlineState === 'graded' || r.offlineState === 'rescored'))
+    .map(r => Number(r.offlineJudgeMs)).slice(-30);
+  const avgJudge = jm.length >= 3 ? jm.reduce((a, b) => a + b, 0) / jm.length / 1000 : 0;
+  let perPaper = 0, basis = '', confident = true;
+  if (avgJudge > 0) {
+    perPaper = avgJudge / effLanes;
+    basis = `单份判分 ${fmtEtaDur(avgJudge)} ÷ ${effLanes} 路`;
+  } else {
+    const rate = etaObservedRate(status);
+    if (rate > 0) { perPaper = 1 / rate; basis = `按最近实测 ${(rate * 60).toFixed(1)} 份/分钟推算`; }
+    // 一份都还没判完时没有任何实测，硬给个时间只会骗人：这时候如实说「正在估算」。
+    else { perPaper = 10; basis = '还没有实测速度，先按每份 10 秒粗估'; confident = false; }
+  }
+  const judgingSec = Math.max(0, judging * perPaper);
+  // 回评是一轮脉冲：几十份连着写，比单份开页面快，按每份 1.5 秒估
+  const rescoreSec = Math.max(0, rescoring * 1.5);
+  return { done: false, pending, judging, rescoring, undecided, etaPages, tailN, notFed,
+    judgingSec, rescoreSec, confident,
+    sec: judgingSec + rescoreSec, basis, onlineN, lanesTotal,
+    activeLanes: activeLanes.length, onlineActive };
+}
+// 普通（单路 AI）批改也照样给预计：待批份数 × 近 20 份的实测单份评分耗时
+function onlineEtaInfo() {
+  const v = currentView || {};
+  const todo = Number(v.todo) || 0;
+  if (!todo) return { done: true, pending: 0 };
+  const recs = ((currentSession && currentSession.records) || [])
+    .filter(r => inThisRun(r.createdAt) && Number(r.evalMs) > 0).map(r => Number(r.evalMs)).slice(-20);
+  const avg = recs.length >= 3 ? recs.reduce((a, b) => a + b, 0) / recs.length / 1000 : 0;
+  const sec = todo * (avg || 30);
+  return { done: false, pending: todo, sec, basis: avg ? `单份评分 ${fmtEtaDur(avg)}` : '还没有实测速度，暂按每份 30 秒估' };
+}
+function renderEta(status) {
+  const chip = $('etaChip'), line = $('offlineEta');
+  if (!chip && !line) return;
+  // 离线池还有活就按「多路并行」算；切到尾卷模式（最后十几份用软件自己判）就按单路算
+  // F324（老师截图「还剩201份」是判分todo、收集期不对）：收集期整段用收集口径——
+  // 待收集=cap-passed(与"待收集"卡片同源)，不复用判分ETA(onlineEtaInfo的v.todo)。
+  if (collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done') {
+    const extBase = Math.max(0, Number((cfg && cfg.siteExternalRead) || 0));
+    const cap = Math.max(0, (Number(currentView.total) || 0) - offlineKeepTail() - extBase);
+    const passed = Number(currentView.passed) || 0;
+    const left = Math.max(0, cap - passed);
+    const txt = left > 0 ? `正在收集原卷 · 待收集 ${left} 份（只下载不判分，收集完成再派8路）` : '收集完成 · 待派8路判分';
+    if (chip) { chip.textContent = txt; chip.hidden = false; }
+    if (line) { line.textContent = txt; line.hidden = false; }
+    return;
+  }
+  const info = (offlineOn() && !offlineTailMode) ? offlineEtaInfo(status) : onlineEtaInfo();
+  // 老师 2026-12-02 13:17：即使已完成也显示状态说明（不要整行消失）。
+  const show = !!info && (offlineOn() || running);
+  if (chip) chip.hidden = !show;
+  if (line) line.hidden = !show;
+  if (!show) return;
+  if (info.done) {
+    // 没活可做时给一行贴合现状的说明，不再空白
+    const v0 = currentView || {};
+    const tailLeft = Math.max(0, Number(v0.todo || 0));
+    const txt = tailLeft > 0 ? `离线批改已完成 · 待确认 ${tailLeft} 份尾卷` : '本轮批改已完成';
+    if (chip) { chip.textContent = txt; chip.hidden = false; }
+    if (line) { line.textContent = txt; line.hidden = false; }
+    return;
+  }
+  // 一份都还没判完：不给假时间，直说在估算（否则第一次会甩出「约 5 分」这种差好几倍的数）
+  if (info.confident === false) {
+    // F323：收集期还没派子代理、不判分——别写"等子代理判分耗时"
+    const collecting = collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done';
+    const html = collecting
+      ? `正在收集原卷 · 还剩 ${info.pending} 份（收集期只下载不判分，不估算判分时间）`
+      : `正在估算完成时间 · 还剩 ${info.pending} 份（等子代理报第一份判分耗时）`;
+    if (chip) { chip.innerHTML = html; chip.title = info.basis; }
+    if (line) { line.innerHTML = html; line.title = info.basis; }
+    return;
+  }
+  const bits = [];
+  // 老师 2026-11-30 定的口径：预计结束时间按「整轮待批改 - 尾卷」算。
+  // 旧文案只报池子里在判/待录的几份，还有十几份没过卷时也说「约 2 秒写完」，骗人。
+  // 现在总数用 etaPages，时间点算到判完+录入完，再拆开说明这几份分别在哪个阶段。
+  const etaPages = Number(info.etaPages) > 0 ? Number(info.etaPages) : info.pending;
+  const etaSec = info.judgingSec + Number(info.rescoreSec || 0);
+  const atEnd = new Date(Date.now() + etaSec * 1000);
+  const hh = String(atEnd.getHours()).padStart(2, '0');
+  const mm = String(atEnd.getMinutes()).padStart(2, '0');
+  if (Number(info.judging) > 0) {
+    bits.push(`预计 <b>${hh}:${mm}</b> 离线改完`);
+    bits.push(`整轮还剩 ${etaPages} 份（不含 ${Number(info.tailN) || 0} 份尾卷）`);
+    if (Number(info.notFed) > 0) bits.push(`${info.notFed} 份还没过卷`);
+    if (Number(info.rescoring) > 0) bits.push(`${info.rescoring} 份待录入`);
+  } else {
+    // 老师 2026-12-02 13:06：贴近现状——离线批改已判完，但要看是真还在录入、还是已进尾卷等老师确认。
+    const rescoring = Number(info.rescoring) || 0;
+    const tailN = Number(info.tailN) || 0;
+    if (rescoring > 0) {
+      bits.push(`离线已判完，正在录入 <b>${rescoring}</b> 份`);
+      bits.push(`约 ${fmtEtaDur(info.rescoreSec)} 写完`);
+    } else if (tailN > 0 && (offlineOn() && offlineTailMode)) {
+      bits.push(`离线批改已完成，正在等老师确认 <b>${tailN}</b> 份尾卷`);
+    } else {
+      bits.push('离线批改已完成');
+    }
+  }
+  // 只报「还有活却没人在线」的路。判完最后一轮但没来得及写心跳的路（实测第 3 路 10/10）
+  // 不该被算成掉线：它既不影响剩下几份的速度，也不会拖住 ETA。
+  if (Number(info.activeLanes) > 0 && Number(info.onlineActive) < Number(info.activeLanes)) {
+    bits.push(`仅 ${info.onlineActive}/${info.activeLanes} 路在线`);
+  }
+  const html = bits.join(' · ');
+  if (chip) chip.innerHTML = html;
+  if (line) line.innerHTML = html;
+  const title = [
+    `口径：整轮待批改 ${Number(info.etaPages) || info.pending} 份（已扣掉 ${Number(info.tailN) || 0} 份尾卷，尾卷走「一卷一阅」另算）`,
+    info.basis,
+    info.undecided ? `另有 ${info.undecided} 份判不了要老师定分，不计入预计` : '',
+    '按当前判分速度推算，路数或速度一变会跟着更新'
+  ].filter(Boolean).join('；');
+  if (chip) chip.title = title;
+  if (line) line.title = title;
+}
+async function refreshEta() {
+  if (!offlineOn()) { renderEta(null); return; }
+  let st = null;
+  try { st = await window.api.offlineStatus(); } catch (e) { st = null; }
+  renderEta(st);
+}
+
+// 后台连接只在「没接管上 / 掉了」时才露出来：正常批改时老师不需要看到它
+let siteNeedsReconnect = false;
+function syncMenuVisibility() {
+  const b = $('btnOpenSite');
+  if (!b) return;
+  // 归档后连「打开网站」的入口也不给：任务只读留存，别再碰网站
+  if (currentView && currentView.archived) { b.hidden = true; return; }
+  b.hidden = !(!wsLoggedIn || siteNeedsReconnect);
+  b.textContent = siteNeedsReconnect ? '重新连接阅卷网站' : '后台连接阅卷网站';
+}
+
+// 老师 2026-12-03 22:36：辅助批阅按钮的双进度渐变——
+// 基准 = 已过卷数（辅助批阅全部记录数），红框进度 + 判分进度两种渐变色动画。
+// 全标红框→蓝；全判分→淡绿；都标好红框→现在的淡蓝。
+function updateReviewAllProgress(v) {
+  const btn = $('btnReviewAllHeader');
+  if (!btn) return;
+  const recs = ((currentSession && currentSession.records) || []);
+  // 2026-12-05 老师定：分母 = 过卷数（不是全部记录），难卷分子/红框都算已处理——否则进度到不了100%。
+  // 过卷数 = 网站已收份数（take from currentView.done+tail 或 recs 里非占位）；用 recs 里有分或有标记的数。
+  const passed = recs.filter(r => r && (r.score != null || r.offlineState === 'rescored'
+    || r.tailPred || r.tailConfirm || r.hard || r.wasHard || r.offlineDoubt)).length;
+  const base = passed || recs.length;
+  if (!base) {
+    btn.style.removeProperty('background'); btn.style.removeProperty('--ra-box'); btn.style.removeProperty('--ra-score');
+    btn.classList.remove('ra-blue', 'ra-green');
+    btn.title = '辅助批阅模式：载入本任务全部记录'; return;
+  }
+  // 【老师 2026-12-07 22:28 重申·红框进度口径·不可改】原话：
+  //   "有分数的要画红框，画了的才算进度；难卷因为按零分算所以算进度，其他的已按这个要求去处理。"
+  // 即：难卷(hard/wasHard/offlineDoubt)算进度（按0分算、不用画框）；非难卷**真画了框才算**（有分没画不算）。
+  // 12-05 定、F122(12-07 22:16)曾错改成"难卷不算"→ F123 回退。以后碰这里先读本注释、别改口径。
+  // F130（2026-12-07 23:22，老师定）：复核改分后旧框作废——挂 boxesNeedRedraw 的卷
+  // 即使有旧框也不算红框进度，等重画完成标记清掉才算。难卷口径不变（仍算进度）。
+  const boxed = recs.filter(r => r && (r.hard || r.wasHard || r.offlineDoubt
+    || (Array.isArray(r.offlineAnnotations) && r.offlineAnnotations.length)
+    || (Array.isArray(r.annotations) && r.annotations.length)))
+    .filter(r => !(r && r.boxesNeedRedraw)).length;
+  // 老师 2026-12-04 15:34：辅助批阅按钮的"判分 N/M"不能用 score!=null——
+  // 0分占位卷 score=0（非null）会被误算成"已判分"。按老师口径（v339）0分占位只是过卷、
+  // 不算真判；只有回评真分（rescored / 老师定分）才算已判。
+  // 【老师 2026-12-07 22:28 重申·判分进度口径·不可改】原话：
+  //   "判分就是 AI 已经判断过的，和已批改应该是一样的。"
+  // 即 AI 判断过(score!=null+rescored)算判分进度；难卷算已判(否则卡99/100)。F122 曾错改、F123 回退。
+  // 注意：这是"判分进度"口径，和"颜色显示"是两回事——颜色要真实反映百分比(F123 已修不互相拉满)。
+  const scored = recs.filter(r => {
+    if (!r) return false;
+    if (r.hard || r.wasHard || r.offlineDoubt) return true;
+    if (r.score == null) return false;
+    if (r.offlineState && r.offlineState !== 'rescored') return false;
+    return true;
+  }).length;
+  const boxPct = Math.round(boxed / base * 100);
+  const scorePct = Math.round(scored / base * 100);
+  // 老师 23:30：没判分时**无色**（只过卷不算进度）——透明背景、淡边框；
+  // 有进度时用 CSS 变量设两个半透明渐变层的宽度（红框/判分），透明感、边框柔和、不硬切。
+  btn.classList.remove('ra-blue', 'ra-green');
+  btn.style.removeProperty('background');
+  // F123（2026-12-07 22:21，老师定）：两层进度各自独立——判分到100%不等于红框到100%。
+  // 旧代码 scorePct>=100 时把 --ra-box 也强制 100%（判分989/989、红框681/989 却显示双满），
+  // 老师要"颜色显示真实进度"，所以红框/判分各按自己百分比填充，不互相拉满。
+  if (scorePct > 0 || boxPct > 0) {
+    btn.style.setProperty('--ra-box', boxPct + '%');
+    btn.style.setProperty('--ra-score', scorePct + '%');
+    const allDone = scorePct >= 100 && boxPct >= 100;
+    if (allDone) btn.classList.add('ra-green');
+    else if (boxPct >= 100) btn.classList.add('ra-blue');
+    btn.title = `辅助批阅：判分 ${scored}/${base}、红框 ${boxed}/${base}` + (allDone ? '（全部判完）' : '');
+  } else {
+    // 只过卷没判分：无色（清掉变量，透明背景）
+    btn.style.removeProperty('--ra-box');
+    btn.style.removeProperty('--ra-score');
+    btn.title = `辅助批阅模式：载入本任务全部记录（已过卷 ${base}，尚未判分）`;
+  }
+}
+
+// F277（老师 2026-12-10 02:25「二评的进度要和一评一样显示」）：二评期间把顶部主进度条/文字
+// 切到二评口径（recheckBatchPoll 的 items.length / total），像一评那样实时走。非二评阶段不碰，
+// 保持一评显示——改的只是显示，不读分不写分、不挡任何流程（老师铁律：辅助不卡主线）。
+let _secondProgressTimer = null;
+async function paintSecondProgress() {
+  const v = currentView;
+  const isSecond = !!(v && v.secondRecheck && !v.archived && v.phase !== 'done');
+  if (!isSecond) {
+    if (_secondProgressTimer) { clearInterval(_secondProgressTimer); _secondProgressTimer = null; }
+    return;
+  }
+  try {
+    const st = await window.api.recheckBatchPoll().catch(() => null);
+    if (st && st.ok) {
+      const done = Array.isArray(st.items) ? st.items.length : 0;
+      const total = Number(st.total) || 0;
+      // F278：判满标记（result 覆盖 batch）供同步的 nextAction 读，切回核对期用。
+      window.__secondComplete = !!(total > 0 && done >= total);
+      window.__secondDone = done; window.__secondTotal = total;
+      if (window.__secondComplete && _secondProgressTimer) { clearInterval(_secondProgressTimer); _secondProgressTimer = null; }
+      if ($('progressBar')) $('progressBar').style.width = (total > 0 ? Math.round(done / total * 100) : 0) + '%';
+      if ($('progressTxt')) {
+        if (window.__secondComplete) {
+          // 判满：恢复一评口径 + 提示还有几份要老师定（F280 用统一 helper 标出难卷+分歧构成）
+          const info = secondPendingInfo();
+          $('progressTxt').textContent = `二评完成 ${done}/${total} · ${secondPendingLabel()}`;
+          $('progressTxt').title = `二评四路已判满 ${done}/${total}；待老师定 ${info.n} 份（难卷${info.hardN}+分歧${info.disputeN}），点主按钮逐份定分`;
+        } else {
+          $('progressTxt').textContent = `二评 已判 ${done}/${total} · 一评 ${Number(v.done) || 0}/${Number(v.total) || 0}`;
+          $('progressTxt').title = `二评（复核）进度 ${done}/${total} 份，4路子代理并行判；一评已完成 ${Number(v.done) || 0}/${Number(v.total) || 0}`;
+        }
+      }
+      // F277b/F278：主按钮文字——判满切成「判 N 份」（点开逐份定那17份）；未判满显示「二评中 X/Y」。
+      // 只改文字，**不改 dataset、不禁用**——老师仍可点它复制/重发复核指令（辅助不卡主线）。
+      const b = $('btnStart');
+      if (b && (b.dataset.act === 'reconcile' || b.dataset.act === 'second-enter')) {
+        if (window.__secondComplete) {
+          b.textContent = secondPendingLabel();   // F280 与同步文案完全一致，不再打架
+          b.title = '二评已判满，点此逐份定难卷/分歧卷';
+        } else if (done > 0) {
+          b.textContent = `二评中 ${done}/${total}`;
+          b.title = '二评子代理正在判，点此仍可重发复核指令';
+        }
+      }
+    }
+  } catch (e) {}
+  if (!_secondProgressTimer) {
+    _secondProgressTimer = setInterval(() => {
+      const vv = currentView;
+      if (vv && vv.secondRecheck && !vv.archived && vv.phase !== 'done') paintSecondProgress();
+      else if (_secondProgressTimer) { clearInterval(_secondProgressTimer); _secondProgressTimer = null; }
+    }, 5000);
+  }
+}
+
+function renderSession() {
+  const v = currentView;
+  renderAuditLevel();
+  if (!v) {
+    $('mTotal').textContent = '0'; $('mDone').textContent = '0'; $('mTodo').textContent = '0'; $('mCheck').textContent = '0'; $('mHard').textContent = '0'; $('mAvg').textContent = '—';
+    $('dashSub').textContent = '请先走阅卷向导新建任务';
+    fillDashSummary();
+    $('gateBanner').hidden = true;
+    if ($('reviewPanel')) $('reviewPanel').hidden = true;
+    $('checkBody').innerHTML = '<tr><td colspan="5" class="empty">暂无待核对答卷</td></tr>';
+    $('recordBody').innerHTML = '<tr><td colspan="4" class="empty">暂无记录</td></tr>';
+    $('progressBar').style.width = '0%';
+    $('progressTxt').textContent = '尚未开始';
+    if ($('speedChip')) $('speedChip').textContent = '阅卷速度 —';
+    if ($('archiveBanner')) $('archiveBanner').hidden = true;
+    updateStartButton();
+    syncMenuVisibility();
+    reportLiveProgress();
+    return;
+  }
+  $('mTotal').textContent = v.total;
+  // F312/F313（老师「上下数字不统一」）：收集期顶部三个卡也走"收集"口径，与下方进度条一致——
+  // 已收集=passed、待收集=cap-passed、均分=—（还没判分），label 同步改成"已收集/待收集"。
+  const inCollect = collectFirstOn() && !v.archived && v.phase !== 'done';
+  if (inCollect) {
+    const extBase = Math.max(0, Number((cfg && cfg.siteExternalRead) || 0));
+    const cap = Math.max(0, (Number(v.total) || 0) - offlineKeepTail() - extBase);
+    const passed = Number(v.passed) || 0;
+    $('mDoneLabel') && ($('mDoneLabel').textContent = '已收集');
+    $('mDone').textContent = passed;
+    $('mTodoLabel') && ($('mTodoLabel').textContent = '待收集');
+    $('mTodo').textContent = Math.max(0, cap - passed);
+    const tp = $('mTodoParts'); if (tp) tp.textContent = `留尾 ${offlineKeepTail()}`;
+    $('mAvgLabel') && ($('mAvgLabel').textContent = '均分(未判)');
+    $('mAvg').textContent = '—';
+  } else {
+    $('mDoneLabel') && ($('mDoneLabel').textContent = '已批改');
+    $('mTodoLabel') && ($('mTodoLabel').textContent = '待批改');
+    $('mAvgLabel') && ($('mAvgLabel').textContent = '批改均分');
+    $('mDone').textContent = v.offlinePassedOnly ? '—' : v.done;
+    $('mTodo').textContent = v.todo;
+  }
+  // 口径统一：顶部待核对=下方「核对」(pending)；顶部难卷=下方「判」(pendingJudgement)
+  $('mCheck').textContent = Number(v.auditSampled || 0) > 0 ? Number(v.auditSampled) : Number(v.pending || 0);  // F124
+  // 难卷口径：和「判 N 份」/难卷列表同源（v.hardTodo），不要用 siteDone−done（含排队占位卷）。
+  // 这里数的是「还要老师定分」的份数；老师定完分的卷 hard 标记不清，用 v.hard 会一直挂着旧数字
+  // （2026-12-03 08:52：难卷格显示 4，可那 4 份老师早定完分、也交到网站了）。
+  $('mHard').textContent = Math.max(0, hardTodoOf(v));
+  // F325：这句通用赋值在收集期会把上面写的"—"覆盖成0.1→和refreshStats反复打架、卡片闪烁
+  if (!inCollect) {
+    $('mAvg').textContent = (v.avgScore != null && Number.isFinite(Number(v.avgScore)))
+      ? Number(v.avgScore).toFixed(1) : '—';
+  }
+  // 副标题显示真实任务/进度，不用会话ID；网站已阅与本次记录分开展示
+  const progressText = sessionCountText(v);
+  // F182：二评就绪必须主动提醒老师——直判模式不连 WB，靠 wake-main.flag 叫不醒任何人。
+  const secondReady = !!(v.secondRecheck && !v.archived && v.phase !== 'done');
+  $('dashSub').textContent = secondReady
+    ? '【二评已就绪】请重开一个 WorkBuddy 会话 → 点主按钮复制复核指令 → 粘贴派新代理复核（不连 WB 也能点主按钮看提示）'
+    : [sessionTaskLabel(currentSession), v.phaseLabel, progressText].filter(Boolean).join(' · ');
+  // 归档横幅：明确告诉老师成绩只读、网站已断开、待办已清空
+  if ($('archiveBanner')) {
+    $('archiveBanner').hidden = !v.archived;
+    if (v.archived) {
+      const atText = v.archivedAt ? new Date(v.archivedAt).toLocaleString('zh-CN') : '';
+      $('archiveBannerTxt').textContent = `${sessionTaskLabel(currentSession) || '本任务'}${atText ? ' · ' + atText : ''} 归档：成绩与原卷只读留存，阅卷网站已断开，剩余核对/判/复核/同步待办已清空。`;
+    }
+  }
+  fillDashSummary();
+  $('gateBanner').hidden = !v.gate;
+  if (v.gate) {
+    $('gateTitle').textContent = v.gate.title;
+    const feedbackTip = v.feedbackPending ? ` 另有 ${v.feedbackPending} 份因新批改意见待复核，会自动复核。` : '';
+    $('gateDesc').textContent = (v.gate.blocking === false)
+      // 抽检池：攒着看，不拦批改
+      ? `抽到的 ${v.gate.items.length} 份攒在这儿，还剩 ${v.gate.unresolved.length} 份没看。批改一直在跑，不用先核这批；点「待核对」慢慢看，看一份销一份。看到 AI 判得不对的，直接改分并写下批改意见——同类卷会按这句话改。` + feedbackTip
+      // 尾卷：不是抽检，是「一卷一阅」——AI 判好但没提交，老师放行一份软件才交一份
+      : (v.gate.type === 'tail'
+        ? `最后这段改成「一卷一阅」：这一份 AI 已经判好，但**还没交到网站**。点右上角主按钮「核对 1 份尾卷」进去看原卷，没问题就点「没问题」放行，判得不对就直接打教师分；放行之后软件才把这份的分写回网站、再判下一份。`
+        : `本轮抽了 ${v.gate.items.length} 份要你核，还剩 ${v.gate.unresolved.length} 份。点右上角主按钮「抽检 ${v.gate.unresolved.length} 份」进去：一份原卷、两个选项（没问题 / 教师打分），选完自动下一份，随时可「上一份（回看）」。核完最后一份会自动放行、复核、接着批改，不用再点第二个按钮。`) + feedbackTip;
+  }
+  // 老师 2026-12-04 01:51：彻底删除「先复核同类卷，再继续」横幅——
+  // 同类卷复核是后台活，不该用横幅拦在老师面前、让人以为还没批完。
+  // gateBanner 本身保留，仍用于真闸门（试阅/抽检/难卷/尾卷）提示。
+  renderGateTable(v);
+  renderPendingReviews();
+  renderRecords();
+  // 老师 2026-12-03 22:36：「辅助批阅模式」按钮用渐变色显示两个进度——
+  // 红框进度 + 判分进度，基准 = 已过卷数（= 辅助批阅全部记录数，不是 total）。
+  // 全标红框→变蓝；全判分→淡绿；现在是都标好红框的淡蓝。
+  updateReviewAllProgress(v);
+  $('progressBar').style.width = Math.round(v.progress * 100) + '%';
+  // 进度文字固定单行：右侧面板较窄，用短标签保留关键信息，避免“份”被挤到第二行
+  // F204（老师截图「已评451/待批12/难卷3，是不是改过的尾卷进了难卷？」）：
+  // 旧口径 siteDone−done 把「网站已交、本地未录入的同步滞后差」当难卷——那3份其实是
+  // 已提交的尾卷/占位卷，不是难卷，误导老师。改用真实待定分难卷数（和顶部卡片/难卷列表同源）。
+  const hardForText = hardTodoOf(v);
+  $('progressTxt').textContent = `已评 ${v.done}/${v.total} · 待批 ${v.todo} · 难卷 ${hardForText}`;
+  // F283（1期 collectFirst）：收集模式显示"已收集N/上限"，进度条按收集数走（过卷到留尾点）
+  if (collectFirstOn()) {
+    const collected = ((currentSession && currentSession.records) || []).filter(r => r && r.paperSecret && (r.image || r.imageFile)).length;
+    // F309：显示上限也扣外部卷基线，与实际收集停点一致
+    const cap = Math.max(0, (Number(v.total) || 0) - offlineKeepTail() - Math.max(0, Number((cfg && cfg.siteExternalRead) || 0)));
+    $('progressTxt').textContent = `收集中 ${collected}/${cap} · 只下载不判分 · 到留尾点派8路`;
+    $('progressTxt').title = `一评重构1期：过卷下载原图+攒本地收集表，不派活不判分；到 ${cap} 份（留尾 ${offlineKeepTail()}）后由2期派8路判分`;
+    $('progressBar').style.width = (cap > 0 ? Math.round(Math.min(1, collected / cap) * 100) : 0) + '%';
+  } else if (collectDispatched()) {
+    // F284（2期）：已派8路、正在判分——进度跟随一评正常口径（done随录入涨），标题点明阶段
+    // F309：判满目标扣外部基线（与2期nextAction一致）
+    const cap = Math.max(0, (Number(v.total) || 0) - offlineKeepTail() - Math.max(0, Number((cfg && cfg.siteExternalRead) || 0)));
+    $('progressTxt').title = `一评重构2期：8路评分+红框+分类判分中，已判 ${Number(v.done) || 0}/${cap}；判满后点主按钮切尾卷`;
+  }
+  const localDone = Number(v.localDone);
+  if (Number.isFinite(localDone) && $('progressTxt')) {
+    $('progressTxt').title = `网站已阅 ${v.done} 份；本次会话有原卷记录 ${localDone} 份。差额 ${Math.max(0, v.done - localDone)} 份不是这台电脑批的：可能是任务开始前就改好的，也可能是批改过程中别的老师改的。`;
+  }
+  if ($('speedChip')) {
+    $('speedChip').textContent = `阅卷速度 ${gradingSpeedText()}`;
+    $('speedChip').title = gradingSpeedTitle();
+  }
+  // 预计完成时间挂在进度条下面，随每次刷新重算（离线模式或有活在跑才显示）
+  if (offlineOn() || running) refreshEta();
+  updateStartButton();
+  syncMenuVisibility();
+  reportLiveProgress();
+  paintSecondProgress();   // F277：二评期间进度条切到二评口径
+}
+
+// ---------- 同类卷：写完意见后把同类问题找出来，批量标复核 / 批量改分并同步网站回评 ----------
+// 布局和核对页一致：左原卷+评分标准，右侧候选卷和批量操作（v1xx 起不再是弹窗）
+let similarData = null;
+const similarSelected = new Set();
+let similarArmed = { at: 0 };
+let similarFrom = 'dashboard';     // 退出时回到来处
+let similarPreviewNo = '';         // 左栏正在看的那份
+let simBand = 'all';               // 候选卷分档：all / high / mid / low
+let simRecheckFilter = '';         // AI 复核结论筛选：'' / same / changed / undecided
+let simExpanded = false;           // 是否展开全部候选
+let simVisibleNos = [];            // 当前档位下看到的卷号（全选只作用于这一批）
+let lastStuckReport = '';
+
+// 待复核横幅的文案：这批若是「分数已定、只重画红框」，必须说清楚不改分，
+// 否则老师会以为点一下就又去改网站上的分数。
+
+// 卡住提示：把「诊断结论」变成「能点的动作」——跳到 WorkBuddy / 复制「修复」/ 看报告。
+// 心跳没了（alive=false）说明助手已经不在，跳过去也没人接活，这时主按钮换成复制「修复」提示重开。
+function stuckAgo(sec) {
+  const n = Number(sec) || 0;
+  if (n < 60) return `${n} 秒`;
+  if (n < 3600) return `${Math.floor(n / 60)} 分 ${n % 60} 秒`;
+  return `${Math.floor(n / 3600)} 小时 ${Math.floor((n % 3600) / 60)} 分`;
+}
+
+function renderStuckCard(p, isReport) {
+  const card = $('stuckCard');
+  if (!card) return;
+  // 「结果其实已经写好了」是迟到结果/残留 task 的误报：真分要么已经接住，
+  // 要么老师点右上角主按钮就会接上，不需要给他一张卡去点「修复」。
+  if (isReport && (p.action || 'fix') === 'continue') { hideStuckCard(); return; }
+  const age = Number(p.ageSec || p.taskAgeSec || p.stuckSec || 0);
+  const alive = p.alive !== false;
+  // action=continue：结果其实已经就绪，只是没接住——这时不该让老师去「修复」，点继续批改就好
+  const action = p.action || 'fix';
+  const needFix = action !== 'continue';
+  card.hidden = false;
+  card.classList.toggle('hint', !isReport);
+  if ($('stuckTitle')) {
+    $('stuckTitle').textContent = isReport
+      ? (needFix ? (alive ? '改卷助手还在，但这一份卡住了' : '改卷助手掉线了') : '这一份结果已经在本地了')
+      : (alive ? '改卷助手有点慢' : '改卷助手没动静了');
+  }
+  // 「已经 2 小时」只在真的卡住时才有意义；结果就绪的情况说时间反而误导
+  if ($('stuckAge')) $('stuckAge').textContent = (needFix && age) ? `已经 ${stuckAgo(age)}` : '';
+  if ($('stuckDesc')) {
+    const head = isReport
+      ? (p.verdict || '结果没接住，或者网站没换卷。')
+      : (alive
+        ? '这一份比平时慢很多，可能正在看图；再等下去会一直停在这里。'
+        : '它可能已经不在轮询了，软件这边会一直等不到结果。');
+    $('stuckDesc').textContent = needFix
+      ? head + ' 在那个会话里回一句「修复」，它会自己读现场文件修——不用复制别的东西。'
+      : head;
+  }
+  if ($('stuckReport')) $('stuckReport').hidden = !lastStuckReport;
+  if ($('stuckJump')) {
+    $('stuckJump').hidden = !needFix;
+    $('stuckJump').textContent = alive ? '跳到 WorkBuddy' : '打开 WorkBuddy 重开会话';
+  }
+  if ($('stuckFix')) $('stuckFix').hidden = !needFix;
+  if ($('stuckFixHint')) {
+    // 别写死按钮名：主按钮此刻可能写着「复核 199 份」「同步 3 份」，写死会指错地方
+    const btnText = ($('btnStart') && $('btnStart').textContent.trim()) || '主按钮';
+    $('stuckFixHint').textContent = !needFix
+      ? `不用修复：点右上角「${btnText}」就会接上，不会重评。`
+      : (alive
+        ? '在那个会话里回一句「修复」就行（点右边已经复制，粘上回车即可）。'
+        : '助手已掉线，修不了自己：重开一个会话，粘上改卷指令后再说「修复」。');
+  }
+}
+
+function hideStuckCard() {
+  const card = $('stuckCard');
+  if (card) card.hidden = true;
+}
+
+const simShortNo = n => (String(n || '').length > 10 ? '…' + String(n).slice(-8) : String(n || ''));
+// 分档按「相对最高分」算，不写死阈值：换种子时不会出现「高 0 份」这种看着像坏了的档
+const simBandOf = (sim, max) => {
+  const m = Number(max) || 0;
+  if (m <= 0) return 'low';
+  if (sim >= m * 0.9) return 'high';
+  if (sim >= m * 0.7) return 'mid';
+  return 'low';
+};
+
+async function openSimilar(no, opts = {}) {
+  const active = document.querySelector('.view.active');
+  if (active && active.id && active.id !== 'view-similar') similarFrom = active.id.replace('view-', '');
+  const seedNo = String(no || (reviewCurrent() && reviewCurrent().no) || '');
+  let r;
+  const payload = { no: seedNo };
+  if (Number.isInteger(opts.pointIndex)) payload.pointIndex = opts.pointIndex;
+  try { r = await window.api.sessionSimilar(payload); }
+  catch (e) { toast('找同类卷失败：' + ((e && e.message) || e), true); return; }
+  if (!r || !r.ok) { toast((r && r.error) || '没找到同类卷', true); return; }
+  similarData = r;
+  similarSelected.clear();
+  similarArmed = { at: 0 };
+  similarPreviewNo = '';
+  simBand = 'all';
+  simRecheckFilter = '';
+  if (!opts.keepExpanded) simExpanded = false;
+  if ($('simScore')) $('simScore').value = '';
+  if ($('simApply')) { $('simApply').textContent = '改成这个分并同步回评'; $('simApply').classList.remove('danger'); }
+  // 归档会话的同类卷列表同样只读：保留候选与意见，隐藏改分/同步/复核操作
+  if ($('view-similar')) $('view-similar').classList.toggle('readonly', !!(currentView && currentView.archived));
+  if ($('simTip') && currentView && currentView.archived) {
+    $('simTip').textContent = '本任务已归档（只读）：可看同类卷和教师意见，改分、同步回评、复核操作已关闭。';
+  }
+  switchView('similar');
+  renderSimilar();
+  renderSimSeedView();
+}
+
+function closeSimilar() {
+  const back = similarFrom || 'dashboard';
+  switchView(back);
+  if (back === 'review') renderReviewItem();
+}
+
+// ---------- AI 先复核（抽检的真正用法）----------
+// 老师抽一小批定口径 → AI 拿这份口径把同类卷逐份复核 → 判不了的才回到老师手上。
+// 复核只读本地已存的原卷图，不动网站、不改评分标准。
+let recheckRunning = false;
+let recheckStop = false;
+
+// 复核 prompt：把这条意见当判例，问「这一份算不算同一种问题、该得几分」
+function buildRecheckPrompt(rec) {
+  const opinion = String(rec.feedbackComment || rec.teacherComment || '').trim();
+  const cases = buildTeacherCaseNotes();
+  const list = (cfg.assignment || []).map(a => `- ${a.no || '题目'}：${a.title || '按评分标准给分'}${a.fullScore != null ? `（满分 ${a.fullScore}）` : ''}`).join('\n');
+  return [
+    '你是复核助手。这份答卷之前已经判过分，现在老师看了同类卷，指出了同一个得分点上的问题，请你按老师的口径重新判这一份。',
+    '',
+    '【老师的意见（本次复核的唯一依据）】',
+    opinion || '（老师没有写文字意见，只要求复核）',
+    '',
+    '【本次评分标准（最高优先）】',
+    cfg.rubric || '（未提供）',
+    '',
+    '【题目分配】',
+    list || '（未列出）',
+    '【本次满分】' + cfg.maxScore + '　【给分步长】' + cfg.scoreStep,
+    '',
+    '【老师核定过的判例（同一场考试的真实判例）】',
+    cases || '（暂无其他判例）',
+    '',
+    '【这份卷之前的结果】',
+    `AI 原判 ${rec.aiScore == null ? '（无）' : rec.aiScore + ' 分'}${String(rec.reason || '').trim() ? `；原判理由：${String(rec.reason).slice(0, 200)}` : ''}`,
+    `当前分数 ${rec.score == null ? '（无）' : rec.score + ' 分'}`,
+    '',
+    '【怎么判】',
+    '1. 先看这份卷在这个得分点上的写法，是不是和老师说的那种问题一样。',
+    '2. 一样 → 按老师口径给出应得分（可以是原分，也可以改分），decidable=true。',
+    '3. 不一样，但标准能唯一确定 → 也按标准给分，decidable=true，并在 why 里说明不同在哪。',
+    '4. 只有这几种情况才 decidable=false：字迹/涂改看不清、写法介于两种判法之间、老师的口径没覆盖到这个情形、标准本身有歧义。判不了就不要猜分。',
+    '5. 分数必须是给分步长的整数倍，不超过满分。',
+    '',
+    '【返回格式】只返回严格 JSON，不要 Markdown，不要解释文字：',
+    '{"decidable": true或false, "score": 数字或null, "sameAsCase": true或false, "why": "为什么这么判（40 字内）", "doubt": "判不了时卡在哪（没有就空字符串）"}'
+  ].join('\n');
+}
+
+function parseRecheckAnswer(text) {
+  let obj = null;
+  try { obj = JSON.parse(String(text)); }
+  catch {
+    const m = String(text).match(/\{[\s\S]*\}/);
+    if (m) { try { obj = JSON.parse(m[0]); } catch {} }
+  }
+  if (!obj) return { state: 'undecided', doubt: 'AI 返回不是 JSON：' + String(text).slice(0, 80), why: '' };
+  const why = String(obj.why || '').slice(0, 200);
+  const doubt = String(obj.doubt || '').slice(0, 200);
+  if (obj.decidable === false) return { state: 'undecided', why, doubt: doubt || why || 'AI 判断不了' };
+  let score = obj.score;
+  if (score == null || score === '') return { state: 'undecided', why, doubt: doubt || 'AI 说能判但没给分' };
+  score = Number(score);
+  if (!Number.isFinite(score)) return { state: 'undecided', why, doubt: doubt || 'AI 给的分数不是数字' };
+  score = roundStep(score, cfg.scoreStep);
+  const max = Number(cfg.maxScore);
+  score = Math.min(Number.isFinite(max) && max > 0 ? max : score, Math.max(0, score));
+  return { state: 'changed', score, why, doubt: '' };
+}
+
+// 复核批次：一次把整批交给复核子代理（它读本地 batch.json，不碰网站），
+// 这边按 3 秒一轮读 result.json，判好一份应用一份，判不了的交回老师。
+// F139（2026-12-08）：API 模式内置 AI 复核——全程不碰 WorkBuddy。
+// 复用 recheckBatchStart 建批（筛卷/判例/skipped）+ recheckBatchPoll 读结果 +
+// sessionRecheckApply 落库（changed/undecided/teacher/三评多数决全在）；
+// 只把「谁判」从 WB 子代理换成前端内置 AI：读 batch.json → 逐份 aiScore → 写 result.json/third.json。
+async function recheckRecordsViaAi(nos, opts = {}) {
+  const list = (nos || []).filter(Boolean);
+  const stat = { total: list.length, same: 0, changed: 0, undecided: 0, teacher: 0, failed: 0, skipped: 0, lastError: '', aborted: '', viaAi: true };
+  const t0 = Date.now();
+  if (!list.length) return stat;
+  const start = await window.api.recheckBatchStart({
+    nos: list, cases: buildTeacherCaseNotes(), rubric: cfg.rubric || '',
+    seedNo: opts.seedNo || '', includeZero: !!opts.includeZero, second: !!opts.second
+  });
+  if (!start || !start.ok) {
+    stat.aborted = (start && start.error) || '复核批次没建起来';
+    stat.sec = Math.round((Date.now() - t0) / 1000);
+    return stat;
+  }
+  stat.skipped = Number(start.skipped) || 0;
+  if (!start.count) { stat.sec = Math.round((Date.now() - t0) / 1000); await refreshStats(true); return stat; }
+  const batchInfo = await window.api.recheckAiBatch();
+  if (!batchInfo || !batchInfo.ok || !(batchInfo.lanes || []).length) {
+    stat.aborted = '读不到复核批次（内置 AI 复核失败）';
+    stat.sec = Math.round((Date.now() - t0) / 1000);
+    return stat;
+  }
+  const ai = getAiParams();
+  if (!ai.endpoint || !ai.apiKey || !ai.model) {
+    stat.aborted = 'API 未配置（端点/密钥/模型名），无法内置复核';
+    stat.sec = Math.round((Date.now() - t0) / 1000);
+    return stat;
+  }
+  const applied = new Set();      // 内置 AI 已判的卷号
+  const appliedDone = new Set();  // 已通过 sessionRecheckApply 落库的卷号（防重复应用）
+  for (const lane of batchInfo.lanes) {
+    if (recheckStop) { stat.aborted = '老师停止了'; break; }
+    const items = lane.items || [];
+    const rows = [];
+    const third = [];
+    for (const it of items) {
+      if (recheckStop) { stat.aborted = '老师停止了'; break; }
+      try {
+        // 图片：batch 里是相对文件名（img-001.jpg），和 batch.json 同目录；拼成 data URL。
+        let img = '';
+        if (it.image) {
+          try { img = await window.api.recheckAiImage({ lane: lane.lane, image: it.image }); } catch (e) {}
+        }
+        // fixedScore = 老师定死的分（只重画红框、不改分）：不调 AI 判分，原分回写。
+        if (it.fixedScore != null) {
+          rows.push({ no: it.no, decidable: true, score: Number(it.fixedScore), why: '老师已定分，按原分重画红框', point: it.pointTag || null });
+          applied.add(it.no);
+          continue;
+        }
+        const caseText = (lane.cases || []).map(c => String(c && (c.text || c.why || '') || '')).filter(Boolean).join('\n').slice(0, 4000);
+        const prompt = [
+          '你是复核子代理，按老师的批改意见和判例复核这一份卷。',
+          '评分标准：' + String(lane.rubric || '').slice(0, 6000),
+          '老师判例与意见：' + (caseText || '（无）'),
+          '本题满分：' + (lane.maxScore != null ? lane.maxScore : (cfg.maxScore || '')),
+          '这份卷：AI 原判 ' + (it.aiScore != null ? it.aiScore : '无') + ' 分、当前 ' + (it.score != null ? it.score : '无') + ' 分；原判理由：' + (it.reason || '无'),
+          '老师这条意见：' + (it.opinion || '无'),
+          it.pointTag ? ('只复核这个得分点：' + String(it.pointTag.name || it.pointTag.label || it.pointTag.k) + '，原来 ' + (it.pointTag.got != null ? it.pointTag.got : '?') + ' 分') : '请从老师意见里识别针对哪个得分点',
+          '逐条判断原判对不对：对就保持原分；不对就按判例给出新分；看不清就判不了。',
+          '严格只输出 JSON（不要 markdown、不要解释）：{"decidable":true|false,"score":数字或null,"why":"40字内","point":{"id":"得分点id","name":"名称","max":满分,"got":得分,"why":"理由"},"annotations":[]}',
+          '判不了输出 {"decidable":false,"score":null,"why":"卡在哪","doubt":"理由"}；score 必须是 ' + (lane.scoreStep || cfg.scoreStep || 0.5) + ' 的整数倍且不超过满分。'
+        ].join('\n');
+        const ans = await window.api.aiScore({ images: img ? [img] : [], prompt, ai });
+        if (!ans || !ans.ok) { stat.failed++; stat.lastError = String((ans && ans.error) || 'AI 请求失败'); continue; }
+        const raw = String(ans.answer || '').trim();
+        let p2 = null;
+        try {
+          const m = raw.match(/\{[\s\S]*\}/);
+          p2 = JSON.parse(m ? m[0] : raw);
+        } catch (e) {}
+        if (!p2) { stat.failed++; stat.lastError = 'AI 返回不是 JSON'; continue; }
+        const undec = p2.decidable === false || p2.score == null;
+        const row = {
+          no: it.no,
+          decidable: !undec,
+          score: undec ? null : Number(p2.score),
+          why: String(p2.why || '').slice(0, 300),
+          doubt: undec ? String(p2.doubt || p2.why || 'AI 判不了') : '',
+          point: p2.point && typeof p2.point === 'object' ? p2.point : (it.pointTag || null),
+          annotations: Array.isArray(p2.annotations) ? p2.annotations : []
+        };
+        rows.push(row);
+        applied.add(it.no);
+        // 二评异议卷（改了分/判不了）自动再评一次作第三意见（多数决由软件做）。
+        if (lane.second && (Number(row.score) !== Number(it.score) || undec)) {
+          try {
+            const a3 = await window.api.aiScore({
+              images: img ? [img] : [],
+              prompt: prompt + '\n\n【第三阶段·独立再评】上面已有两方意见（原判 ' + (it.score != null ? it.score : '无') + '、复核 ' + (row.score != null ? row.score : '判不了') + '）。请完全独立再看一次原卷，只输出 {"decidable":true|false,"score":数字或null,"why":"20字内"}，不要参考那一方。',
+              ai
+            });
+            if (a3 && a3.ok) {
+              const m3 = String(a3.answer || '').match(/\{[\s\S]*\}/);
+              const p3 = m3 ? JSON.parse(m3[0]) : null;
+              if (p3) third.push({ no: it.no, score: p3.score == null ? null : Number(p3.score), decidable: p3.decidable !== false, why: String(p3.why || '').slice(0, 60) });
+            }
+          } catch (e) {}
+        }
+      } catch (e) {
+        stat.failed++; stat.lastError = (e && e.message) || String(e);
+      }
+      if (opts.onTick) opts.onTick(applied.size, start.count, it.no);
+    }
+    const wr = await window.api.recheckAiResult({ lane: lane.lane, items: rows, third });
+    if (!wr || !wr.ok) { stat.aborted = '写复核结果失败（内置 AI）'; break; }
+    // 等现有 poll+apply 链把这一路结果落库（createdAt 已匹配，poll 会认）——
+    // 复用 recheckRecords WB 分支同一套 apply 逻辑，不重写判定/三评。
+    for (let wait = 0; wait < 20; wait++) {
+      await sleep(500);
+      const pr = await window.api.recheckBatchPoll();
+      if (!pr || !pr.ok || !pr.items || !pr.items.length) continue;
+      let got = 0;
+      for (const it of pr.items) {
+        if (!it.no || appliedDone.has(it.no)) continue;
+        appliedDone.add(it.no);
+        const out = it.decidable === false
+          ? { state: 'undecided', doubt: it.doubt || it.why || 'AI 判断不了', why: it.why }
+          : (it.score == null
+            ? { state: 'undecided', doubt: 'AI 说能判但没给分', why: it.why }
+            : { state: 'changed', score: Number(it.score), why: it.why, doubt: '' });
+        const wr = await window.api.sessionRecheckApply({ no: it.no, ...out, point: it.point || null, annotations: it.annotations || null, boxOnly: it.fixedScore != null, second: !!it.second, force: !!opts.force });
+        if (!wr || !wr.ok) { if (!(wr && wr.skipped)) stat.failed++; continue; }
+        const st = wr.state || out.state;
+        if (st === 'same') stat.same++;
+        else if (st === 'teacher') stat.teacher++;
+        else if (st === 'changed') stat.changed++;
+        else stat.undecided++;
+        if (opts.onTick) opts.onTick(appliedDone.size, start.count, it.no);
+        got++;
+      }
+      if (appliedDone.size >= Math.min(start.count, applied.size)) break;
+      if (!got && wait >= 8) break;   // 4 秒没新结果，别死等
+    }
+    await refreshStats();
+  }
+  stat.sec = Math.round((Date.now() - t0) / 1000);
+  await refreshStats(true);
+  if (!stat.aborted) {
+    try { await window.api.gradeResumeMark(); } catch (e) {}
+    // 内置 AI 模式不 wakeWb——wakeGradeAgentIfNeeded 本身有 aiMode!==wbproxy 护卫。
+  }
+  return stat;
+}
+
+async function recheckRecords(nos, opts = {}) {
+  // F139：API 模式（自带密钥/DeepSeek）全程不依赖 WB——复核也走内置 AI。
+  if (cfg && cfg.aiMode && cfg.aiMode !== 'wbproxy') return recheckRecordsViaAi(nos, opts);
+  const list = (nos || []).filter(Boolean);
+  // skipped = 该得分点本来就 0 分、复核必然同判，不占队列的那批（§12③）
+  const stat = { total: list.length, same: 0, changed: 0, undecided: 0, teacher: 0, failed: 0, skipped: 0, lastError: '', aborted: '' };
+  const t0 = Date.now();
+  if (!list.length) return stat;
+  const start = await window.api.recheckBatchStart({
+    nos: list,
+    cases: buildTeacherCaseNotes(),
+    rubric: cfg.rubric || '',
+    // 种子卷号：主进程靠它认出这句意见说的是哪个得分点，才敢把「该点已 0 分」的卷筛掉
+    seedNo: opts.seedNo || '',
+    includeZero: !!opts.includeZero,
+    second: !!opts.second   // 完成全部阅卷后的二评：changed/undecided 要转三评，不能直接改分
+  });
+  // 建批次失败（多半是上一批还在跑）：绝不能去 cancel，那会把正在跑的那一批删掉
+  if (!start || !start.ok) {
+    stat.aborted = (start && start.error) || '复核批次没建起来';
+    stat.busy = !!(start && start.busy);
+    stat.busyIdle = !!(start && start.batchIdle);
+    stat.sec = Math.round((Date.now() - t0) / 1000);   // 别显示「undefined 秒」
+    return stat;
+  }
+  stat.skipped = Number(start.skipped) || 0;
+  const batchTotal = Number(start.count) || 0;
+  if (!batchTotal) {
+    stat.sec = Math.round((Date.now() - t0) / 1000);
+    await refreshStats(true);
+    return stat;
+  }
+
+  // 点启动这一刻就把复核指令放进剪贴板并拉起 WorkBuddy：
+  // 子代理没在跑的话，老师本来也得等 30 秒超时才看到提示，等于白等。
+  // 复制不依赖批次文件，先复制，再等着轮询结果。
+  // 多路也只需要**一条**指令：会话内并行派生 N 个复核子代理，老师不用一路一路粘、更不用开一堆对话。
+  const laneList = Array.isArray(start.lanes) ? start.lanes : [];
+  const multiLane = laneList.length > 1;
+  let woke = { copied: false, launched: false };
+  try {
+    const w = await window.api.recheckInstruction();
+    if (w && w.copied) {
+      woke = { copied: true, launched: !!w.launched };
+      setSimRecheckTip(multiLane
+        ? `复核拆成 ${laneList.length} 路，指令已复制：粘到**当前这个会话**里就行，它会一条消息并行起 ${laneList.length} 个复核子代理，不用开新对话`
+        : (w.launched
+          ? '复核指令已复制，WorkBuddy 已打开：粘到当前会话发送，子代理会接着判这 ' + batchTotal + ' 份'
+          : '复核指令已在剪贴板：打开 WorkBuddy 粘到当前会话发送，子代理会接着判这 ' + batchTotal + ' 份'));
+    }
+  } catch (e) {}
+  // 老师 2026-12-02 12:46：复核不需要弹这个面板——只需要一条总控指令粘到当前会话，
+  // 它会一条消息并行起全部复核子代理；逐路面板全是"待判 14/14"、没用还打断老师。
+  // 老师要看可从入口手动打开，这里不再自动跳。
+  if (multiLane) {
+    renderRecheckLanes(laneList, null);   // 只更新数据，不弹窗
+  }
+
+  const applied = new Set();
+  let idle = 0;
+  let lastSeen = 0;
+  // 子代理还没开工时等多久才收工。指令在开跑那一刻就复制好了，接下来是老师去 WorkBuddy 粘贴、
+  // 子代理读 batch.json 的时间——30 秒根本不够。收早了的结果是：老师粘完、子代理判完了，
+  // 软件已经不在收结果了，只好再点一次（老师原话「我点了才去复制的，怎么还要点吗」）。
+  // 所以复制成功的批次给足 10 分钟，没复制成功（比如剪贴板被别的程序占了）才按 30 秒算。
+  let idleNoStart = Math.ceil((woke.copied ? 10 * 60 * 1000 : 30000) / 3000);
+  // 多路时不能按单路的 90 秒算「停在中途」：四路并行，某一路判到一半歇一下很正常
+  const idleLimit = Math.ceil((multiLane ? 180000 : 90000) / 3000);
+  while (true) {
+    if (recheckStop) { stat.aborted = '老师停止了'; break; }
+    await sleep(3000);
+    const r = await window.api.recheckBatchPoll();
+    if (!r || !r.ok) { stat.aborted = (r && r.error) || '读复核结果失败'; break; }
+    // result.json 是上一批留下的（createdAt 对不上）：一条都不能应用，否则会把旧结论重放成新分
+    if (r.stale) {
+      stat.aborted = 'result.json 是上一批的旧结果（和本批次对不上），已整批忽略；让复核子代理重新读 batch.json 再判';
+      break;
+    }
+    const items = r.items || [];
+    if (items.length > lastSeen) idle = 0; else idle++;
+    lastSeen = Math.max(lastSeen, items.length);
+    // 多路面板：每一路判到哪儿了（别让老师对着静止的「待判 9/9」猜）
+    if (multiLane && Array.isArray(r.lanes) && r.lanes.length) {
+      const dm = {};
+      r.lanes.forEach(L => { dm[L.lane] = Number(L.done) || 0; });
+      renderRecheckLanes(r.lanes, dm);
+    }
+    for (const it of items) {
+      if (!it.no || applied.has(it.no)) continue;
+      applied.add(it.no);
+      const out = it.decidable === false
+        ? { state: 'undecided', doubt: it.doubt || it.why || 'AI 判断不了', why: it.why }
+        : (it.score == null
+          ? { state: 'undecided', doubt: 'AI 说能判但没给分', why: it.why }
+          : { state: 'changed', score: Number(it.score), why: it.why, doubt: '' });
+      // point：复核子代理顺手回填的得分点状态，补历史卷的空缺
+      const wr = await window.api.sessionRecheckApply({ no: it.no, ...out, point: it.point || null, annotations: it.annotations || null, boxOnly: it.fixedScore != null, second: !!it.second, force: !!opts.force });
+      if (!wr || !wr.ok) {
+        // skipped = 这份已经判过了（旧结论重放或子代理重复给结果），不算失败，直接跳过
+        if (!(wr && wr.skipped)) stat.failed++;
+        continue;
+      }
+      const st = wr.state || out.state;
+      if (st === 'same') stat.same++;
+      else if (st === 'teacher') stat.teacher++;
+      else if (st === 'changed') stat.changed++;
+      else stat.undecided++;
+      if (opts.onTick) opts.onTick(applied.size, batchTotal, it.no);
+      // 判一份就地减一个数（1 秒节流），列表不重建；每 20 份做一次全量对齐防漂移
+      await refreshStats();
+      if (applied.size % 20 === 0) await refreshSession();
+    }
+    if (applied.size >= batchTotal) break;
+    if (!r.seen) {
+      // 提示别一直是同一句：老师要知道"现在只差你去粘一下"，而不是软件在转圈
+      if (idle === Math.ceil(20000 / 3000)) {
+        setSimRecheckTip(woke.copied
+          ? '批次已备好，指令在剪贴板：粘到当前这个会话里发送就行（不用新建对话），子代理读完会自动开判'
+          : '批次已备好，正在等复核子代理开工；点「复制复核指令」把指令交给它');
+      }
+      if (idle >= idleNoStart) { stat.aborted = '复核子代理还没开工（result.json 一直没出现）'; break; }
+    }
+    if (r.seen && idle >= idleLimit) { stat.aborted = '复核子代理停在中途（90 秒没有新结果）'; break; }
+  }
+  stat.sec = Math.round((Date.now() - t0) / 1000);
+  await refreshStats(true);   // 收工对齐一次，数字必须和后台一致
+  if (!stat.aborted && applied.size >= batchTotal) {
+    // 正常判完才交接：写一个只含时间戳的标记，让仍在复核轮询里的批改会话回到 task.json；
+    // 同时把批改指令重新复制到剪贴板，旧会话真死了也能靠粘贴救回来。
+    try { await window.api.gradeResumeMark(); } catch (e) {}
+    await wakeGradeAgentIfNeeded();
+  }
+  // 只有老师主动「停止」才作废这一批：子代理没开工、结果读不出来这些都要留着，
+  // 因为指令已经复制过去了，子代理一粘贴就得靠 batch.json 干活（删了它等于把活撤了）。
+  if (stat.aborted && /老师停止/.test(stat.aborted)) { try { await window.api.recheckBatchCancel(); } catch (e) {} }
+  stat.woke = woke;
+  return stat;
+}
+
+function recheckStatText(s) {
+  return `复核 ${s.total} 份（${s.sec} 秒）：原判正确 ${s.same}、按判例改分 ${s.changed}、判不了 ${s.undecided}`
+    + (s.skipped ? `、该点本来就 0 分不送复核 ${s.skipped}` : '')
+    + (s.teacher ? `、老师已定分 ${s.teacher}（AI 不覆盖）` : '')
+    + (s.failed ? `、写回失败 ${s.failed}` : '')
+    + (s.aborted ? `｜已中断：${s.aborted}` : '')
+    + (s.lastError ? `｜${String(s.lastError).slice(0, 60)}` : '');
+}
+
+// 同类卷页面上的「AI 先复核」
+async function runAiRecheck() {
+  if (recheckRunning) { toast('复核正在跑，等这批完', true); return; }
+  if (running) { toast('批改正在跑，先停止批改再复核', true); return; }
+  const items = (similarData && similarData.items) || [];
+  // 该得分点本来就 0 分的默认不送（复核必然「原判对」）；老师勾了「也送去复核」才带上
+  const includeZero = !!($('simIncludeZero') && $('simIncludeZero').checked);
+  const targets = items
+    .filter(it => it.needsRecheck && !it.recheckState)
+    // 要按老师定的分重画红框的，就算该点本来就 0 分也得送：不画就还是挂着旧框
+    .filter(it => includeZero || it.pointState !== 'zero' || it.boxesNeedRedraw)
+    .map(it => it.no);
+  if (!targets.length) {
+    const zero = items.filter(it => it.needsRecheck && !it.recheckState && it.pointState === 'zero').length;
+    toast(zero ? `剩下 ${zero} 份这个得分点本来就 0 分，复核必然同判，不用送；要送就勾「也送去复核」` : '这一批没有等着复核的卷', true);
+    return;
+  }
+  const seedNo = (similarData.seed && similarData.seed.no) || '';
+  recheckRunning = true;
+  recheckStop = false;
+  setSimRecheckTip('已把这一批放到本地目录，等复核子代理开工；它没反应就点左边「复制复核指令」把它起起来');
+  let stat = null;
+  try {
+    stat = await recheckRecords(targets, {
+      seedNo,
+      includeZero,
+      onTick: (i, n, no) => setSimRecheckTip(`复核子代理已判 ${i}/${n} · ${simShortNo(no)}`)
+    });
+    await refreshSession();
+    if (seedNo) { try { await openSimilar(seedNo); } catch (e) {} }
+  } catch (e) {
+    stat = { total: targets.length, same: 0, changed: 0, undecided: 0, teacher: 0, failed: 0, sec: 0, lastError: String((e && e.message) || e), aborted: '复核流程出错' };
+  } finally {
+    recheckRunning = false;
+    // 收工后必须把按钮/统计刷回来，否则按钮会一直卡在「正在复核…」
+    renderSimRecheck((similarData && similarData.items) || []);
+    if (typeof updateStartButton === 'function') updateStartButton();
+  }
+  if (stat) {
+    setSimRecheckTip(recheckStatText(stat));
+    if (stat.aborted) {
+      // 上一批卡住时给个出口：作废它再重开，不用干等 10 分钟
+      if (stat.busy && $('simBatchAbandon')) {
+        $('simBatchAbandon').hidden = false;
+        $('simBatchAbandon').onclick = () => abandonStuckBatch('ai');
+      }
+      toast('复核没跑完：' + stat.aborted, true);
+    } else if ($('simBatchAbandon')) {
+      $('simBatchAbandon').hidden = true;
+    }
+  }
+}
+
+// 老师把 AI 的复核分改回去了 = 判例变了一个版本。按旧判例判出来的那批（AI 改过分、
+// 还没同步回网站）必须按新口径重判一遍，否则同一套错口径会一路套到同步。
+// 只动「还没写进网站」的：已经写进网站的再翻一遍等于再改一次分，得老师亲手决定。
+async function runRelearnRecheck() {
+  if (recheckRunning) { toast('复核正在跑，等这批完再重判', true); return; }
+  if (running) { toast('批改正在跑，先停止批改再重判', true); return; }
+  const stale = ((currentSession && currentSession.records) || [])
+    .filter(r => r.recheckStale && r.recheckState === 'changed' && r.siteSyncPending);
+  if (!stale.length) { toast('没有要按新判例重判的卷', true); return; }
+  const nos = stale.map(r => String(r.no));
+  const seedNo = (similarData && similarData.seed && similarData.seed.no)
+    || String((stale[0] && stale[0].recheckStaleBy) || '');
+  recheckRunning = true;
+  recheckStop = false;
+  if ($('simBatchAbandon')) $('simBatchAbandon').hidden = true;
+  updateStartButton();
+  setSimRecheckTip(`判例已更新：按新判例重判 ${nos.length} 份，判完再看要不要同步`);
+  let stat = null;
+  try {
+    stat = await recheckRecords(nos, {
+      seedNo,
+      force: true,          // 这些卷本来已有结论，是要覆盖重判，不是重复应用
+      includeZero: true,    // 已经在队列里的，不能因为「该点 0 分」被悄悄跳过留在旧结论上
+      onTick: (i, n, no) => setSimRecheckTip(`按新判例重判 ${i}/${n} · ${simShortNo(no)}`)
+    });
+    await refreshSession();
+    if (seedNo) { try { await openSimilar(seedNo); } catch (e) {} }
+  } catch (e) {
+    stat = { total: nos.length, same: 0, changed: 0, undecided: 0, teacher: 0, failed: 0, sec: 0, lastError: String((e && e.message) || e), aborted: '重判出错' };
+  } finally {
+    recheckRunning = false;
+    renderSimRecheck((similarData && similarData.items) || []);
+    if (typeof updateStartButton === 'function') updateStartButton();
+  }
+  if (stat) {
+    setSimRecheckTip(recheckStatText(stat) + '（按新判例重判）');
+    if (stat.aborted) {
+      // 上一批卡住（子代理没接上）：给一个「作废这批、重新开始」的出口，别让老师干等 10 分钟
+      if (stat.busy && $('simBatchAbandon')) {
+        $('simBatchAbandon').hidden = false;
+        $('simBatchAbandon').onclick = () => abandonStuckBatch('relearn');
+      }
+      // 子代理没开工是重判最常见的一种「卡住」：顺手把复核指令复制好，老师粘一下就行
+      let extra = '';
+      if (/还没开工/.test(stat.aborted)) {
+        // 开跑那一刻已经复制过一遍：这里只补提示，别再把 WorkBuddy 拉起来一次
+        if (stat.woke && stat.woke.copied) {
+          extra = '；复核指令已在剪贴板，粘到当前这个会话里发送即可（不用新建对话）';
+        } else {
+          try {
+            const w = await window.api.recheckInstruction();
+            if (w && w.copied) extra = w.launched ? '；已把复核指令复制好并打开 WorkBuddy，粘到当前会话发送即可' : '；已复制复核指令，请粘到当前这个会话里发送';
+          } catch (e) {}
+        }
+      }
+      toast(`重判没跑完（${stat.aborted}）${extra}。重判完再点主按钮，会接着往下走`, true);
+    } else if ($('simBatchAbandon')) {
+      $('simBatchAbandon').hidden = true;
+    }
+  }
+}
+
+// 上一批复核卡住时的出口：作废那一批（连它的原卷图一起删），然后按同样的意图重开一批
+let abandonArmed = 0;
+async function abandonStuckBatch(kind) {
+  const now = Date.now();
+  if (now - abandonArmed > 6000) {     // 第一次点只提示，6 秒内再点一次才真作废
+    abandonArmed = now;
+    toast('作废会把上一批（还没出结果的）整体删掉，确认请再点一次', true);
+    setTimeout(() => { if (Date.now() - abandonArmed >= 5900) abandonArmed = 0; }, 6200);
+    return;
+  }
+  abandonArmed = 0;
+  try { await window.api.recheckBatchCancel(); } catch (e) {}
+  if ($('simBatchAbandon')) $('simBatchAbandon').hidden = true;
+  setSimRecheckTip('上一批已作废，正在重新开一批…');
+  if (kind === 'relearn') await runRelearnRecheck();
+  else await runAiRecheck();
+}
+
+// 抽检之后先复核：开新卷之前把上一轮的意见都让复核子代理判一遍。
+// 返回 true 才允许继续阅新卷（判不了的那些算老师的事，不拦着）。
+async function recheckBeforeGrading(todoCount, opts = {}) {
+  // 防重入：startGrading 和 runGradingLoop 都会走到这里，不拦住就会连着建好几个批次，
+  // 每建一次都把同一批结论重放一遍（2026-11-29 00:20 的乱子就是这么来的）
+  if (recheckRunning) {
+    toast('复核正在跑，等这一批判完再看', true);
+    return false;
+  }
+  // 已经有批次在判（哪怕子代理还没写出第一条结果）：接上收结果就行，别再建一批
+  try {
+    const pend = await window.api.recheckBatchPoll();
+    const age = pend && pend.createdAt ? Date.now() - Number(pend.createdAt) : Infinity;
+    // 一分钟都没出结果、又过了 10 分钟：当作僵尸批次，别再傻等（和主进程 recheckBatchBusy 同一口径）
+    if (pend && pend.ok && Number(pend.total) > 0 && (pend.items || []).length < Number(pend.total) && age < 10 * 60 * 1000) {
+      watchRecheckResults(`这批 ${pend.total} 份还在判（已出 ${(pend.items || []).length} 条），接着等就行`);
+      return true;
+    }
+  } catch (e) {}
+  const all = (currentSession && currentSession.records) || [];
+  // 判例被老师改过之后，按旧判例判出来的那批也要先重判：不能让旧口径的结论留在队列里，
+  // 更不能让它们跟着下一批一起被同步到网站。
+  const staleNos = all
+    .filter(r => r.recheckStale && r.recheckState === 'changed' && r.siteSyncPending && (r.image || r.imageFile))
+    .map(r => String(r.no));
+  const nos = [...new Set([
+    ...staleNos,
+    ...all.filter(r => r.needsRecheck && !r.recheckState && (r.image || r.imageFile)).map(r => r.no)
+  ])];
+  if (!nos.length) return true;
+  toast(staleNos.length
+    ? `判例已更新：先按新判例重判 ${staleNos.length} 份旧结论，判完再阅新卷`
+    : `抽检后先复核：${nos.length} 份同类卷交给复核子代理，判完再阅新卷`);
+  recheckRunning = true;
+  recheckStop = false;
+  updateStartButton();   // 立刻变「正在复核…」，不让老师以为没点上
+  try {
+    const stat = await recheckRecords(nos, {
+      force: staleNos.length > 0,   // 旧结论要覆盖重判，不是重复应用
+      includeZero: staleNos.length > 0,
+      seedNo: opts.seedNo || '',
+      second: !!opts.second,
+      onTick: (i, n, no) => {
+        const t = `复核 ${i}/${n} · ${simShortNo(no)}`;
+        if ($('progressTxt')) $('progressTxt').textContent = t;
+        setSimRecheckTip(t);
+      }
+    });
+    await refreshSession();
+    toast(recheckStatText(stat));
+    if (stat.aborted) {
+      // 子代理没开工是复核最常见的一种「卡住」：顺手把复核指令复制好并叫出 WorkBuddy，
+      // 老师只要粘一下发送，不用自己去同类卷页面找按钮
+      let extra = '';
+      if (/还没开工/.test(stat.aborted)) {
+        // 开跑那一刻已经复制过一遍：这里只补提示，别再把 WorkBuddy 拉起来一次
+        if (stat.woke && stat.woke.copied) {
+          extra = '；复核指令已在剪贴板，粘到当前这个会话里发送即可（不用新建对话）';
+        } else {
+          try {
+            const w = await window.api.recheckInstruction();
+            if (w && w.copied) extra = w.launched ? '；已把复核指令复制好并打开 WorkBuddy，粘到当前会话发送即可' : '；已复制复核指令，请粘到当前这个会话里发送';
+          } catch (e) {}
+        }
+      }
+      toast(`复核没做完（${stat.aborted}）${extra}。复核好了再点主按钮，会接着往下走`, true);
+      return false;
+    }
+    if (Number(currentView && currentView.recheckTodo) > 0) {
+      toast(`还有 ${currentView.recheckTodo} 份没复核完，先不阅新卷`, true);
+      return false;
+    }
+    return true;
+  } finally {
+    recheckRunning = false;
+    updateStartButton();
+  }
+}
+
+function setSimRecheckTip(text) {
+  if ($('simRecheckTip')) { $('simRecheckTip').textContent = text || ''; $('simRecheckTip').hidden = !text; }
+}
+
+// 候选行右上角的小标签：优先显示 AI 复核结论，其次才是「同意见 / 待回评」
+function recheckTag(it) {
+  // 判例改过之后，按旧判例判出来的结论必须先重判，别让老师拿旧结论去同步
+  if (it.recheckStale) return '<span class="sim-row-tag doubt" title="这条结论是按旧判例判的，判例已被老师改过，要按新判例重判">待重判</span>';
+  // 老师定的分和 AI 不一样：分数已经定了，红框要等 AI 按这个分重新看过
+  if (it.boxesNeedRedraw) return '<span class="sim-row-tag doubt" title="老师定的分和 AI 不一样，要等 AI 按这个分重画得分点红框">待重看</span>';
+  const st = String(it.recheckState || '');
+  if (st === 'undecided') return '<span class="sim-row-tag doubt">AI 判不了</span>';
+  if (st === 'changed') return `<span class="sim-row-tag ai">AI 改 ${it.recheckScore == null ? '' : esc(it.recheckScore)}</span>`;
+  if (st === 'same') return '<span class="sim-row-tag ok">原判对</span>';
+  if (st === 'teacher') return '<span class="sim-row-tag ok">老师定分</span>';
+  if (it.sameOpinion) return '<span class="sim-row-tag same">同意见</span>';
+  if (it.score != null && it.aiScore != null && Number(it.score) !== Number(it.aiScore)) return '<span class="sim-row-tag">已改</span>';
+  if (it.pendingReview) return '<span class="sim-row-tag">待回评</span>';
+  // 该得分点状态：这一列让老师一眼看出「这份那个点到底有没有分」
+  if (it.pointState === 'zero') return '<span class="sim-row-tag zero" title="这个得分点本来就 0 分，复核必然判原判对，不送复核">该点 0 分</span>';
+  if (it.pointState === 'full') return '<span class="sim-row-tag ok">该点已有分</span>';
+  if (it.pointState === 'partial') return '<span class="sim-row-tag">该点部分得分</span>';
+  return '';
+}
+
+function renderSimRecheck(items) {
+  const rc = (similarData && similarData.recheck) || { todo: 0, same: 0, changed: 0, undecided: 0, teacher: 0, syncPending: 0 };
+  // 待重判的份数按整份会话算，不按当前同类卷这一批算：
+  // 老师改一份分，受影响的往往不止这一类卷，按钮上写的数必须和真会重判的数一致。
+  const staleN = ((currentSession && currentSession.records) || [])
+    .filter(r => r.recheckStale && r.recheckState === 'changed' && r.siteSyncPending).length;
+  if ($('simRecheckStat')) {
+    const bits = [];
+    if (rc.todo) bits.push(`待复核 ${rc.todo}`);
+    if (rc.same) bits.push(`原判正确 ${rc.same}`);
+    if (rc.changed) bits.push(`按判例改分 ${rc.changed}`);
+    if (rc.undecided) bits.push(`判不了 ${rc.undecided}`);
+    if (rc.teacher) bits.push(`老师已定分 ${rc.teacher}`);
+    // 判例被老师改过之后，旧结论不能当数：这一条必须显眼，不然老师会拿旧判例的结果去同步
+    if (staleN) bits.push(`判例已更新待重判 ${staleN}`);
+    $('simRecheckStat').textContent = bits.length
+      ? bits.join(' · ')
+      : '这一批都已复核完，没有要老师看的';
+  }
+  if ($('simRelearn')) {
+    $('simRelearn').hidden = !staleN || recheckRunning;
+    $('simRelearn').textContent = `按新判例重判 ${staleN} 份`;
+    $('simRelearn').title = '老师改过分、把 AI 的判法改回去了：这几份的结论是按旧判例判的，要按新口径重判一遍';
+  }
+  const btn = $('simAiRecheck');
+  if (btn) {
+    btn.disabled = recheckRunning || !rc.todo;
+    btn.textContent = recheckRunning ? '正在复核…' : (rc.todo ? `AI 先复核 ${rc.todo} 份` : 'AI 已复核完');
+  }
+  if ($('simAiStop')) $('simAiStop').hidden = !recheckRunning;
+  // 复核/同步正在跑的时候，这些按钮点下去会另起一批或改网站：直接禁用，不给误点
+  const busyNow = recheckRunning || syncing;
+  ['simAiRecheck', 'simRelearn', 'simSyncSite', 'simApply'].forEach(id => {
+    const el = $(id);
+    if (el) el.disabled = busyNow;
+  });
+  // 老师 2026-12-03 21:00：看改分/同步回评入口已删——同类卷改分有 judgmentNote 标注，
+  // 老师直接在这页看标注判断对不对，不再跳独立的看改分列表或点同步。
+  if ($('simViewChanged')) $('simViewChanged').hidden = true;
+  if ($('simSyncSite')) $('simSyncSite').hidden = true;
+  // 复核完给两个快捷筛选：只看 AI 判不了的 / 只看 AI 已定的
+  const chips = $('simChips');
+  if (chips) {
+    // 先摘掉上一轮的复核筛选，避免重渲染时越叠越多
+    chips.querySelectorAll('.sim-chip.rc').forEach(el => el.remove());
+    if (rc.undecided || rc.same || rc.changed || rc.teacher) {
+      const rcChip = (key, label, n) => `<button class="sim-chip rc${simRecheckFilter === key ? ' active' : ''}" data-rc="${key}">${label} <b>${n}</b></button>`;
+      chips.insertAdjacentHTML('beforeend',
+        rcChip('undecided', 'AI 判不了', rc.undecided)
+        + rcChip('changed', 'AI 改过分', rc.changed)
+        + rcChip('same', 'AI 原判对', rc.same)
+        + rcChip('teacher', '老师定分', rc.teacher));
+    }
+  }
+}
+
+// 把改过分但还没回评到网站的卷逐份改回去（每份先改网站，成功才清标记，失败单独列出）。
+// 不只同类卷页面用：核对完、判完后主按钮也走这里，老师不用自己记得回来点同步。
+async function syncPendingToSite(list) {
+  // 防重入：老师连点、或同时有两条路径触发，会让同一份被反复回评改分。
+  // 一旦有一批在走，后面来的直接拒绝，等这一批收工。
+  if (syncing) {
+    toast('正在同步，等这一批走完再点，别重复按', true);
+    return { ok: 0, failed: [], busy: true };
+  }
+  const recs = (currentSession && currentSession.records) || [];
+  const pendingSet = new Set(recs.filter(r => r.siteSyncPending).map(r => String(r.no)));
+  const nos = (list && list.length ? list.map(x => String((x && x.no) || x)) : [...pendingSet])
+    .filter(no => pendingSet.has(no));
+  // 判例被老师改过、结论还是旧判例下的产物：这种不能直接同步，先按新判例重判
+  const staleSet = new Set(recs.filter(r => r.recheckStale).map(r => String(r.no)));
+  const staleSkipped = nos.filter(no => staleSet.has(no));
+  const toSync = nos.filter(no => !staleSet.has(no));
+  if (!toSync.length) {
+    toast(staleSkipped.length
+      ? `这 ${staleSkipped.length} 份是按旧判例判的，先点「按新判例重判」，判完再同步`
+      : '没有待同步的改分', true);
+    return { ok: 0, failed: [], stale: staleSkipped.length };
+  }
+  if (staleSkipped.length) {
+    toast(`先跳过 ${staleSkipped.length} 份按旧判例判的，同步完剩下 ${toSync.length} 份再重判它们`, true);
+  }
+  const btn = $('simSyncSite');
+  if (btn) btn.disabled = true;
+  syncing = true;
+  updateStartButton();          // 主按钮立刻变「同步中…」并禁用，防止二次触发
+  let ok = 0;
+  const failed = [];
+  try {
+    for (const no of toSync) {
+      const label = `同步回评 ${ok + failed.length + 1}/${toSync.length} · ${simShortNo(no)}`;
+      setSimRecheckTip(label);
+      if ($('progressTxt') && running === false) $('progressTxt').textContent = label;
+      const rec = recs.find(r => String(r.no) === no);
+      if (!rec || rec.score == null) { failed.push(`${no}（没有分数）`); continue; }
+      let r;
+      try { r = await siteReviewRescore(rec.no, rec.score, rec); }
+      catch (e) { r = { ok: false, error: (e && e.message) || String(e) }; }
+      if (!r || !r.ok) { failed.push(`${no}（${(r && r.error) || '网站没改成功'}）`); continue; }
+      await window.api.sessionMarkSubmitted({ no: rec.no });
+      ok++;
+      await sleep(600);
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+    syncing = false;
+    updateStartButton();
+    await refreshSession();
+    await refreshStats(true);
+    const seedNo = (similarData && similarData.seed && similarData.seed.no) || '';
+    const sv = document.getElementById('view-similar');
+    if (seedNo && sv && sv.classList.contains('active')) await openSimilar(seedNo);
+    setSimRecheckTip(failed.length
+      ? `同步完成 ${ok} 份，失败 ${failed.length} 份：${failed.slice(0, 3).join('；')}`
+      : `已把 ${ok} 份改分同步回评到网站`);
+  }
+  if (failed.length) {
+    toast(`同步 ${ok} 份成功，${failed.length} 份失败（多数是网站没打开或掉线）；主按钮会一直显示「同步 N 份」`, true);
+  } else {
+    toast(`已把 ${ok} 份改分同步回评到网站${staleSkipped.length ? `；另有 ${staleSkipped.length} 份按旧判例判的，要先「按新判例重判」` : ''}`);
+  }
+  return { ok, failed, stale: staleSkipped.length };
+}
+
+// 同类卷页面上的「同步回评」按钮：只同步这一批里改过分的
+async function syncRecheckToSite() {
+  const items = ((similarData && similarData.items) || []).filter(it => it.recheckState === 'changed' && it.siteSyncPending);
+  if (!items.length) { toast('没有待同步的复核改分', true); return; }
+  await syncPendingToSite(items.map(it => it.no));
+}
+
+async function stopAiRecheck() {
+  if (!recheckRunning) return;
+  recheckStop = true;
+  toast('正在收尾当前这一份，随后停下');
+}
+
+
+function updateSimilarCount() {
+  if ($('similarCount')) $('similarCount').textContent = `已选 ${similarSelected.size} 份`;
+  if ($('simAll')) $('simAll').checked = !!simVisibleNos.length && simVisibleNos.every(no => similarSelected.has(no));
+}
+
+// 左栏：种子卷原图 + 评分标准；顶部一条「当前看的是哪一份」的信息条
+function renderSimSeedView() {
+  if (!similarData) return;
+  const seed = similarData.seed || {};
+  if ($('simSeedNo')) $('simSeedNo').textContent = seed.no || '—';
+  if ($('simSeedText')) {
+    const op = String(seed.opinion || '').trim();
+    $('simSeedText').textContent = op ? '· 老师补充：' + (op.length > 46 ? op.slice(0, 46) + '…' : op) : '· 这份还没写补充意见';
+  }
+  renderSimPreview(seed.no || '');
+  if ($('simRubricText')) renderReviewRubric('simRubricText', 'simRubricMeta');
+}
+
+// 左栏切到某一份：顶部信息条只放「卷号 / 分数 / 理由 / 老师补充」，候选列表保持干净
+function renderSimPreview(no) {
+  const recs = (currentSession && currentSession.records) || [];
+  const rec = recs.find(r => String(r.no) === String(no)) || {};
+  similarPreviewNo = String(no || '');
+  if ($('simImg')) {
+    $('simImg').src = rec.image || '';
+    if (!rec.image) fillImageElement($('simImg'), rec);
+  }
+  if ($('simCurNo')) $('simCurNo').textContent = similarPreviewNo || '—';
+  // 一眼能看到分数：大字放当前分（还没教师分时显示 AI 分），旁边补 AI 分
+  const bigScore = rec.score != null ? rec.score : rec.aiScore;
+  if ($('simCurBig')) $('simCurBig').textContent = bigScore == null ? '—' : `${bigScore} 分`;
+  if ($('simCurScore')) {
+    const bits = [];
+    if (rec.aiScore != null) bits.push(`AI ${rec.aiScore} 分`);
+    if (rec.score != null && rec.aiScore != null && Number(rec.score) !== Number(rec.aiScore)) bits.push(`老师改 ${rec.score} 分`);
+    $('simCurScore').textContent = bits.join(' · ');
+  }
+  // 得分点红框：直接叠在原卷上，和核对页一致
+  const boxes = Array.isArray(rec.annotations) ? rec.annotations : [];
+  renderAnnotations(boxes, 'simAnnotationLayer');
+  if ($('simCurBoxes')) {
+    // 分数改过之后旧红框会作废：这里必须说清楚「为什么没有框」，
+    // 否则老师会以为红框一直没跟着分变（2026-11-29 02:28 的疑问就是这个）。
+    const clearedWhy = String(rec.annotationsClearedWhy || '');
+    $('simCurBoxes').textContent = boxes.length
+      ? `红框 ${boxes.length} 处`
+      : (rec.boxesNeedRedraw ? '红框待重画' : (clearedWhy ? '红框已作废' : '无红框'));
+    $('simCurBoxes').title = boxes.length
+      ? '得分点红框已画在原卷上'
+      : (rec.boxesNeedRedraw
+        ? '这份的分数是老师定的、和 AI 不一样：要等 AI 按这个分重新看过再画红框'
+        : (clearedWhy || '这份没有得分点红框（AI 当时没给出可定位的位置）'));
+  }
+  // 入选理由：为什么这份算同类
+  if ($('simCurWhy')) {
+    const item = ((similarData && similarData.items) || []).find(x => String(x.no) === String(no));
+    if (item) {
+      const pct = Math.round(Number(item.sim) * 100);
+      const hit = (item.hits || []).join('、');
+      if (item.sameOpinion) {
+        $('simCurWhy').textContent = `入选理由：这份已经写下同一条意见${hit ? `（「${hit}」）` : ''}，是按这条意见回评的直接对象`;
+      } else {
+        $('simCurWhy').textContent = `入选理由：相似度 ${pct}%${hit ? `，与种子卷共享「${hit}」` : '，理由措辞与种子卷相近'}`;
+      }
+      $('simCurWhy').hidden = false;
+    } else {
+      $('simCurWhy').textContent = '种子卷（老师补充意见就来自这份）';
+      $('simCurWhy').hidden = false;
+    }
+    // AI 复核结论贴在入选理由后面：判不了的要让老师一眼看到卡在哪
+    const cur = ((similarData && similarData.items) || []).find(x => String(x.no) === String(no));
+    if (cur && cur.recheckState === 'undecided') {
+      $('simCurWhy').textContent += ` · AI 判不了：${cur.recheckDoubt || '理由不足'}`;
+    } else if (cur && cur.recheckState === 'changed') {
+      $('simCurWhy').textContent += ` · AI 按判例复核改为 ${cur.recheckScore} 分`;
+      // 老师 2026-12-03 21:17：标注按哪条判例、改了哪个点、从几分改到几分——老师一眼看对不对
+      const jn = cur.judgmentNote;
+      if (jn) {
+        const pt = jn.point && jn.point.id ? `（${jn.point.id} ${jn.point.got}/${jn.point.max}）` : '';
+        $('simCurWhy').textContent += ` · 标注：${jn.by || '判例'} ${jn.from ?? '—'}→${jn.to ?? '—'} 分${pt}；${String(jn.why || '').slice(0, 40)}`;
+      }
+    } else if (cur && cur.recheckState === 'same') {
+      $('simCurWhy').textContent += ' · AI 复核认为原判正确';
+    }
+  }
+  if ($('simCurTag')) {
+    const st = String(rec.recheckState || '');
+    const cf = rec.recheckConflict;
+    // 老师把 AI 的复核分改回去了：这里必须两个分都摆出来，
+    // 否则老师看到的只是「老师定分」，看不出 AI 判错过、判例已经改了口径。
+    const tag = rec.boxesNeedRedraw
+      ? `老师定 ${rec.score} 分 · 待 AI 重看红框`
+      : cf && cf.score != null
+      ? `AI 判 ${cf.score} 分 → 老师定 ${rec.score} 分`
+      : st === 'undecided' ? 'AI 判不了' : st === 'changed' ? `AI 复核改 ${rec.recheckScore} 分`
+      : st === 'same' ? 'AI 复核：原判对'
+      : (rec.needsRecheck ? '待复核' : (rec.pendingReview ? '待回评' : (rec.allReviewed || rec.reviewedAt ? '已核对' : '')));
+    $('simCurTag').textContent = tag;
+    $('simCurTag').hidden = !tag;
+  }
+  if ($('simCurReason')) $('simCurReason').textContent = rec.reason || '（没有 AI 判断理由）';
+  if ($('simCurOpinion')) {
+    const op = String(rec.teacherComment || rec.feedbackComment || '').trim();
+    $('simCurOpinion').textContent = op ? '老师补充：' + op : '';
+    $('simCurOpinion').hidden = !op;
+  }
+  Array.from(document.querySelectorAll('#simList .sim-row')).forEach(row => {
+    row.classList.toggle('active', row.dataset.viewNo === String(no));
+  });
+  if ($('simImageInner')) $('simImageInner').scrollTop = 0;
+  // 翻卷按钮：翻到头的那一边直接灰掉，老师不会点了没反应还以为卡住
+  const nos = Array.isArray(simVisibleNos) ? simVisibleNos : [];
+  const at = nos.indexOf(String(no));
+  if ($('simPrev')) $('simPrev').disabled = at < 0 ? nos.length === 0 : at === 0;
+  if ($('simNext')) $('simNext').disabled = at < 0 ? nos.length === 0 : at >= nos.length - 1;
+}
+
+// 逐份翻卷：只在「当前筛出来的这批」里前后走，不跨到别的结论里去。
+// 翻到第 13 份以后列表默认只显示 12 条，先自动展开，否则高亮的行根本看不见。
+function simStep(dir) {
+  const nos = Array.isArray(simVisibleNos) ? simVisibleNos : [];
+  if (!nos.length) { toast('当前没有可翻的卷', true); return; }
+  let i = nos.indexOf(String(similarPreviewNo || ''));
+  if (i < 0) i = dir > 0 ? -1 : nos.length;
+  const j = Math.max(0, Math.min(nos.length - 1, i + dir));
+  if (j === i) return;
+  const needExpand = !simExpanded && j >= 12;
+  if (needExpand) { simExpanded = true; renderSimilar(); }
+  renderSimPreview(nos[j]);
+  const row = Array.from(document.querySelectorAll('#simList .sim-row'))
+    .find(r => r.dataset.viewNo === nos[j]);
+  Array.from(document.querySelectorAll('#simList .sim-row'))
+    .forEach(r => r.classList.toggle('active', r === row));
+  if (row && row.scrollIntoView) row.scrollIntoView({ block: 'nearest' });
+}
+
+function renderSimilar() {
+  if (!similarData) return;
+  const seed = similarData.seed || {};
+  const items = similarData.items || [];
+  if ($('simCount')) $('simCount').textContent = String(similarData.total || items.length);
+
+  // 分档：高 ≥45%，中 30~45%，低 <30%，点一下只看这一档
+  const maxSim = items.length ? Number(items[0].sim) : 0;
+  const counts = { high: 0, mid: 0, low: 0 };
+  items.forEach(it => { counts[simBandOf(Number(it.sim), maxSim)]++; });
+  if ($('simChips')) {
+    const chip = (key, label, n) => `<button class="sim-chip${simBand === key ? ' active' : ''}" data-band="${key}">${label} <b>${n}</b></button>`;
+    $('simChips').innerHTML = chip('all', '全部', items.length) + chip('high', '高', counts.high) + chip('mid', '中', counts.mid) + chip('low', '低', counts.low);
+  }
+  if ($('simCriteria')) $('simCriteria').textContent = similarData.criteria || '';
+
+  // 该得分点的分布：老师先知道这一批有多杂，才不会把「本来就 0 分」的卷白送复核
+  if ($('simPointStat')) {
+    const rc0 = similarData.recheck || {};
+    const d = similarData.doubt || {};
+    const bits = [];
+    if (d.resolved) {
+      bits.push(`这句意见说的是 <b>${esc(d.text || d.ids.join('、'))}</b>`);
+      if (rc0.pointFull) bits.push(`该点已有分 ${rc0.pointFull} 份`);
+      if (rc0.pointZero) bits.push(`该点本来就 0 分 ${rc0.pointZero} 份<b class="sim-zero">（不送复核）</b>`);
+      if (rc0.pointUnknown) bits.push(`未记录 ${rc0.pointUnknown} 份`);
+    } else {
+      bits.push('这批还没记录结构化得分点，分不清这个点有没有分 —— 所以一份都没筛，全部照旧送复核');
+    }
+    $('simPointStat').innerHTML = bits.join(' · ');
+    $('simPointStat').hidden = false;
+  }
+  // 有「本来就 0 分」的卷才露出那个开关，没得选就不占地方
+  if ($('simIncludeZeroWrap')) $('simIncludeZeroWrap').hidden = !(similarData.recheck && similarData.recheck.pointZero);
+
+  // AI 复核：抽检的真正用途——AI 先按判例过一遍，判不了的才留给老师
+  renderSimRecheck(items);
+
+  // 问题类别收进折叠块，只有一类时不占地方
+  const groups = similarData.groups || [];
+  if ($('simGroupsWrap')) $('simGroupsWrap').hidden = !groups.length;
+  if ($('simGroupSummary')) {
+    $('simGroupSummary').textContent = groups.length
+      ? `· ${groups.length} 类 · 共 ${groups.reduce((a, g) => a + g.count, 0)} 份`
+      : '· 暂无';
+  }
+  if ($('simGroups')) {
+    $('simGroups').innerHTML = groups.length
+      ? groups.map((g, i) => `<div class="similar-group${g.ownNos.includes(seed.no) ? ' active' : ''}" data-g="${i}" title="${esc(g.comment)}">
+          <div><span class="sg-num">${g.count} 份</span>${g.source === 'classify-agent' ? '<span class="sg-agent">看图</span>' : ''}${esc(String(g.comment).slice(0, 28))}${String(g.comment).length > 28 ? '…' : ''}</div>
+          <div class="sg-text">${g.source === 'classify-agent' ? '子代理归类' : '已注明'} ${g.ownNos.length} 份 · 同类 ${g.matchNos.length} 份</div>
+        </div>`).join('')
+      : '<div class="pmeta">还没有老师写过补充意见。</div>';
+  }
+
+  // 候选列表：一行一份，默认只列 12 条，其余点「显示全部」
+  let list = simBand === 'all' ? items : items.filter(it => simBandOf(Number(it.sim), maxSim) === simBand);
+  if (simRecheckFilter) list = list.filter(it => (it.recheckState || '') === simRecheckFilter);
+  const limit = simExpanded ? list.length : 12;
+  const shown = list.slice(0, limit);
+  simVisibleNos = list.map(it => it.no);
+  if ($('simList')) {
+    $('simList').innerHTML = shown.length
+      ? shown.map(it => {
+        const tag = recheckTag(it);
+        const fromAgent = it.source === 'classify-agent';
+        const why = fromAgent ? String((it.hits && it.hits[0]) || '同一根因') : '';
+        const rowTitle = fromAgent
+          ? `${it.no}（子代理看图归类：${why}）`
+          : `${it.no}（相似度 ${Math.round(Number(it.sim) * 100)}%）`;
+        return `<div class="sim-row${similarPreviewNo === it.no ? ' active' : ''}" data-view-no="${esc(it.no)}" title="${esc(rowTitle)}">
+          <input type="checkbox" class="sim-pick" data-no="${esc(it.no)}"${similarSelected.has(it.no) ? ' checked' : ''}>
+          <span class="sim-row-no">${esc(simShortNo(it.no))}</span>
+          ${tag}
+          <span class="sim-row-sim">${fromAgent ? '看图' : Math.round(Number(it.sim) * 100) + '%'}</span>
+        </div>`;
+      }).join('')
+      : '<div class="pmeta">这一档没有卷，换个档看看。</div>';
+  }
+  if ($('simMore')) {
+    $('simMore').hidden = list.length <= 12;
+    $('simMore').textContent = simExpanded ? '收起' : `显示全部 ${list.length} 份`;
+  }
+  updateSimilarCount();
+}
+
+// 标为待复核：只写标记，不改任何分数
+async function markSimilarFeedbacks() {
+  const nos = Array.from(similarSelected);
+  if (!nos.length) { toast('先勾选要标记的卷', true); return; }
+  const seed = (similarData && similarData.seed) || {};
+  const comment = String(seed.opinion || seed.text || '').slice(0, 300) || '同类卷：按这条意见复核';
+  const r = await window.api.sessionFeedbackMark({ nos, comment, from: seed.no || '' });
+  if (!r || !r.ok) { toast((r && r.error) || '标记失败', true); return; }
+  toast(`已把 ${r.count} 份标为待复核，可在「辅助批阅模式」逐份看原卷`);
+  await refreshSession();
+  await openSimilar(seed.no || '');
+}
+
+// 批量改分：每份先改网站回评，成功后才落本地（可撤销），失败的单独列出
+async function applySimilarScore() {
+  const raw = $('simScore') ? $('simScore').value : '';
+  if (String(raw).trim() === '') { toast('先填一个统一分数', true); return; }
+  const score = Number(raw);
+  if (!Number.isFinite(score)) { toast('分数不是有效数字', true); return; }
+  const nos = Array.from(similarSelected);
+  if (!nos.length) { toast('先勾选要改分的卷', true); return; }
+  const finalScore = clampMaxScore(roundStep(score, cfg.scoreStep));
+  // 这一步会真的改网站回评，必须两次点击确认
+  if (Date.now() - similarArmed.at > 6000) {
+    similarArmed = { at: Date.now() };
+    const b = $('simApply');
+    if (b) { b.textContent = `确认改 ${nos.length} 份为 ${finalScore} 分`; b.classList.add('danger'); }
+    toast(`将把 ${nos.length} 份改成 ${finalScore} 分并同步网站回评，确认请再点一次`);
+    setTimeout(() => {
+      if (similarArmed.at && Date.now() - similarArmed.at >= 6000) {
+        similarArmed = { at: 0 };
+        const bt = $('simApply');
+        if (bt) { bt.textContent = '改成这个分并同步回评'; bt.classList.remove('danger'); }
+      }
+    }, 6200);
+    return;
+  }
+  similarArmed = { at: 0 };
+  const btn = $('simApply');
+  if (btn) { btn.disabled = true; btn.textContent = '同步中…'; btn.classList.remove('danger'); }
+  const okNos = [], failed = [];
+  try {
+    for (let i = 0; i < nos.length; i++) {
+      const no = nos[i];
+      const rec = ((currentSession && currentSession.records) || []).find(r => String(r.no) === String(no)) || {};
+      if (btn) btn.textContent = `同步中… ${i + 1}/${nos.length}`;
+      if ($('simTip')) $('simTip').textContent = `正在把 ${no} 改成 ${finalScore} 分并同步网站回评（${i + 1}/${nos.length}）…`;
+      let siteOk = false, siteErr = '';
+      try {
+        const rr = await siteReviewRescore(no, finalScore, rec);
+        siteOk = !!(rr && rr.ok);
+        siteErr = (rr && rr.error) || '';
+      } catch (e) { siteErr = (e && e.message) || String(e); }
+      // 网站没改成功就不动本地，避免两边分数不一致
+      if (!siteOk) { failed.push(`${no}（网站：${siteErr || '未知错误'}）`); continue; }
+      const wr = await window.api.sessionReviewScore({
+        no, score: finalScore,
+        reason: '同类卷统一改分',
+        teacherComment: rec.teacherComment || '',
+        annotations: rec.annotations || []
+      });
+      if (wr && wr.ok) okNos.push(no); else failed.push(`${no}（本地写回失败）`);
+      await sleep(600);
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '改成这个分并同步回评'; }
+  }
+  await refreshSession();
+  const seedNo = similarData && similarData.seed ? similarData.seed.no : '';
+  await openSimilar(seedNo);
+  if ($('simTip')) {
+    $('simTip').textContent = failed.length
+      ? `成功 ${okNos.length} 份；失败 ${failed.length} 份：${failed.join('；')}`
+      : `已把 ${okNos.length} 份改成 ${finalScore} 分，并同步到网站回评`;
+  }
+  toast(failed.length
+    ? `改好 ${okNos.length} 份，${failed.length} 份没改成（原因见右侧说明）`
+    : `已把 ${okNos.length} 份改成 ${finalScore} 分并同步回评`, !!failed.length);
+}
+
+// 批改中每份都会走 refreshSession→这里整表重建，滚动位置/缩略图/老师正在填的输入全部重置，
+// 页面看起来就是「一直在闪」。只有难卷数据真的变了才重建；重建前后保住老师已填的分数和依据。
+let _pendingReviewsSig = null;
+function renderPendingReviews(force) {
+  const body = $('reviewPendingBody');
+  const panel = $('reviewPanel');
+  if (!body || !panel) return;
+  const rows = ((currentSession && currentSession.records) || []).filter(r => {
+    const isHard = !(r.tailPred || r.tailConfirm) && (!!r.hard || r.offlineState === 'undecided' || !!r.offlineDoubt
+      || r.recheckState === 'undecided');
+    return isHard && (r.pendingReview || r.recheckState === 'undecided'
+      || (r.score == null && r.offlineState === 'undecided'));
+  });
+  // 指纹不含 teacherComment / 教师分输入：老师正在填的字不能成为「数据变了」的触发条件
+  const sig = String((currentSession && currentSession.id) || '') + '#'
+    + rows.map(r => [r.no, r.aiScore, r.hardOpinion, r.hardOpinionPossibleScore, r.feedbackComment,
+      r.offlineDoubt, r.reason, r.recheckDoubt, r.imageFile, r.imageStamp].join('~')).join('||');
+  if (!force && sig === _pendingReviewsSig) return;
+  _pendingReviewsSig = sig;
+  const saved = {};
+  body.querySelectorAll('input.teacher-score, input.pending-note').forEach(el => {
+    if (el.value) saved[String(el.dataset.no) + '|' + el.className] = el.value;
+  });
+  renderPendingReviewsInner();
+  body.querySelectorAll('input.teacher-score, input.pending-note').forEach(el => {
+    const k = String(el.dataset.no) + '|' + el.className;
+    if (saved[k] != null) el.value = saved[k];
+  });
+}
+
+// 老师 2026-12-02 12:15：难卷列表/核对答卷都分页，5 份一页；换页跳回表头（同历史记录）。
+const REVIEW_PAGE_SIZE = 5;
+let reviewPage = 1;
+let checkPage = 1;
+function bindSimplePager(pagerId, prevId, nextId, infoId, total, size, page, onPage) {
+  const pager = $(pagerId), prev = $(prevId), next = $(nextId), info = $(infoId);
+  if (!pager) return;
+  const pages = Math.max(1, Math.ceil(total / size));
+  const p = Math.min(Math.max(1, page), pages);
+  pager.hidden = total <= size;
+  if (info) info.textContent = `第 ${p} / ${pages} 页 · 每页 ${size} 份 · 共 ${total} 份`;
+  if (prev) { prev.disabled = p <= 1; prev.onclick = () => { onPage(p - 1); }; }
+  if (next) { next.disabled = p >= pages; next.onclick = () => { onPage(p + 1); }; }
+  return p;
+}
+function jumpToTableHead(tableId) {
+  const t = $(tableId);
+  if (!t) return;
+  try { t.scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch (e) { t.scrollIntoView(); }
+}
+
+function renderPendingReviewsInner() {
+  const panel = $('reviewPanel');
+  const body = $('reviewPendingBody');
+  if (!panel || !body) return;
+  const rows = ((currentSession && currentSession.records) || []).filter(r => {
+    // 这里是「AI 判不了、等老师定分」的难卷，不是尾卷确认/已交卷的回收站。
+    // 尾卷带 tailConfirm，只是等老师看原卷后点确认；AI 能判、也有分，不该混进来。
+    const isHard = !(r.tailPred || r.tailConfirm) && (!!r.hard || r.offlineState === 'undecided' || !!r.offlineDoubt
+      || r.recheckState === 'undecided');
+    const needTeacher = r.pendingReview || r.recheckState === 'undecided'
+      || (r.score == null && r.offlineState === 'undecided');
+    return isHard && needTeacher;
+  });
+  panel.hidden = rows.length === 0;
+  if (!rows.length) {
+    body.innerHTML = '<tr><td colspan="5" class="empty">暂无难卷</td></tr>';
+    const pg = $('reviewPager'); if (pg) pg.hidden = true;
+    return;
+  }
+  // 分页器必须用自己独立的按钮 id：以前这里传的是 reviewPrev/reviewNext，
+  // 和核对页「上一份/下一份」重名（HTML id 不唯一），bindSimplePager 会把核对页按钮的
+  // onclick 覆盖成翻页、并设成 disabled，导致辅助批阅模式点「下一份」没反应。
+  reviewPage = bindSimplePager('reviewPager', 'reviewPagePrev', 'reviewPageNext', 'reviewPageInfo',
+    rows.length, REVIEW_PAGE_SIZE, reviewPage, (p) => { reviewPage = p; renderPendingReviews(); jumpToTableHead('reviewTable'); }) || 1;
+  const pageRows = rows.slice((reviewPage - 1) * REVIEW_PAGE_SIZE, reviewPage * REVIEW_PAGE_SIZE);
+  body.innerHTML = pageRows.map(r => {
+    const no = esc(r.no);
+    // 列结构与「待核对答卷」一致：原卷(含卷号小字) / AI 意见 / AI 分 / 教师分 / 操作
+    const thumb = (r.image || r.imageFile)
+      ? `<img class="paper-thumb${r.image ? '' : ' lazy-image'}" src="${esc(r.image || '')}" data-no="${no}" alt="原卷缩略图" title="点击查看原卷大图" data-act="review-view">`
+      : '<span class="paper-none">无原图</span>';
+    const fb = r.feedbackComment ? `<div class="pending-reason">教师意见：${esc(r.feedbackComment)}</div>` : '';
+    // 老师不要的是「生成 AI 意见」按钮，不是意见本身：已经生成的意见照常在列表显示，
+    // 只是不再放按钮让老师重复生成。没有意见时才显示「AI 判不了」的原因。
+    const opinion = String(r.hardOpinion || '').trim();
+    const aiText = opinion
+      ? `AI 辅助意见：${esc(opinion)}${r.hardOpinionPossibleScore != null ? `（倾向 ${esc(r.hardOpinionPossibleScore)} 分）` : ''}`
+      : `AI 判不了：${esc(r.offlineDoubt || r.reason || r.recheckDoubt || '看不清或超出评分标准')}`;
+    // 判断依据只放老师自己为这份填过的话。别把「教师意见」那一行也塞进输入框：
+    // 上面已经单独显示，塞进来就像提交完没清空，还会在提交时被当成新写的依据再写一遍。
+    const noteVal = String(r.teacherComment || '');
+    return `<tr>
+      <td>${thumb}<div class="paper-no">#${no}</div></td>
+      <td><div class="pending-reason">${aiText}</div><div class="pending-reason">暂交 0 分 · 等待教师定分回评</div>${fb}
+        <input class="pending-note" data-no="${no}" type="text" value="${esc(noteVal)}" placeholder="判断依据（可留空；填了会作为后续同类卷的判例）"></td>
+      <td>${r.aiScore == null ? '难卷' : esc(r.aiScore)}</td>
+      <td><input class="teacher-score" data-no="${no}" type="number" step="${esc(cfg.scoreStep || 0.5)}" min="0" max="${esc(cfg.maxScore || '')}" placeholder="教师分"></td>
+      <td class="row-actions"><button class="btn tiny primary" data-act="review-submit" data-no="${no}">教师定分回评</button></td>
+    </tr>`;
+  }).join('');
+}
+
+// ---------- 尾卷暂停期：三类卷的固定入口 ----------
+// 老师 2026-12-03 08:20 定：
+//   「到尾卷暂停，主按钮应该是变成核对卷的入口，然后难卷的入口，最后是尾卷的入口。
+//     如果在核对页则这三种卷自己跳转，如果改完了某一种卷中途退出核对页，则变成当时对应的按钮。」
+// 也就是尾卷暂停期**不再**按「先闸门后待办」那套通用顺序，而是固定这三类：
+//   ① 核对卷（抽检池，攒着看的那些）→ ② 难卷（AI 判不了、等老师定分）→ ③ 尾卷（一卷一阅）
+// 哪一类清空就自动轮到下一类；老师中途退出核对页，主按钮就显示当时该做的那一类。
+
+// 「难卷」这个数字只算「还要老师定分」的份数：v.hardTodo 由主进程给（hard 标记且未定分），
+// 老数据没有这个字段时退回 v.hard。老师定完分的卷 hard 标记不清，用总数会一直挂着旧数字
+// （2026-12-03 08:52 老师截图问「难卷怎么没有先改完」——那 4 份其实早就定分并交上去了）。
+function hardTodoOf(v) {
+  const o = v || {};
+  // 唯一口径：直接数当前会话里「还要老师定分」的卷，不看快照里带过来的 hard/hardTodo。
+  // 以前先读快照字段、读不到再退回 hard 总数，两条来源不一致时数字就来回跳
+  // （2026-12-03 09:13 老师截图：难卷 4 一直闪）。
+  const recs = (currentSession && currentSession.records) || [];
+  if (recs.length) {
+    // F341：静态模式难卷=子代理判不出来的（hard-review/undecided，无教师分），不靠 r.hard 标记
+    // （静态子代理写 decidable=false 不设 r.hard→旧口径数不到、界面显示0、实际17份待判）。
+    return recs.filter(r => r && r.recheckState !== 'teacher'
+      && (r.offlineState === 'hard-review' || r.offlineState === 'undecided'
+        || (r.hard && (r.recheckState === 'undecided' || r.score == null)))).length;
+  }
+  return Number(o.hardTodo != null ? o.hardTodo : (o.hard || 0)) || 0;
+}
+
+// 尾卷点判据（唯一口径）：网站已阅 或 本地已过卷，任一到达留尾点，就算进了尾卷期。
+// 为什么要取两者的较大值（2026-12-03 08:06 查出来的死结）：
+//   离线过卷到 feedLimit 就停，但难卷判不了（交不了 0 分占位）和待录没交的卷会一直挂在本地，
+//   网站已阅就永久停在 949（1000−12−33−6），判据是 siteDone>=987 → 永远进不了尾卷，
+//   主按钮一直「继续批改」，点了也没卷可过，主循环空转。
+//   passed 是「已经过卷进流水线」的份数，它到 feedLimit 就说明该过的卷过完了，
+//   这时候就该开始尾卷，不能再等网站那个数。
+function tailPointReached(v) {
+  const o = v || currentView || {};
+  if (!offlineOn()) return false;
+  const totalN = Number(o.total || 0);
+  if (totalN <= 0) return false;
+  const keep = offlineKeepTail();
+  // F223（老师 2026-12-09 14:54 定·统一两套口径）：到没到尾卷期 = 任务量 − 已阅量 ≤ 留尾数，
+  // 即 siteDone >= total − keep。和 main.js 的 firstPassDone（F221）完全同一个判据、同一个数据源。
+  // 旧版用本地 done 且多减1（done>=total-keep-1），和阶段判断的 siteDone 口径并存会在边界打架。
+  // 已阅量跟随网站（老师定的权威源）；难卷/未交的保护由 stage 的 tailUnfinished 负责，不在这里堆。
+  const siteDoneN = Number(o.siteDone != null ? o.siteDone : 0);
+  return siteDoneN >= totalN - keep;
+}
+
+// 是否已经进入尾卷暂停期：到留尾点（或已在尾卷模式）。
+function atTailPause() {
+  const v = currentView || {};
+  // 已经在尾卷闸门里：一定是尾卷暂停期，跟模式无关。
+  if (v.gate && v.gate.type === 'tail') return true;
+  // 只有离线并行批改才有「留尾那几份」这个概念（普通模式是一份一份顺着判的）。
+  if (!offlineOn()) return false;
+  if (offlineTailMode) return true;
+  return tailPointReached(v);
+}
+
+// 尾卷还剩几份没交到网站：按「网站还差多少份没阅」算（尾卷每确认一份才交一份，这个数会往下走），
+// 再和「AI 判好但没提交」的份数取大，防止网站已阅量同步滞后时显示成 0。
+function tailLeftTotal() {
+  const v = currentView || {};
+  const totalN = Number(v.total || 0);
+  const recs = (currentSession && currentSession.records) || [];
+  // 老师 2026-12-03 15:11：尾卷全交完后主按钮还显示「判 12 份尾卷」、卡在等换卷。
+  // 根因：siteDone/passed 是**滞后的界面快照**（实测 done=100 时它们还是 88），
+  // 用它算 bySite=100-88=12，于是永远剩 12 份、二评不触发。
+  // 改：尾卷剩余只信会话记录这个权威来源——tailConfirm 的卷，交了就不算剩。
+  const tailRecs = recs.filter(r => r && !!(r.tailPred || r.tailConfirm));
+  // F203：只数「有教师分的未交卷」——#2/#3 这类抓卷假记录 score=null、根本没判，
+  // 旧口径把它们算成"已确认待交"→ 老师已交2份却还显示"交3份"（老师截图）。
+  const judgedUnsent = tailRecs.filter(r =>
+    r.score != null && r.siteSubmitState !== 'submitted' && !r.siteSubmitted).length;
+  if (tailRecs.length) {
+    // F211（老师「数据不统一」截图：主按钮剩11、待批改9、待确认9份尾卷）：
+    // 旧口径 = 固定keepTail(11) − 已交，和真实的 total−done(9) 对不上。
+    // 改：尾卷剩余 = 真实没批改的份数(total−done)，和待批改/进度口径统一。
+    // 网站已阅含占位/别人批的，done才是录了真分的——剩多少没判就看 total−done。
+    const realLeft = Math.max(0, totalN - Number(v.done || 0));
+    return Math.max(realLeft, judgedUnsent);
+  }
+  // 还没有任何尾卷落库：老师 2026-12-04 00:24 修——尾卷是软件主动留的 keepTail 份，
+  // 数量固定，不能用 total - siteDone 估。假站过完 100 份时 siteDone=100 会把
+  // "网站过了但本地没判的卷"错算成尾卷（实测 tailLeft 变 3、按钮乱跳）。
+  // 只有真的到了留尾点（passed 达到 total-keepTail）才算还有 keepTail 份尾卷要判。
+  const siteDoneN = Number(v.siteDone != null ? v.siteDone : 0);
+  const passedN = Number(v.passed != null ? v.passed : 0);
+  const keep = offlineKeepTail();
+  // 老师 2026-12-04 08:22「无论什么情况都不应该卡死」：
+  // 网站已发完（siteDone>=total）但本地落库没跟上（passed<total）时，
+  // 那些"网站过了、本地没处理"的卷必须当尾卷接管，否则 tailLeft=0 →
+  // 主循环 feedDone 时直接 return finish、又不真收工 → 空转卡死（轮次9实测 siteDone=98/passed=52）。
+  if (totalN > 0 && siteDoneN >= totalN && passedN < totalN) {
+    return Math.max(0, totalN - passedN);
+  }
+  if (!atTailPause()) {
+    // 还没到留尾点、网站还有卷：不算尾卷（前面那批普通卷还在判）
+    return 0;
+  }
+  // 到留尾点、还没落库：尾卷固定 keepTail 份
+  return keep;
+}
+
+// 尾卷暂停期的下一类卷：① 核对卷 → ② 难卷 → ③ 尾卷。没有可做的就返回 null。
+// 核对页里「这一类改完了」和主按钮「现在该点哪个」共用这一个判断，两处口径不会走偏。
+function tailQueueAction() {
+  const v = currentView || {};
+  // F129（2026-12-07 23:17）：尾卷期 gate 变 tail，pendingAudit 只在 gate.blocking===false 才算 → 恒为 0，
+  // 35 份未核抽检卷从入口消失。改读 auditPool（buildView 从 records.auditSampled 重建的未核卷号）。
+  const auditNos = (v.auditPool || []);
+  const auditLeft = auditNos.length || Number(v.pendingAudit || 0)
+    || (v.gate && v.gate.blocking === false ? Number(v.pending || 0) : 0);
+  if (auditLeft > 0) return { kind: 'review', n: auditLeft, audit: true, auditNos };
+  const hardLeft = Number(v.pendingJudgement || 0);
+  if (hardLeft > 0) return { kind: 'judge', n: hardLeft };
+  const tailGateLeft = (v.gate && v.gate.type === 'tail') ? ((v.gate.unresolved || []).length) : 0;
+  // 已经有判好、等着老师逐份放行的尾卷：这才是「核对尾卷」的入口。
+  const recs = (currentSession && currentSession.records) || [];
+  // F209：只数「有教师分」的待交卷——score=null 的抓卷假记录不算"已确认尾卷"
+  // （老师没给分却显示"交2份已确认"就是这里漏了 score 过滤，和 tailLeftTotal 口径要一致）。
+  const judgedUnsent = recs.filter(r => !!(r.tailPred || r.tailConfirm)
+    && r.score != null
+    && r.siteSubmitState !== 'submitted' && !r.siteSubmitted).length;
+  const tailLeft = tailLeftTotal();
+  // 核对入口上的份数只算「现在真能核的」（闸门里未放行的 + 判好没交的），
+  // 不要把还没判的那几份也算进来——按钮写「核对 12 份」点进去只有 1 份，老师会以为丢卷。
+  // 还没判的部分由第三类「判 N 份尾卷」自己报数。
+  if (tailGateLeft > 0) return { kind: 'review', n: tailGateLeft, tail: true, tailRest: tailLeft };
+  // 判好了、老师也放行了，但那一份还没真正交到网站（回评/提交失败、或上一轮被别的闸门打断）：
+  // 这时候没有闸门，进核对页只会是空列表，得交给主循环先把这一份交掉，再判下一份。
+  if (judgedUnsent > 0) return { kind: 'grade', n: judgedUnsent, tailRun: true, tailSubmit: true };
+  // 尾卷还没判出来（网站留的那几份 AI 还没看）：第三类入口是「去判」，不是「去核」——
+  // 判好的第一份会自动开一张单人闸门，那时候按钮才变成「核对 N 份尾卷」。
+  if (tailLeft > 0) return { kind: 'grade', n: tailLeft, tailRun: true };
+  return null;
+}
+
+// 老师 2026-12-03 16:32：批改全部完成（含尾卷全交）后，日常同类卷复核是后台活，
+// 不该占主按钮显示「复核 57 份」+ 横幅「先复核同类卷，再继续」——那会让老师以为没批完。
+// 二评（recheck-request.json 存在）才是收尾该做的，日常复核只留在「待处理」格子里。
+function allWorkDone(v) {
+  const o = v || currentView || {};
+  const totalN = Number(o.total || 0);
+  const doneN = Number(o.done || 0);
+  if (!totalN || doneN < totalN) return false;
+  // 尾卷必须全交（tailLeftTotal 已在 v282 改成按会话记录算，全交返回 0）
+  if (typeof tailLeftTotal === 'function' && tailLeftTotal() > 0) return false;
+  // 还有老师要处理的难卷/待核对也不算完成
+  if (Number(o.hard || 0) > 0 || Number(o.pending || 0) > 0) return false;
+  // 老师 2026-12-04 15:25 轮次16实测：尾卷交完后这里就 true → 按钮"请新建任务"，
+  // 但二评批次25份摆在那一件没做。后端 sessionFinish 有 guard（phase='done' 只在
+  // 二评三评全完成后设置），前端这里必须同口径：有二评批次且后端没真收工 → 不算完成。
+  // F289（200份全时序实测）：二评4路全"维持原判"时没有三评、后端收工逻辑不触发→phase停在running、
+  // 按钮卡在"二评完成"点下去提示"没有待判的卷"、老师以为卡死。二评已判满(__secondComplete)+无待定 → 算完成。
+  if (o.secondRecheck && o.phase !== 'done' && !window.__secondComplete) return false;
+  return true;
+}
+
+// ---------- 主按钮：一个按钮走完全流程 ----------
+// 老师只看按钮上写着什么就点：核对 → 判 → 复核 → 同步 → 继续批改。
+// 顺序不是随便排的：闸门必须先过（口径没确认就往下批会错一片）；
+// 判不了的要老师给分（那是唯一没人能替的一步）；复核要在同步之前（复核会改分）；
+// 同步要在继续批改之前（否则老师以为页面上是最终分）。
+// 例外是尾卷暂停期：那一段固定走 tailQueueAction()（核对卷 → 难卷 → 尾卷）。
+function nextAction() {
+  const v = currentView || {};
+  // F283（1期 collectFirst）：收集模式到留尾点后不进尾卷、不收工——按钮显示「收集完成·待派8路」并待命。
+  // 判据：collectFirst开 + 会话已到留尾点（done/siteDone>=total-keepTail）。此时2期还没接手。
+  if (collectFirstOn() && !v.archived && v.phase !== 'done') {
+    // F309：cap 和 siteDone 都扣外部卷基线——外部3份不占留尾、也不提前判"收集完成"
+    const extBase = Math.max(0, Number((cfg && cfg.siteExternalRead) || 0));
+    const cap = Math.max(0, (Number(v.total) || 0) - offlineKeepTail() - extBase);
+    // F325：收集完成只认**本地实际收集数 passed**——siteDone(网站已阅)含外部卷/别人批的，
+    // 旧任务没记外部基线时 siteDone 会虚高到cap(截图883)→误判"收集完成"、实际才收200。
+    // 收集期本来就是"本地下载了多少"，passed 是唯一可靠口径。
+    const reached = cap > 0 && (Number(v.passed) || 0) >= cap;
+    if (reached) return { kind: 'collected', n: cap };
+    // F312（老师「还没派子代理怎么开始批改了」）：收集期未到留尾点时，主按钮必须是"收集中"态，
+    // 不能掉到下面的普通判据变成「开始/继续批改」——收集期只过卷下载、没派子代理、不判分。
+    return { kind: 'collect-feeding', n: cap, done: Number(v.passed) || 0 };
+  }
+  // F284（2期 判满先待命）：dispatched 阶段8路判满（done 达到收集上限）→ 按钮显示"待命切尾卷"，
+  // 老师手动点一下才关收集模式、进尾卷（老师定的"判满先待命"，不自动切）。
+  // F309：2期判满目标=1期实际收集数(total-keepTail-外部基线)，外部卷没被收集、不会判，
+  // 不扣基线会永远差外部那几份判不满、卡在"8路判分中"。
+  const extBaseAction = Math.max(0, Number((cfg && cfg.siteExternalRead) || 0));
+  if (collectReady() && !v.archived && v.phase !== 'done') {
+    const cap = Math.max(0, (Number(v.total) || 0) - offlineKeepTail() - extBaseAction);
+    return { kind: 'collect-ready', n: cap };
+  }
+  if (collectDispatched() && !v.archived && v.phase !== 'done') {
+    const cap = Math.max(0, (Number(v.total) || 0) - offlineKeepTail() - extBaseAction);
+    const dn = Number(v.done) || 0;
+    if (cap > 0 && dn >= cap) return { kind: 'collect-ready', n: cap };
+    // F343（老师17:48「任务结束/无尾卷时直接进回评核对、避免卡住」）：网站已全判完
+    // (siteDone>=total)时，即使本地done没判满cap(877/883)，也**不能再显示"8路判分中"**——
+    // 那样主按钮卡在collect-running、后面siteAllWithGap核对/判难卷入口永远走不到，老师进不了核对页。
+    // 落到下面的 siteAllWithGap → reconcile（核对回评表补分+判17份难卷）。
+    const sdNow = Number(v.siteDone) || 0, ttNow = Number(v.total) || 0;
+    const siteFinished = ttNow > 0 && sdNow >= ttNow;
+    if (cap > 0 && dn >= cap && !siteFinished) return { kind: 'collect-ready', n: cap };
+    if (cap > 0 && !siteFinished) return { kind: 'collect-running', n: cap, done: dn };
+    // siteFinished=true：不return，继续往下走到核对/难卷入口。
+  }
+  // F249（老师 19:22 审查「不符合时期的闸」）：一评判完（done>=total、未归档、非done）后
+  // 就是「表单期」——下面那些 gate/抽检/难卷/定分闸都是判卷期的，若还有残留值不该再挡
+  // 回评表单入口。把判完判断提到所有判卷期闸门之前（尾卷暂停期仍优先：那是判卷尾巴）。
+  const totalN = Number(v.total || 0);
+  const doneN = Number(v.done || 0);
+  const siteDoneN = Number(v.siteDone || 0);
+  const doneAll = totalN > 0 && doneN >= totalN;
+  // F264（老师 23:50「已阅要以网站最优先」+「走回评比对补分」）：
+  // 网站已阅已到总份数（如826/826），但本地因0分占位只算了743——这83份缺口正是回评表要补的。
+  // 这种情况直接进"核对回评表"，不被尾卷暂停/尾卷直判抢走（那两条是逐份看原卷，不是补占位）。
+  const siteAllWithGap = totalN > 0 && siteDoneN >= totalN && doneN < totalN;
+  if ((doneAll || siteAllWithGap) && !v.archived && v.phase !== 'done') {
+    // F289：二评已判满且没有待定卷 → 别再进 reconcile（核对回评表）——那会点进去
+    // "没有待判的卷"卡住老师。让流程落到 done/归档，按钮显示"全部完成"。
+    if (window.__secondComplete && !siteAllWithGap) {
+      // 有难卷/待定卷才仍需进核对页逐份定分；否则算全部完成
+      const pending2 = Number(v.hard || 0) + Number(v.pending || 0) + Number(v.recheckTodo || 0);
+      if (!pending2) return { kind: 'done', n: 0 };
+    }
+    if (!siteAllWithGap && atTailPause()) { const tailAct = tailQueueAction(); if (tailAct) return tailAct; }
+    return { kind: 'reconcile', n: 0 };
+  }
+  // 尾卷暂停期：固定「核对卷 → 难卷 → 尾卷」，先于通用闸门/待办顺序。
+  // 这一段网站已经不再给新卷了，老师要过的就是这三类，不用再看同步/复核那套优先级。
+  // 注意这里**不受 skipTestTodo 影响**：测试版以前把难卷整个藏掉，
+  // 到尾卷就只剩「继续批改」，老师根本找不到定分入口（2026-12-03 08:06 问的就是这个）。
+  // F128（2026-12-07 23:10，老师定「主按钮显示顺序也要是核对→难卷→尾卷」）：
+  // 这一段必须放在 gradeSessionDown 之前。F102 加 gradeSessionDown 时尾卷还靠会话判卷，
+  // F119 改成一评收工、会话靠点核对按钮唤醒后，尾卷期会话心跳本就是停的 → gradeSessionDown
+  // 恒为真 → 主按钮永远显示「复制指令（唤醒）」、盖掉三类顺序；openNextTailQueue 拿到
+  // agentdown 也不跳。唤醒入口在尾卷期三类按钮统一处理（mainAction F131 块 batch3MarkStart+wakeWb），
+  // 所以这里让三类优先不会丢唤醒，反而才是老师要的顺序。
+  if (atTailPause() && !v.archived && v.phase !== 'done') {
+    const tailAct = tailQueueAction();
+    if (tailAct) return tailAct;
+  }
+  // 评分会话掉线且缓冲顶满（非尾卷）：任何「继续批改」都点不动。
+  if (gradeSessionDown) return { kind: 'agentdown', ...gradeSessionDown };
+  // 老师 2026-11-30：演练测试里抽检卷/难卷不算进测试，不能拿它们把主按钮占住。
+  // 正式版完全不变，继续按闸门处理。
+  const skipTestTodo = !!v.testMode;
+  // 只有拦截闸门抢主按钮；抽检池是攒着的，不占主按钮。
+  // 测试版只跳过「难卷闸门」（难卷不算进测试），尾卷的一卷一阅仍照常要老师确认。
+  const gate = v.gate || {};
+  const skipThisGate = skipTestTodo && gate.type === 'hard';
+  const gateLeft = (!skipThisGate && gateBlocking()) ? ((gate.unresolved || []).length) : 0;
+  if (gateLeft) return { kind: 'review', n: gateLeft, tail: gate.type === 'tail' };
+  // 老师 2026-12-02 09:04：收尾阶段只剩抽检待核对卷时，主按钮直接进核对页。
+  // 以前的串行优先级会让 recheck/blocker 抢在核对前面，老师明明只想核卷却被叫去复核。
+  // 现在核对优先：核对页是老师的活，复核/同类卷交给子代理并行做（见 mainAction）。
+  const checkLeft = Number(v.pending || 0);
+  const allGraded = Number(v.todo || 0) <= Number(v.hard || 0) || Number(v.offline && v.offline.graded) === 0;
+  if (checkLeft > 0 && allGraded) return { kind: 'review', n: checkLeft };
+  // 离线判分这一轮收尾时，把「难卷 + 新意见」合成主按钮的待办入口。
+  // 以前它们只出现在底部 toast 里，老师找不到入口；主按钮还写着「继续批改」，
+  // 一点又被 tail blocker 弹回来，像卡住一样。
+  const off = v.offline || {};
+  const offlineIdle = !off.enabled || ((Number(off.wait) || 0) + (Number(off.sent) || 0) + (Number(off.graded) || 0) === 0);
+  if (offlineIdle) {
+    const hardN = skipTestTodo ? 0 : Number(v.pendingJudgeBlocking || 0);
+    const fbN = skipTestTodo ? 0 : Number(v.feedbackPending || 0);
+    if (hardN + fbN > 0) return { kind: 'blocker', n: hardN + fbN, hardN, fbN };
+  }
+  const judge = Number(v.pendingJudgement || 0);
+  if (judge && !skipTestTodo) {
+    // 离线并行批改判不了的那几份，网站已经交过 0 分，不会卡住换卷：
+    // 卷子还没过完就先让位给「继续批改」，等过完卷（todo 归零）再一起催老师定分。
+    const stillGrading = offlineOn() && Number(v.todo || 0) > 0;
+    const hard = stillGrading ? Number(v.pendingJudgeBlocking || 0) : judge;
+    if (hard) return { kind: 'judge', n: hard };
+  }
+  // F244/F249：判完的 reconcile 入口已提到函数开头（表单期优先于判卷期闸门）。
+  // 老会话：二评批次已建但 total 读不到（走不到开头那段）仍给进二评入口。
+  // F289：二评已判满且无待定卷 → 不再给 second-enter（那会点进去提示"没有待判的卷"卡住老师），
+  // 让流程走到 done/归档；只有二评还在判或还有待定卷时才占主按钮。
+  if (v.secondRecheck && !v.archived && v.phase !== 'done' && !window.__secondComplete) {
+    return { kind: 'second-enter', n: 0 };
+  }
+  // 日常同类卷复核仍是后台活（老师 12-03 口径），不占主按钮；只有二评批次（secondRecheck）占。
+  // 判例被老师改过、旧结论还没重判：这一步必须排在同步前面，
+  // 否则会把按旧口径判出来的分直接写回网站。
+  const stale = Number(v.caseStale || 0);
+  if (stale) return { kind: 'relearn', n: stale };
+  // 老师 2026-12-03 21:00：同步按钮删掉——AI 卷改分（一评/三评）已直接回评、
+  // 老师卷不写网站、驳回/撤回已删，没有「等老师点同步」的场景。
+  // syncPending 若还有残留（老会话），不再占主按钮，由后台回评自行消化。
+  // F291：本任务已 done 但网站又追加了卷 → 主按钮给「继续批改」入口（老师确认后才续）。
+  // 排在 done 前面；老师不点就一直是 done 态，绝不自动改 phase。
+  if (v.phase === 'done' && resumeExtraPapers > 0) {
+    return { kind: 'resume-task', n: resumeExtraPapers };
+  }
+  if (v.phase === 'done' || allWorkDone(v)) return { kind: 'done', n: 0 };
+  return { kind: 'grade', n: Number(v.todo || 0) };
+}
+
+function mainButtonText(act) {
+  // v399：停跳待命态优先于一切 action 文案——进度已保住，等的是子代理接管，不是老师点按钮。
+  if (laneStandby && running) return '等待子代理接管（进度已保住）';
+  switch (act.kind) {
+    case 'agentdown': return '复制指令（唤醒新会话续批）';
+    // 尾卷不是抽检：它还没交给网站，要老师逐份看原卷放行，文案必须说清楚。
+    // 尾卷暂停期这三类按老师定的顺序出现：核对卷 → 难卷 → 尾卷，文案直接写清是哪一类。
+    case 'review': return act.tail
+      ? `核对 ${act.n} 份尾卷（一卷一阅）`
+      : (act.audit ? `核对 ${act.n} 份抽检卷（点开逐份看）` : `抽检 ${act.n} 份（点开逐份看）`);
+    case 'blocker': return `处理 ${act.n} 份待办`;
+    case 'judge': return `判 ${act.n} 份 AI 判不了的`;
+    // F280：二评待定卷文案（难卷=二评没给分recheckScore空、分歧=给了分但没达成一致）。
+// 三处（进度条文字/异步paint/主按钮）统一调它，避免口径漂移又出现"判17/待批16/判不了15"打架。
+function secondPendingInfo() {
+  const pend = ((currentSession && currentSession.records) || [])
+    .filter(r => ['third-pending','teacher-confirm','undecided'].includes(r && r.recheckState));
+  const hardN = pend.filter(r => r.recheckScore == null).length;
+  return { n: pend.length, hardN, disputeN: pend.length - hardN };
+}
+function secondPendingLabel() {
+  const { n, hardN, disputeN } = secondPendingInfo();
+  return n ? `判 ${n} 份（难卷${hardN}+分歧${disputeN}）` : '二评完成';
+}
+
+// F278b（老师 09:36「判17和核对回评表一直来回跳」）：判满时同步就用「判N份」，
+    // 不让异步 paintSecondProgress 覆盖成不同文字——两处打架才来回跳，统一口径即消除。
+    case 'reconcile':
+    case 'second-enter': {
+      if (window.__secondComplete) return secondPendingLabel();   // F280 统一文案
+      return act.kind === 'reconcile' ? '核对回评表并进入二评' : '唤醒 WB 进入二评';
+    }
+    case 'recheck': return `复核 ${act.n} 份同类卷`;
+    case 'relearn': return `按新判例重判 ${act.n} 份`;
+    case 'collected': return `收集完成 ${act.n} 份（派8路判分）`;   // F283
+    case 'collect-feeding': return `收集中 ${act.done}/${act.n}`;   // F312：收集期未派子代理、不判分
+    case 'collect-running': return `8路判分中 ${act.done}/${act.n}`;   // F284
+    case 'collect-ready': return `8路已判满 ${act.n} 份（点此切尾卷）`;   // F284
+    case 'resume-task': return `网站新增 ${act.n} 份 · 点此继续`;   // F291
+    case 'done': return '请新建任务';
+    // 尾卷暂停期的第三类入口：尾卷还没判出来的那一段，按钮写清楚是「去判」不是「去核」，
+    // 否则老师会以为点进去能核卷，结果是一张空列表（2026-12-03 08:40 自测发现）。
+    // F143：API 模式不靠老师点按钮"去判尾卷"——内置 worker 自动判，文案改成讲清这一点。
+    case 'grade': return act.tailSubmit
+      ? (apiModeNow() ? `API 自动交尾卷（${act.n} 份待交）` : `交 ${act.n} 份已确认的尾卷（交完判下一份）`)
+      : (act.tailRun
+        ? `直接判尾卷（剩 ${act.n} 份，看原卷填分；AI 同步画框分类）`
+        : (apiModeNow() ? 'API 批改中（无需 WorkBuddy）' : '复制指令（开新会话续批）'));
+    // F148：API 模式全程没有 WB 主控任务，不显示「复制指令开新会话续批」
+    default: return apiModeNow()
+      ? 'API 批改中（核对页确认即可，无需 WorkBuddy）'
+      : '复制指令（开新会话续批）';
+  }
+}
+
+function mainButtonTip(act) {
+  switch (act.kind) {
+    case 'agentdown': return act.waitingStart
+      ? `已复制新会话指令，评分会话还没心跳（等老师粘贴发送并回复「开始」）；${act.inflight} 份卷顶在缓冲里，不会丢。回复「开始」后自动接着判，别点「继续批改」空等`
+      : `评分会话心跳 ${act.ageSec} 秒没刷新，${act.inflight} 份卷顶在判分缓冲里。点这里复制新会话指令并打开 WorkBuddy；回复「开始」后这批卷会接着判，不会丢`;
+    case 'review': return atTailPause()
+      ? (act.tail
+        ? `现在有 ${act.n} 份 AI 判好等你放行（尾卷总共还剩 ${act.tailRest} 份没交）。尾卷判好先不交网站：你逐份看原卷和逐点理由，确认或改分后才写回，交一份少一份`
+        : '尾卷暂停期先核对抽检卷：看一份销一份，核完自动跳到难卷、再跳到尾卷，中途退出主按钮会跟着变')
+      : '这一轮抽出来的卷要看一遍；看完最后一份会自动放行、复核、接着批改，不用再点别的';
+    case 'blocker': return `进尾卷前要先把这些处理完：${Number(act.hardN) || 0} 份 AI 判不了的难卷 + ${Number(act.fbN) || 0} 份新批改意见。点开逐份看原卷和 AI 辅助意见，给分或确认后自动回到主流程`;
+    case 'judge': return atTailPause()
+      ? '尾卷暂停期第二类：这些卷 AI 判不了，只有老师能定分；判完自动跳到尾卷核对'
+      : '这些卷 AI 判不了，只有老师能定分；判完自动往下走';
+    case 'reconcile': return '全部卷已判完。点这里逐行核对网站回评表（补齐本地没记录的卷、揪出占位卷），自动建好二评批次并跟上二评入口';
+    case 'second-enter': return '尾卷已判完、二评批次就绪。点这里复制复核指令并打开 WorkBuddy，把指令粘到新会话发送，新子代理会做二评（不复用一评会话）';
+    case 'recheck': return '按老师给过的判例，让复核子代理把同类卷判一遍，判完自动同步改分并接着批改';
+    case 'relearn': return '老师改过分、把 AI 的判法改回去了：这几份的结论是按旧判例判的，要先按新口径重判一遍';
+    case 'done': return '本次任务已经批完，新任务要点这里';
+    case 'grade': return atTailPause() && act.tailRun
+      ? (act.tailSubmit
+        ? '这一份你已经确认过了，只是还没交到网站（上一轮被同步/复核打断）。点这里先交掉它，交完接着判下一份'
+        : '尾卷是网站最后留的那几份，AI 还没看；点这里让软件逐份判，判好一份就开一份核对，你确认后才写回网站')
+      : (apiModeNow() ? 'API 内置 AI 批改中；尾卷会在核对页逐份出现，你确认即可，全程不用 WorkBuddy。若 AI 尾卷卡住，点工具栏「直接判尾卷」自己看原卷填分、直接交网站' : '复制本次改卷指令并打开 WorkBuddy，粘贴发送、回复「开始」后新会话接着判下一批（每批 500 份）');
+    // F148：API 模式不提示复制主控指令
+    default: return apiModeNow()
+      ? 'API 内置 AI 批改中，无需复制指令或重开 WorkBuddy；用工作台的暂停/结束按钮控制'
+      : '复制本次改卷指令并打开 WorkBuddy，粘贴发送、回复「开始」后新会话接着判下一批（每批 500 份）';
+  }
+}
+
+// 停下来等老师的那种状态：有判不了的分、或者改分还没同步回网站
+function standingBlock() {
+  const v = currentView || {};
+  // 测试版不拿抽检/难卷当阻塞；正式版照旧。
+  const skipTestTodo = !!v.testMode;
+  if (!skipTestTodo && Number(v.pendingJudgement || 0) > 0) {
+    toast(`有 ${v.pendingJudgement} 份 AI 判不了，得老师定分；点主按钮「判 ${v.pendingJudgement} 份」`, true);
+    return true;
+  }
+  if (!skipTestTodo && Number(v.feedbackPending || 0) > 0) {
+    toast(`有 ${v.feedbackPending} 份新批改意见还没处理；点主按钮「处理 ${v.feedbackPending} 份待办」`, true);
+    return true;
+  }
+  // 老师 2026-12-03 21:00：同步按钮删掉，syncPending 不再拦任何流程
+  if (Number(v.caseStale || 0) > 0) {
+    toast(`判例已经被你改过：有 ${v.caseStale} 份的结论是按旧判例判的，点主按钮「按新判例重判」`, true);
+    return true;
+  }
+  return false;
+}
+
+// AI 判不了的卷：老师从这里定分。待办条与主按钮共用，避免主按钮在「还有新卷要过」时
+// 把「判 N 份」误判成「继续批改」，老师点不到定分页（2026-11-30 01:08 的坑）。
+function openUndecidedReview() {
+  // F278（老师 09:29「走回评、在核对页老师给分软件直接回评录入」）：二评后待定卷的状态不只有
+  // undecided，还有三评没达成多数的 third-pending 和交老师确认的 teacher-confirm——这几类都要能进
+  // 核对页逐份定分（填分走 siteReviewRescore 直接回评录入网站）。只收 undecided 会漏掉二评这17份。
+  const nos = [...new Set(((currentSession && currentSession.records) || [])
+    .filter(r => ['undecided', 'third-pending', 'teacher-confirm'].includes(r && r.recheckState))
+    .map(r => String(r && r.no || '')).filter(Boolean))];
+  if (!nos.length) { toast('没有待判的卷了'); return; }
+  openReview(null, false, nos);
+}
+
+// 主按钮「处理 N 份待办」：难卷 + 新批改意见合成一个清单，逐份看原卷/AI 意见后定分或确认。
+// 老师 2026-11-30 要的是「要处理的事件入口放主按钮」，不再只弹一条 toast 让他自己找。
+function openBlockerReview() {
+  const recs = (currentSession && currentSession.records) || [];
+  const nos = [...new Set(recs.filter(r =>
+    r.recheckState === 'undecided' || (r.needsRecheck && !r.allReviewed)
+  ).map(r => String(r.no)))];
+  if (!nos.length) { toast('没有要处理的待办了'); return; }
+  openReview(null, false, nos, false, null, false, true);
+}
+
+// 主按钮「评分会话已掉线」：只重开会话，不自己过卷、不写任何占位分。
+// 旧 sent 卷还留在会话里，新会话起来后由主循环继续收结果/转派。
+async function recoverGradeSession(act) {
+  toast(act.waitingStart
+    ? `新会话还没心跳：请在 WorkBuddy 粘贴刚复制的指令并回复「开始」；${act.inflight} 份卷还在缓冲里，不会丢`
+    : `评分会话心跳 ${act.ageSec} 秒没刷新，${act.inflight} 份卷顶在缓冲里；现在复制新会话指令并打开 WorkBuddy`, true);
+  const w = await window.api.wakeWorkbuddy();
+  if (w && w.copied) {
+    toast(w.launched
+      ? '已复制新会话指令并打开 WorkBuddy；请粘贴发送，核对评分要点后回复「开始」'
+      : (`已复制新会话指令` + (w.error ? '；' + w.error : '，请手动打开 WorkBuddy 粘贴发送')), !!(w.error && !w.launched));
+  } else {
+    toast((w && w.error) || '复制评分会话指令失败', true);
+    return;
+  }
+  const ready = await waitForGradeAgent('wbproxy');
+  if (ready.ready) {
+    gradeSessionDown = null;
+    updateStartButton();
+    // F102:尾卷暂停期新会话起来后，主按钮是核对/难卷/尾卷（不是"继续批改"）
+    toast(atTailPause() ? '评分会话已恢复，点主按钮继续核对（核对→难卷→尾卷）' : '评分会话已恢复，点主按钮继续批改');
+  } else {
+    toast(ready.reason + '；还没有开始批改，回 WorkBuddy 回复「开始」后再点主按钮', true);
+  }
+}
+
+async function mainAction() {
+  // F275 诊断（老师"点了没反应"）：记录点主按钮时的真实状态，看清走哪个分支——
+  // 之前诊断只有 dialog-handler-installed、无 reconcile-*，怀疑按钮被前面的分支拦掉没进 reconcileThenSecond。
+  try {
+    const _btn = $('btnStart');
+    window.api.tailDiagWrite('main-action-enter', {
+      btnText: _btn ? (_btn.innerText || '').replace(/\s+/g,' ').trim().slice(0,80) : '',
+      btnDataset: _btn ? JSON.stringify(Object.assign({}, _btn.dataset)).slice(0,200) : '',
+      running: !!running, syncing: !!syncing, recheckRunning: !!recheckRunning,
+      archived: !!(currentView && currentView.archived),
+      actBeforeRefresh: (()=>{ try { const a = nextAction(); return a && a.kind; } catch(e){ return 'ERR:'+e.message; } })(),
+      phase: (currentView && currentView.phase) || (currentSession && currentSession.phase) || ''
+    });
+  } catch (e) {}
+  if (currentView && currentView.archived) { toast('本任务已归档，不能继续操作；请新建任务', true); return; }
+  // 老师 2026-12-04 00:44/01:56：running=true 时如果 nextAction 是老师的活（judge/blocker/review/tail，
+  // 以及尾卷判卷 grade+tailRun），不能一句"正在批改中"拦掉——尾卷暂停期主循环常驻 running=true，
+  // 老师点按钮是进核对页（尾卷页准备好才能跳），不冲突。只有真正过卷判分（grade 非 tailRun / agentdown）才拦。
+  if (running) {
+    const _act = nextAction();
+    const tailGrade = _act && _act.kind === 'grade' && _act.tailRun;
+    // F098（2026-12-07 18:38）：grade 状态主按钮改为"复制指令"——老师点它是开新会话续批，
+    // 不是重复启动循环，所以 running 时也要放行（否则点不动）。
+    // F286（200份全时序实测）：收集模式三态（collected/collect-running/collect-ready）在 running=true 时也要放行——
+    // 判满后主循环仍 running，老师点"切尾卷"被这句拦掉=卡在判满态进不了尾卷。
+    if (!tailGrade && !['judge', 'blocker', 'review', 'tail', 'grade', 'agentdown', 'reconcile', 'second-enter',
+      'collected', 'collect-feeding', 'collect-running', 'collect-ready'].includes(_act && _act.kind)) {
+      toast('正在批改中，不用重复点'); return;
+    }
+  }
+  // 同步已经在跑：主按钮不接活（同一批回评不能并发改网站）。
+  if (syncing) { toast('正在同步回评，等这一批走完再操作', true); return; }
+  // 先拉一次轻量数字：按钮上写的是哪一步，就真的做哪一步，不按过期状态派活
+  await refreshStats(true);
+  const act = nextAction();
+  try { window.api.tailDiagWrite('main-action-after-refresh', { actKind: act && act.kind, running: !!running, syncing: !!syncing, recheckRunning: !!recheckRunning }); } catch (e) {}
+  // F131（2026-12-07 23:25，老师定）：尾卷期三个按钮（核对/难卷/尾卷）都要能唤醒 WB 复制指令、
+  // 继续第三批——会话中断时点任意一个都能把会话和子代理拉回来。
+  // F119 原来只在核对按钮做了唤醒（无条件），难卷/尾卷没做；这里把唤醒收敛到一处、三类按钮同款无条件唤醒。
+  // 无条件和 F119 核对按钮现状一致：点按钮就是「确保第三批会话活着 + 进对应核对页」。
+  const tailThreeActs = ['review', 'judge', 'grade'];
+  // F138：API 模式没有 WB 会话——不 wakeWb（不弹 WorkBuddy/不复制 WB 指令），
+  // 内置 worker 继续 tick、主循环继续过卷；老师只在核对页确认即可。WB 模式保持原唤醒。
+  if (atTailPause() && tailThreeActs.includes(act.kind) && !apiAutoMode) {
+    try { await window.api.batch3MarkStart(); } catch (e) {}
+    try { await wakeWb(); } catch (e) {}
+  }
+  // F098（2026-12-07 18:38）：老师定强制每批 500 份+主按钮改"复制指令"——
+  // grade 状态（非尾卷）点主按钮 = 复制本次改卷指令并打开 WorkBuddy，老师开新会话续下一批，
+  // 不在本会话继续过卷（单会话跑到 ~650 必崩 WB，分 500 一批换会话避开）。
+  // 尾卷（tailRun/tailSubmit）保持原逻辑：尾卷要逐份判+核对，不能复制指令跳过。
+  if (act.kind === 'grade' && !act.tailRun && !act.tailSubmit) {
+    // F138：API 模式不唤醒 WB；API 批改由「用 API 开始批改」入口驱动，主按钮不适用。
+    if (apiAutoMode) { toast('当前是 API 批改模式，请在第4步 API 面板操作（暂停/继续/结束）', true); return; }
+    await wakeWb();
+    return;
+  }
+  // 老师 2026-12-02 09:04：核对页与复核可以并行——老师边核卷，子代理边复核有改变的同类卷。
+  // recheckRunning 只拦「重建复核批次」，不拦核对页（review）/题卷定分（judge）这类老师的活。
+  if (recheckRunning && act.kind === 'recheck') {
+    toast('这一批复核还在判，软件接着收结果，不用再点', true);
+    return;
+  }
+  // F249：reconcile/second-enter 是「一评结束后的表单期」入口，日常复核(recheckRunning)是判卷期后台活，
+  // 两者不冲突——表单该建就建、二评入口该给就给，不能被后台日常复核挡掉。
+  if (recheckRunning && !['review', 'judge', 'tail', 'grade', 'reconcile', 'second-enter'].includes(act.kind)) {
+    toast('复核正在逐份判，等这一批判完再操作', true); return;
+  }
+  // F278（老师 09:28「二评判完切回核对页逐份定17份」）：二评result判满时，主按钮不再建表单/进二评，
+  // 直接打开待定卷核对页（third-pending/teacher-confirm/undecided）。判满标记由 F277 轮询写入。
+  if (window.__secondComplete && (act.kind === 'reconcile' || act.kind === 'second-enter')) {
+    openUndecidedReview(); return;
+  }
+  // F283：收集完成态——1期只攒卷，点击提示等2期派活；不做任何过卷/判分动作
+  // F312：收集期未到留尾点——点主按钮只是确保过卷在跑，绝不判分/派子代理（老师还没到派活时期）
+  if (act.kind === 'collect-feeding') {
+    if (!running) runGradingLoop();
+    toast(`正在过卷收集 ${act.done}/${act.n}，这一期只下载原卷、不判分；收集完成再点主按钮派8路`, false, 6000);
+    return;
+  }
+  if (act.kind === 'collected') {
+    // F284（2期）：补建pK图+pool索引 → 切 dispatched 阶段 → 复制"8路评分+红框+分类"指令给老师开WB会话。
+    toast('正在准备8路派活（建派活索引+复制指令）…', false, 4000);
+    const prep = await window.api.collectPrepareDispatch().catch(() => null);
+    if (!prep || !prep.ok) { toast('派活准备失败：' + ((prep && prep.error) || '未知错误'), true); return; }
+    await window.api.collectSetPhase('dispatched').catch(() => {});
+    await refreshSession();   // phase在会话里，refresh后 collectDispatched() 即生效
+    // F284：生成 dispatch.json 派活任务（子代理靠它认活）——索引已建好，这里把28份分给8路
+    try { await window.api.offlineDispatch(); } catch (e) {}
+    // 复制一评总控指令（8路评分+1路红框+1路分类），老师在WB新会话粘贴发送、回复"开始"派活
+    let w = null;
+    try { w = await window.api.wakeWorkbuddy(); } catch (e) {}
+    toast(`已备好 ${prep.total} 份派活索引（${prep.lanes}路）${prep.noImage ? `，${prep.noImage}份图缺失` : ''}；`
+      + (w && w.copied ? '8路指令已复制，去WB新会话粘贴发送、回复「开始」派活' : '请点「复制指令」唤醒8路'), false, 15000);
+    return;
+  }
+  // F284：8路判分中，点主按钮=复制/重发一评指令（漏了会话或要补派时用，不进尾卷）
+  if (act.kind === 'collect-running') {
+    let w = null;
+    try { w = await window.api.wakeWorkbuddy(); } catch (e) {}
+    toast(w && w.copied ? '8路指令已复制，去WB会话粘贴发送；已派活的不用重复发' : '复制指令失败，请稍后再点', false, 8000);
+    return;
+  }
+  // F284（判满先待命）：老师点此确认切尾卷——关掉收集模式，主循环按正常流程进尾卷期
+  if (act.kind === 'collect-ready') {
+    // 权威源在会话：清 offlinePhase 即退出收集模式（config.collectFirst 是启动开关，不动它，避免重开会话回滚）
+    await window.api.collectSetPhase('').catch(() => {});
+    await refreshSession();
+    toast('8路判分已完成收集模式；已进入尾卷期逐份判剩下的留尾卷', false, 12000);
+    return;
+  }
+  // F244/F250：主按钮＝建二评表单→表单满才进二评（复制指令开 WB）。
+  if (act.kind === 'reconcile' || act.kind === 'second-enter') { await reconcileThenSecond(); return; }
+  if (act.kind === 'agentdown') { await recoverGradeSession(act); return; }
+  if (act.kind === 'review') {
+    // F119/F131：尾卷期点核对=开第三批——唤醒已收敛到 mainAction 开头的 F131 统一块（三类按钮共用），
+    // 这里只负责进对应核对页（改分软件能做），AI 接管后才开始复核。第三批结束闸门见 mainButtonText。
+    // F129（2026-12-07 23:17）：主按钮「核对 N 份抽检卷」进去要看的是 auditPool 那批卷，
+    // 不是 gate.items（尾卷期只剩 1 份尾卷）。用 onlyNos 模式按卷号开，确认后 allReviewed 自动销卷。
+    if (act.audit && Array.isArray(act.auditNos) && act.auditNos.length) {
+      openReview(null, false, act.auditNos);
+    } else {
+      openReview();
+    }
+    return;
+  }
+  if (act.kind === 'blocker') { openBlockerReview(); return; }
+  if (act.kind === 'judge') { openUndecidedReview(); return; }
+  if (act.kind === 'recheck') {
+    // 已经有批次在判：绝对不能重建（重建会把子代理正在读的那一批换掉，它写回的结果会因
+    // createdAt 对不上被整批丢弃）。这里只把「收结果」接上，老师不用再点。
+    let pend = null;
+    try { pend = await window.api.recheckBatchPoll(); } catch (e) { pend = null; }
+    const pendAge = pend && pend.createdAt ? Date.now() - Number(pend.createdAt) : Infinity;
+    if (pend && pend.ok && Number(pend.total) > 0 && (pend.items || []).length < Number(pend.total) && pendAge < 30 * 60 * 1000) {
+      watchRecheckResults(`这批 ${pend.total} 份还在判（已出 ${(pend.items || []).length} 条），接着等就行，不用再点`);
+      toast('这一批已经在判了，软件接着收结果，不用再点复核');
+      return;
+    }
+    const ok = await recheckBeforeGrading(act.n);
+    if (!ok) return;
+    await refreshStats(true);
+    // 老师 2026-12-03 21:00：AI 卷改分已直接回评，syncPending 不挡流程
+    if (standingBlock()) return;
+    runGradingLoop();
+    return;
+  }
+  if (act.kind === 'relearn') { await runRelearnRecheck(); return; }
+  // F291：本任务已 done、网站又追加新卷——老师点「点此继续」先确认，确认后跳新建任务向导
+  // 按网站最新分发量续批。不自动改 phase、不自动续跑，旧任务成绩保留在历史记录。
+  if (act.kind === 'resume-task') {
+    const ok = await askResumeConfirm(`网站新增了 ${act.n} 份待判卷。要现在继续批改吗？`);
+    if (!ok) return;
+    resumeExtraPapers = 0;
+    switchView('setup');
+    setWizardStep(1);
+    toast('已进入新建任务向导，按网站最新分发量继续批改');
+    return;
+  }
+  if (act.kind === 'done') {
+    switchView('setup');
+    setWizardStep(1);
+    toast('本次任务已完成，可以新建下一个任务');
+    return;
+  }
+  // F191：尾卷默认走「老师直接判」——主按钮和工具栏「直接判尾卷」是同一个入口，
+  // 都走 tailDirectFetchAndShow（连续判：判完自动抓下一份）。旧版这里是单份直判、判完不换卷，
+  // 老师点主按钮就走进旧逻辑 → 卡住不换卷。两个入口必须合一，行为一致。
+  if (act.kind === 'grade' && act.tailRun && window.api.tailDirectFetch) {
+    await tailDirectFetchAndShow();
+    return;
+  }
+  // F143：API 模式全程由内置 worker 驱动——不重复起 WB 主循环（会双份过卷/双份判分）。
+  if (apiModeNow()) {
+    if (apiAutoMode && running) toast('API 批改正在运行：尾卷默认由你直接看原卷填分；AI 会自动画框分类', false, 6000);
+    else toast('请在第4步「用 API 开始批改」启动内置 AI；尾卷点主按钮即可自己填分', true, 8000);
+    return;
+  }
+  startGrading();
+}
+
+// 核对完最后一份后的自动流水线：放行 → 复核 → 同步 → 接着批改
+let gatePipelineBusy = false;
+async function afterGateDone() {
+  if (gatePipelineBusy) return;
+  // 尾卷闸门是「一卷一阅」的一份一闸门：放行后要留在核对页等下一份，不能弹回工作台。
+  const wasTail = !!(currentView && currentView.gate && currentView.gate.type === 'tail');
+  gatePipelineBusy = true;
+  try {
+    const ap = await window.api.sessionApprove();
+    if (!ap || !ap.ok) { toast((ap && ap.error) || '放行失败', true); return; }
+    await refreshSession();
+    if (wasTail) toast('这一份尾卷已放行，正在提交并准备下一份…');
+    else closeReview();
+
+    const todo = Number((currentView || {}).recheckTodo || 0);
+    if (todo > 0) {
+      const ok = await recheckBeforeGrading(todo);
+      if (!ok) return;                 // 复核没跑完：停在原地，主按钮会写「复核 N 份」
+    }
+    await refreshStats(true);
+    // 老师 2026-12-02 12:54：核对闸门批完 = 老师已逐份看过，这批改分自动同步回网站，
+    // 不再让老师多点一次「同步」（那次确认已经包含在逐份核对里了）。
+    // 只同步本闸门里核对过的卷，不影响别处产生的待同步改分（那些仍要老师确认）。
+    const gateNos = ((currentView && currentView.gate && currentView.gate.items) || [])
+      .filter(it => it && it.resolved).map(it => String(it.no));
+    if (gateNos.length && Number((currentView || {}).syncPending) > 0) {
+      await syncPendingToSite(gateNos.map(no => ({ no })));
+      await refreshSession();
+      await refreshStats(true);
+    }
+    // 先让老师把判不了的判掉：批完抽检就该接着批难卷——自动跳难卷核对页（老师 12:54）
+    if (Number((currentView || {}).pendingJudgement) > 0) {
+      const recs = (currentSession && currentSession.records) || [];
+      const hardNos = [...new Set(recs.filter(r => r.recheckState === 'undecided'
+        || (r.score == null && r.offlineState === 'undecided')).map(r => String(r.no)))];
+      if (hardNos.length) {
+        toast(`抽检批完了，接着判 ${hardNos.length} 份难卷`, false);
+        openReview(null, false, hardNos);   // 自动跳难卷核对页，老师接着批
+        return;
+      }
+    }
+    // 老师 2026-12-03 21:00：AI 卷改分已直接回评，syncPending 不挡流程
+    if (standingBlock()) return;
+    if (Number((currentView || {}).recheckTodo || 0) > 0) { updateStartButton(); return; }
+    // 尾卷暂停期：核对卷核完 → 先看难卷 → 再进尾卷（老师 2026-12-03 08:20）
+    if (await openNextTailQueue()) return;
+    toast('接着批改');
+    // F154：闸门确认后必须重启循环——尾卷闸 break 时 running 还挂着 true，
+    // 普通 runGradingLoop() 会被 if(running) 挡住，老师确认后没人判下一份。
+    runGradingLoop({ force: true });
+  } finally {
+    gatePipelineBusy = false;
+    updateStartButton();
+  }
+}
+
+// 尾卷暂停期：核对页里三类卷自己往下跳（老师 2026-12-03 08:20 定）。
+// ① 核对卷（抽检池）→ ② 难卷 → ③ 尾卷：一类改完就自动开下一类，老师不用退回工作台再点按钮。
+// 返回 true 表示已经接手（核对页已经切到下一类），调用它的地方就别再 closeReview/开主循环了。
+async function openNextTailQueue() {
+  if (!atTailPause()) return false;
+  await refreshStats(true);
+  const a = nextAction();
+  // 开了核对页才算接手：万一列表是空的（数据刚被别处清掉），openReview 只会弹一句 toast 不切视图，
+  // 这时候要是返回 true，调用方就会跳过「接着批改」，整条流水线停在这儿。
+  const opened = () => !!($('view-review') && $('view-review').classList.contains('active'));
+  if (a.kind === 'review' && a.tail) {
+    // 尾卷闸门是一份一开的：闸门在就直接进核对页，等软件判好下一份原地换。
+    if (currentView && currentView.gate && currentView.gate.type === 'tail') {
+      toast(`接着核对尾卷（还剩 ${tailLeftTotal()} 份，一份一份来）`, false);
+      openReview();
+      return opened();
+    }
+    return false;   // 尾卷还没判出来：交给主循环去判，别在这儿空开一个空列表
+  }
+  if (a.kind === 'judge') {
+    toast(`接着判 ${a.n} 份 AI 判不了的卷`, false);
+    openUndecidedReview();
+    return opened();
+  }
+  if (a.kind === 'review' && a.audit) {
+    toast(`接着核对 ${a.n} 份抽检卷`, false);
+    // F129：尾卷期抽检池走 auditNos（onlyNos 模式），不读 gate.items（尾卷那1份）
+    if (Array.isArray(a.auditNos) && a.auditNos.length) openReview(null, false, a.auditNos);
+    else openReview();
+    return opened();
+  }
+  return false;
+}
+
+// 判完 AI 判不了的那几份之后：只往前走，不替老师同步改分
+// （2026-11-29 01:51 的教训：这里原来自动 syncPendingToSite，老师判完最后一份，
+//   40 多份改分就被默默回评到网站了，老师根本不知道。改学生分数只能老师点。）
+async function autoContinueAfterJudge() {
+  if (gatePipelineBusy) return;
+  gatePipelineBusy = true;
+  try {
+    await refreshStats(true);
+    if (standingBlock()) return;
+    // 老师 2026-12-02 12:57：难卷批完，如果 AI 复核有问题（recheckTodo>0），
+    // 先把这些有问题的卷推到核对页让老师看，而不是直接进尾卷核对页。
+    if (Number((currentView || {}).recheckTodo || 0) > 0) {
+      const recs = (currentSession && currentSession.records) || [];
+      const problemNos = [...new Set(recs.filter(r =>
+        (r.needsRecheck && !r.allReviewed) || r.recheckState === 'undecided'
+        || (r.recheckState === 'changed' && r.siteSyncPending)
+      ).map(r => String(r.no)))];
+      if (problemNos.length) {
+        toast(`难卷判完了，${problemNos.length} 份复核有问题的卷先看一遍，再进尾卷`, false);
+        openReview(null, false, problemNos, false, null, false, true);
+        return;
+      }
+      updateStartButton();
+      return;
+    }
+    const ph = String((currentView || {}).phase || '');
+    if (ph === 'done') return;
+    // 尾卷暂停期：难卷判完直接跳尾卷核对（老师 2026-12-03 08:20 定的「三类卷自己跳转」）
+    if (await openNextTailQueue()) return;
+    toast('接着批改');
+    // F154：难卷闸确认后同样要 force 重启（running 可能还挂着 true）
+    runGradingLoop({ force: true });
+  } finally {
+    gatePipelineBusy = false;
+    updateStartButton();
+  }
+}
+
+function updateStartButton() {
+  const b = $('btnStart');
+  const gated = gateBlocking();
+  const archived = !!(currentView && currentView.archived);
+  if ($('btnArchiveTask')) $('btnArchiveTask').hidden = archived;
+  if ($('btnArchiveHeader')) $('btnArchiveHeader').hidden = archived;
+  // F178：尾卷期显示「直接判尾卷」——绕开主控/AI预判，老师看原卷填分。
+  // F199：工具栏「直接判尾卷」按钮已删——尾卷判卷统一走主按钮（F191 已让主按钮走连续判）。
+  if (b && archived) {
+    b.disabled = true;
+    b.textContent = '已归档（只读）';
+    b.title = '本任务已归档，不能再操作阅卷网站；请新建任务';
+    b.classList.remove('main-act-judge');
+    if ($('btnAuditNow')) { $('btnAuditNow').disabled = true; $('btnAuditNow').title = '任务已归档，不能抽检'; }
+    return;
+  }
+  if (b) {
+    const act = nextAction();
+    b.dataset.act = act.kind;
+    // v374 老逻辑（2026-12-04）：二评不需要页面入口，批次就绪后按钮锁"正在二评"并禁用。
+    // F246（2026-12-09 老师实测卡点）：这条把 F244 的 reconcile/second-enter 盖掉了——
+    // 二评批次一建好按钮就禁用，老师点不到"核对回评表并进入二评"，回评比对→二评衔接卡死。
+    // 改：reconcile/second-enter 加入豁免名单，二评入口按钮照常显示、可点；
+    // 只有真正"二评在后台跑且老师无事可做"时才保留禁用态。
+    // F290（200份全时序按钮实测）：豁免名单必须含 'done'——二评判满无待定时 nextAction 返回 done，
+    // 旧名单没有 done → secondRunning=true → 按钮禁用、卡在"正在二评200/200"、老师点不动也进不了归档。
+    const secondRunning = !!(currentView && currentView.secondRecheck && !currentView.archived
+      && currentView.phase !== 'done'
+      && !['review', 'judge', 'blocker', 'relearn', 'reconcile', 'second-enter', 'done'].includes(act.kind));
+    if (secondRunning) {
+      b.dataset.act = 'second';
+      b.disabled = true;
+      // 2026-12-05 老师定：二评按钮显示实时进度「正在二评 10/100」，不是死等。
+      // recheckBatchPoll 是纯读 IPC（读 manifest+lane result 组装 items/total），不写数据。
+      const paint = async () => {
+        try {
+          const st = await window.api.recheckBatchPoll().catch(() => null);
+          const done = st && st.ok && Array.isArray(st.items) ? st.items.length : 0;
+          const total = st && st.ok && Number(st.total) ? Number(st.total) : 100;
+          if (b.dataset.act === 'second') b.textContent = `正在二评 ${done}/${total}`;
+          window.__secondDone = done; window.__secondTotal = total;
+        } catch (e) {}
+      };
+      paint();
+      if (!window.__secondPollTimer) {
+        window.__secondPollTimer = setInterval(() => {
+          if ($('btnStart') && $('btnStart').dataset.act === 'second') paint();
+          else if (window.__secondPollTimer) { clearInterval(window.__secondPollTimer); window.__secondPollTimer = null; }
+        }, 5000);
+      }
+      // F148：API 模式复核已内置（F139），不是 WB 主控子代理
+      b.title = apiModeNow()
+        ? '二评由软件内置 AI 在后台执行（用你填的密钥），判完自动继续；这里不需要操作'
+        : '二评由主控子代理在后台执行，判完会自动继续；这里不需要操作';
+      b.classList.remove('main-act-judge');
+      return;
+    }
+    // 闸门没核完时按钮就是「核对」，必须能点；批改/复核/同步正在跑才禁用，避免老师连点两次
+    // 例外（2026-12-03 08:46）：复核是「子代理并行做」的后台活，老师这边的核对/定分/判尾卷
+    // 不能被它一起禁用——否则尾卷暂停期只有 31 份复核在等子代理时，主按钮上写「正在复核…」
+    // 且点不动，老师连「判 12 份尾卷」都点不着（和 mainAction 里的放行清单同一口径）。
+    // F249：reconcile/second-enter（表单期）加入豁免——后台日常复核/主循环残留都不该禁用
+    // 二评表单入口（一评已结束，没有判卷主线可保护）。
+    const formPhase = act.kind === 'reconcile' || act.kind === 'second-enter';
+    const recheckBlocking = !!recheckRunning && !['review', 'judge', 'tail', 'grade', 'reconcile', 'second-enter'].includes(act.kind);
+    // 老师 2026-12-04 01:56：尾卷期按钮始终显示时序表的下一步动作（判 N 份尾卷 / 核对尾卷），
+    // 不显示"正在判下一份尾卷…"这种进度态、也不禁用——尾卷判卷是后台的，
+    // 老师点按钮是进核对页（尾卷页准备好才能跳转），两者不冲突。
+    // 只有非尾卷期的普通批改才禁用防连点。
+    const tailPhase = atTailPause();
+    // F328（老师截图「收集883/883完成却卡住、按钮灰的批改中…」）：收集完成态 collected 必须能点——
+    // 收满后主循环running还没退干净，旧逻辑 b.disabled=!!running 把"收集完成·派8路"按钮锁死，
+    // 老师点不了、卡在收集完成。collected 加入豁免：不因running禁用、显示真实文案。
+    const collectDone = act.kind === 'collected';
+    // F249：表单期(reconcile/second-enter)不被 running 残留禁用——一评已结束，
+    // 主循环若还没退干净也不该挡住老师建表单/进二评。
+    b.disabled = formPhase || collectDone ? false
+      : (tailPhase ? (recheckBlocking || !!syncing) : (!!running || recheckBlocking || !!syncing));
+    b.textContent = formPhase || collectDone ? mainButtonText(act)
+      : ((!tailPhase && running) ? '批改中…'
+      : (recheckBlocking ? '正在复核…' : (syncing ? '同步中…' : mainButtonText(act))));
+    b.title = (formPhase || collectDone) ? mainButtonTip(act)
+      : ((!tailPhase && running) ? '正在批改，先别重复点'
+      : (recheckBlocking ? '复核子代理正在逐份判，判完会自动往下走'
+        : (syncing ? '正在逐份改回网站，等这一批走完再点' : mainButtonTip(act))));
+    b.classList.toggle('main-act-judge', act.kind === 'judge');
+  }
+  // 立即抽检只在批改进行中可用：闸门未过、任务结束、还没开始时都点不动
+  const au = $('btnAuditNow');
+  if (au) {
+    const ph = String((currentView && currentView.phase) || '');
+    au.disabled = !currentView || gated || ph === 'done' || (ph !== 'running' && ph !== 'trial');
+    au.title = au.disabled
+      ? (gated ? '难卷闸门没放行，先核对完这份' : '批改进行中才能立刻抽检')
+      : '立刻抽一批已批改的卷摆到「待核对」里，攒着看不打断批改';
+
+  }
+  renderTodoBar();
+}
+
+// 待办一屏：四个数字（待核对 / 待判 / 待复核 / 待同步），点哪个跳哪
+function renderTodoBar() {
+  const bar = $('todoBar');
+  if (!bar) return;
+  const v = currentView;
+  bar.hidden = !v;
+  if (!v) return;
+  // F129（2026-12-07 23:17）：尾卷期抽检池未核卷从 gate.items 消失，待办「核对」要和顶部/列表同口径——
+  // 有 auditPool 时数它（未核抽检卷），否则退回 gate.unresolved。
+  const reviewTodoN = (v.auditPool && v.auditPool.length)
+    ? v.auditPool.length
+    : (v.gate ? (v.gate.unresolved || []).length : 0);
+  const items = v ? [
+    { kind: 'review', el: 'todoReview', n: reviewTodoN },
+    // 「未给分归类」是分类入口，不是催办：老师想看就看，不看不影响批改
+    { kind: 'classify', el: 'todoClassify', n: Number(v.classifyGroups || 0), entry: true },
+    { kind: 'judge', el: 'todoJudge', n: Number(v.pendingJudgement || 0) }
+    // 2026-12-05：去掉「复核 N 份」pill——日常同类卷复核是后台活，不占催办入口（老师 12-03 口径）。
+    // 复核入口保留在核对页/日志里可看。
+    // 老师 2026-12-03 20:35 去掉「同步」pill；21:00 去掉「看改分」pill——
+    // AI 卷改分已直接回评，老师改分/看改分统一到同类卷的标注里，不再有独立入口。
+  ] : [];
+  let any = false;
+  items.forEach(it => {
+    const pill = bar.querySelector(`[data-todo="${it.kind}"]`);
+    const num = $(it.el);
+    if (num) num.textContent = String(it.n);
+    if (pill) pill.hidden = !it.n;
+    // F106/F107：三个 pill 都带进度条（像辅助批阅按钮）。
+    // 同类卷=子代理分组涉及份数/已批改份数（子代理活）；核对、判=老师已处理份数/对应总数（老师的活）。
+    let progDone = null, progTotal = 0, progTip = '';
+    if (it.kind === 'classify') {
+      progDone = Number(v.classifyCovered || 0);
+      progTotal = Number(v.done || 0);
+      progTip = `同类卷：子代理已分组涉及 ${progDone}/${progTotal} 份已批改；数字是组数，点进去看每个得分点下的写法`;
+    } else if (it.kind === 'review') {
+      progDone = Number(v.auditResolved || 0); progTotal = Number(v.auditTotal || 0);
+      progTip = `核对：你已核对 ${progDone}/${progTotal} 份`;
+    } else if (it.kind === 'judge') {
+      progDone = Number(v.judgeResolved || 0); progTotal = Number(v.judgeTotal || 0);
+      progTip = `判：你已定分 ${progDone}/${progTotal} 份难卷`;
+    }
+    if (pill && progDone != null) {
+      const pct = progTotal > 0 ? Math.max(0, Math.min(100, Math.round(progDone / progTotal * 100))) : 0;
+      pill.style.setProperty('--cl-progress', pct + '%');
+      pill.title = progTip;
+    }
+    // 「看改分」「未给分归类」只是入口，不算「待你处理」，别把「没有要你动手的」这句话顶掉
+    if (it.n && it.kind !== 'changed' && !it.entry) any = true;
+  });
+  // 同步 pill 已从 items 移除，显式藏掉静态元素（否则它保持上一次的显示状态）
+  const syncPill = bar.querySelector('[data-todo="sync"]');
+  if (syncPill) syncPill.hidden = true;
+  if ($('todoNone')) {
+    $('todoNone').hidden = any;
+    // F313：收集期这句"点主按钮继续批改"会误导（没派子代理、没在批改）
+    if (!any && collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done') {
+      $('todoNone').textContent = '正在过卷收集，不用动手；收集完成后点主按钮「收集完成·派8路」再判分';
+    } else if (!any) {
+      $('todoNone').textContent = '没有要你动手的，点右边主按钮继续批改就行';
+    }
+  }
+  // 离线并行批改：把队列进度摆出来。老师最该盯的是「判好还没回评」——
+  // 那个数大于 0 就意味着网站上还挂着 0 分。
+  // 开关关掉也照常显示：队列没结的卷还在网站上挂着 0 分，不能因为关了开关就看不见。
+  if ($('todoOffline')) {
+    const o = v.offline || {};
+    const left = (Number(o.wait) || 0) + (Number(o.sent) || 0) + (Number(o.graded) || 0) + (Number(o.undecided) || 0);
+    if (o.enabled || left > 0) {
+      // F323：收集期没派子代理、不判分——别显示"判分中/等判"，显示收集进度
+      if (collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done') {
+        $('todoOffline').innerHTML = `过卷收集 · 已下载 ${Number(currentView.passed) || 0} 份（未派子代理）`;
+        $('todoOffline').hidden = false;
+      } else {
+      const bits = [];
+      if (o.wait) bits.push(`等判 ${o.wait}`);
+      if (o.sent) bits.push(`判分中 ${o.sent}`);
+      if (o.graded) bits.push(`待录入 ${o.graded}`);
+      if (o.undecided) bits.push(`判不了 ${o.undecided}`);
+      $('todoOffline').innerHTML = `离线 ${o.lanes || 8} 路 · ` + (bits.length ? bits.join(' · ') : '空队列');
+      $('todoOffline').hidden = false;
+      }
+      $('todoOffline').title = o.enabled
+        ? `判好一批就立刻录一批（边判边录，判分不停）；最后 ${offlineKeepTail()} 份不提前交 0 分，改用软件自己判，免得网站判「批改完成」后回评窗口关掉。已录入 ${o.rescored || 0} 份`
+        : '离线并行批改已关，但这些卷还没结（网站上仍是 0 分）；点「判 N 份」定分写回去';
+    } else {
+      $('todoOffline').hidden = true;
+    }
+  }
+  // 该得分点本来就 0 分的卷不进复核队列（复核必然同判），但要让老师知道它们去哪了（§12③）
+  if ($('todoSkipZero')) {
+    const z = Number(v.recheckSkipZero || 0);
+    $('todoSkipZero').textContent = z ? `本来就 0 分 ${z} 份（不送复核）` : '';
+    $('todoSkipZero').hidden = !z;
+  }
+}
+
+// 立即抽检：额外开一次核对闸门，不动原有的周期计数
+async function auditNow() {
+  if (!currentSession) { toast('请先新建任务并开始批改', true); return; }
+  if (gateBlocking()) { toast('难卷闸门没放行，先核对完再抽检', true); return; }
+  const ph = String((currentView && currentView.phase) || '');
+  if (ph !== 'running' && ph !== 'trial') { toast('批改还没开始，暂时没有可抽的记录', true); return; }
+  const btn = $('btnAuditNow');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await window.api.sessionDraw();
+    if (!r.ok) { toast(r.error || '抽检失败', true); return; }
+    await refreshSession();
+    const n = (currentView && currentView.gate) ? currentView.gate.items.length : 0;
+    if (n) toast(`已抽出 ${n} 份摆到「待核对」里，看一份销一份；不影响批改`);
+    else toast('没有可抽的记录', true);
+  } finally {
+    // 不能无脑把按钮放开：抽检成功后会进入闸门，此时按钮必须保持禁用
+    updateStartButton();
+  }
+}
+
+async function approveGate() {
+  const r = await window.api.sessionApprove();
+  if (!r.ok) { toast(r.error, true); return; }
+  await refreshSession();
+  toast('已放行，继续批改');
+  runGradingLoop();
+}
+
+async function wakeWb() {
+  const btn = $('btnWakeWb');
+  if (btn) { btn.disabled = true; btn.textContent = '已复制'; }
+  try {
+    cfg = collectConfig();
+    await window.api.writeConfig(cfg);
+    const r = await window.api.wakeWorkbuddy();
+    if (r && r.copied) {
+      toast(r.launched
+        ? '已复制本次改卷指令并打开 WorkBuddy，粘贴发送即可'
+        : ('已复制本次改卷指令' + (r.error ? '；' + r.error : '，请到 WorkBuddy 粘贴发送')), !!(r.error && !r.launched));
+      } else {
+      toast((r && r.error) || '复制指令失败', true);
+    }
+  } catch (e) {
+    toast('复制指令失败：' + (e && e.message ? e.message : String(e)), true);
+  } finally {
+    if (btn) {
+      setTimeout(() => { btn.disabled = false; btn.textContent = '复制指令给 WorkBuddy'; }, 1800);
+    }
+  }
+}
+
+// 复核结束后把批改会话接回来：复核和批改可能用的是同一个 WorkBuddy 会话，
+// 复核指令是「盯 batch.json」，不重新唤醒就会一直停在那儿，task.json 没人接。
+// 这个文件标记只管流程，不碰任何分数。
+async function wakeGradeAgentIfNeeded() {
+  try {
+    if (cfg && cfg.aiMode && cfg.aiMode !== 'wbproxy') return;
+    const v = currentView || {};
+    if (v.phase === 'done' || Number(v.todo || 0) <= 0) return;
+    const w = await window.api.wakeWorkbuddy();
+    if (w && w.copied) {
+      toast(w.launched
+        ? '复核完成：已复制继续批改指令并打开 WorkBuddy，粘贴发送就接着批'
+        : ('复核完成：已复制继续批改指令' + (w.error ? '；' + w.error : '，请回 WorkBuddy 粘贴发送')), !!(w.error && !w.launched));
+    }
+  } catch (e) {
+    // 唤醒失败不能挡住后面的批改循环：软件仍会照常投卷，老师可手动点「复制指令给 WorkBuddy」
+  }
+}
+
+async function openSite() {
+  // 工作台的「后台连接阅卷网站」= 自动登录读取并直接接管，不弹网站窗口
+  await workspaceOpenSite('continue');
+}
+
+async function waitSiteReady() {
+  const t0 = Date.now();
+  while (Date.now() - t0 < 20000) {
+    const r = await window.api.siteReadPaper();
+    if (r.ok && (r.no || r.url)) return r;
+    await sleep(600);
+  }
+  return null;
+}
+
+function roundStep(v, step) {
+  const s = Number(step) > 0 ? Number(step) : 1;
+  return Number((Math.round(Number(v) / s) * s).toFixed(4));
+}
+
+// 网站输入框会按满分截断；软件先夹紧，避免本地记录与网站实际分值不一致
+function clampMaxScore(v) {
+  const m = Number(cfg.maxScore) || Number(((assignment || []).find(a => a.fullScore != null) || {}).fullScore);
+  return Number.isFinite(m) && m >= 0 ? Math.min(Number(v), m) : Number(v);
+}
+
+// 结构化得分点（§12）：AI 按评分标准逐点给的状态，是「同类卷按得分点收窄」的唯一依据。
+// 没有就返回空数组——绝不从 reason 文本反推（同一正则换个窗口能从 67 跳到 137，不可信）。
+function normalizeAiPoints(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  list.slice(0, 30).forEach((p, i) => {
+    if (!p || typeof p !== 'object') return;
+    const max = Number(p.max);
+    if (!Number.isFinite(max) || max <= 0) return;
+    let id = String(p.id || p.label || '').trim().replace(/\s+/g, '').slice(0, 24);
+    if (!id) id = `得分点${i + 1}`;
+    let uniq = id, n = 1;
+    while (seen.has(uniq)) { n++; uniq = `${id}#${n}`; }
+    seen.add(uniq);
+    const gotRaw = Number(p.got);
+    const got = Number.isFinite(gotRaw) ? Math.max(0, Math.min(max, gotRaw)) : 0;
+    out.push({
+      id: uniq,
+      label: String(p.label || '').trim().slice(0, 40),
+      max,
+      got: roundStep(got, cfg.scoreStep),
+      why: String(p.why || '').trim().slice(0, 80)
+    });
+  });
+  return out;
+}
+
+// AI 标注保留有效红框；标签分值按最终得分重新分配，避免“框还在但分数对不上”。
+// 只有定位不到任何有效框时才返回空数组，不再因为标签不一致把整组框全丢掉。
+function normalizeAiAnnotations(list, score, hard, reason, points) {
+  if (hard || score == null || !Array.isArray(list)) return [];
+  const step = Number(cfg.scoreStep) > 0 ? Number(cfg.scoreStep) : 1;
+  const unit = Math.min(step, 0.5);
+  const total = Math.max(0, Number(score));
+  let anns = list.slice(0, 20).map(a => ({
+    x: Math.max(0, Math.min(100, Number(a && a.x) || 0)),
+    y: Math.max(0, Math.min(100, Number(a && a.y) || 0)),
+    w: Math.max(0, Math.min(100, Number(a && a.w) || 0)),
+    h: Math.max(0, Math.min(100, Number(a && a.h) || 0))
+  })).filter(a => a.w >= 3 && a.h >= 2);
+  if (!anns.length || total <= 0) return [];
+  if (anns.length > Math.floor(total / unit + 1e-6)) {
+    anns = anns.slice(0, Math.max(1, Math.floor(total / unit + 1e-6)));
+  }
+  // 先从理由里提取实际给分点，如「给1分」「得分点1（1分）」
+  const hits = [];
+  const re = /(?:给|得|命中|记|计|得分点\d+（|（)\s*([0-9]+(?:\.[0-9]+)?)\s*分/g;
+  let m;
+  while ((m = re.exec(String(reason || ''))) !== null) {
+    const v = roundStep(Number(m[1]), step);
+    if (v > 0 && v <= total) hits.push(v);
+  }
+  let labels = null;
+  if (hits.length && hits.length <= anns.length && Math.abs(hits.reduce((a, b) => a + b, 0) - total) < 1e-6) {
+    anns = anns.slice(0, hits.length);
+    labels = hits;
+  } else {
+    labels = [];
+    let left = total;
+    const per = roundStep(total / anns.length, step);
+    for (let i = 0; i < anns.length; i++) {
+      const v = i === anns.length - 1 ? left : Math.max(unit, Math.min(left - unit, per));
+      labels.push(roundStep(v, step));
+      left = roundStep(left - labels[i], step);
+    }
+  }
+  // 有结构化得分点时，标签写成「第2空·1分」：红框和 points 一一对上，
+  // 老师看卷就知道这一处是哪个点得的，同类卷列表也能按点对齐。
+  // 数量对不上就退回纯分值，绝不硬配。
+  const scored = (Array.isArray(points) ? points : []).filter(p => p.got > 0);
+  const usePoint = scored.length === anns.length;
+  return anns.map((a, i) => {
+    const pid = usePoint ? scored[i].id : '';
+    return { ...a, score: labels[i], point: pid, label: pid ? `${pid}·${labels[i]}分` : `${labels[i]}分` };
+  });
+}
+
+function parseAiAnswer(text) {
+  let obj = null;
+  try { obj = JSON.parse(String(text)); }
+  catch {
+    const m = String(text).match(/\{[\s\S]*\}/);
+    if (m) { try { obj = JSON.parse(m[0]); } catch {} }
+  }
+  if (!obj) return { score: null, confidence: 0, reason: 'AI 返回不是 JSON：' + String(text).slice(0, 120), hard: true, points: [], annotations: [] };
+  let score = obj.score;
+  if (score === '' || score == null) score = null;
+  else {
+    score = Number(score);
+    if (!Number.isFinite(score)) score = null;
+    else {
+      score = roundStep(score, cfg.scoreStep);
+      score = Math.min(Number(cfg.maxScore) || score, Math.max(0, score));
+    }
+  }
+  let confidence = Number(obj.confidence);
+  if (!Number.isFinite(confidence)) confidence = null;
+  const reason = String(obj.reason || '');
+  const hard = obj.hard === true || score == null || (confidence != null && confidence < 0.5 && /看不清|无法|不确定|模糊|潦草/.test(reason));
+  const points = normalizeAiPoints(obj.points);
+  const annotations = normalizeAiAnnotations(obj.annotations, score, hard, reason, points);
+  return { score, confidence, reason, hard, points, annotations };
+}
+
+// 老师材料。**必须去重**：同一份文件常常既在「全部材料」里、又在「原题 / 评分标准」里各存一份，
+// 旧写法把三处都推一遍 —— 实测本次原题 8632 字推了 2 遍、评分标准 3821 字推了 2 遍，
+// prompt 从 30.8K 字虚胖到 18.4K 才算正常。每份卷都要付这个 prefill，白烧。
+function buildReferenceMaterials() {
+  const images = [];
+  const cands = [];
+  ['all', 'original', 'answer', 'rubric'].forEach(k => {
+    const m = materials[k] || {};
+    if ((m.text || '').trim()) cands.push({ label: MATERIAL_LABELS[k], name: '', text: String(m.text) });
+    (m.files || []).forEach(f => {
+      if (f.type === 'text' && (f.text || '').trim()) {
+        cands.push({ label: MATERIAL_LABELS[k], name: String(f.name || ''), text: String(f.text) });
+      } else if (f.type === 'image' && f.dataURL && images.length < 6) {
+        images.push(f.dataURL);
+      }
+    });
+  });
+  const norms = cands.map(c => c.text.replace(/\s+/g, ''));
+  const keep = cands.filter((c, i) => {
+    const n = norms[i];
+    if (!n) return false;
+    // 同一个内容已经在前面收过 → 丢
+    for (let j = 0; j < i; j++) if (norms[j] === n) return false;
+    // 被别的块整段包住（「全部材料」天然含原题和评分标准）→ 丢，留长的那个
+    for (let j = 0; j < norms.length; j++) {
+      if (j !== i && norms[j].length > n.length && norms[j].indexOf(n) >= 0) return false;
+    }
+    return true;
+  });
+  const textParts = keep.map(c => c.name
+    ? `【${c.label}：${c.name}】\n${c.text}`
+    : `【${c.label}（老师粘贴）】\n${c.text}`);
+  return { text: textParts.join('\n\n'), images };
+}
+
+// 老师判例：同一场考试里最贴近本次 std 的依据，后续评分必须参考。
+// 两个坑：① 不能只取最近 6 条，更早的意见也是本场同题判例；
+// ② feedback 链路写的是 feedbackComment，必须一起算，否则「待复核意见」永远进不了判例。
+const TEACHER_CASES_TYPICAL = 8;    // 典型判例上限：每类问题取一条，不堆大量重复
+const TEACHER_CASES_WEAK = 3;       // 「确认没问题」的判例最多补 3 条
+const TEACHER_CASES_CHARS = 2600;   // 字符预算，避免 prompt 越滚越大把评分拖慢
+const TEACHER_CASES_FIXES = 4;      // 「AI 判例理解纠正」最多带几条：只留最近被老师改回来的
+
+// 老师意见的读法：它是「对 AI 判分理由的补充/纠正」，不是另起一条标准。
+// 判例里必须先摆 AI 原判，再摆老师核定的分和补充说明，AI 才能顺着补充去理解同一个得分点。
+function clip60(s) {
+  const t = String(s || '').trim();
+  return t.length > 60 ? t.slice(0, 60) + '…' : t;
+}
+
+// 软件自己写的流程性理由不算判例内容，别塞进 prompt 干扰判断
+const CASE_REASON_NOISE = /^(教师看原卷后回评难卷|同类卷统一改分|难卷先暂交0分|暂交 0 分)$/;
+
+// 「这条意见针对哪个得分点」显示成一句话：第一空 · 得分点2（CO2补偿点更低）
+function pointTagText(t) {
+  if (!t || !t.k) return '';
+  const n = String(t.name || '').trim();
+  const lb = String(t.label || '').trim();
+  if (n && lb) return `${n}（${lb}）`;
+  return n || lb;
+}
+
+function teacherCaseText(r) {
+  if (!r) return '';
+  const clean = s => String(s || '').trim().replace(/[。；;，,]+$/, '');
+  const op = clean(r.teacherComment || r.feedbackComment);
+  let tr = clean(r.teacherReason);
+  if (CASE_REASON_NOISE.test(tr)) tr = '';
+  const parts = [];
+  if (op) parts.push(`老师补充：${op}`);
+  // 判例必须写清针对哪个点：只写「老师核定 X 分」，AI 会拿它去套整卷，
+  // 得分点1 的判法被套到得分点2 上就是这么来的（老师 15:17 要的）。
+  const pt = r.teacherPoint || r.feedbackPoint;
+  if (pt && pt.k) {
+    const got = pt.got == null ? '' : `，该点原判 ${pt.got} 分${pt.max != null ? ` / 满分 ${pt.max}` : ''}`;
+    parts.push(`这条意见针对「${pointTagText(pt)}」${got}`);
+  }
+  if (tr && tr !== op) parts.push(`老师理由：${tr}`);
+  // AI 原判已由调用方拼在行首，这里不再重复
+  return parts.join('；');
+}
+
+// 空白卷（0 分、理由里写明空白/未作答、且没有红框）不进判例
+function isBlankPaperRec(r) {
+  if (!r || Number(r.score) !== 0) return false;
+  const text = `${r.reason || ''} ${r.teacherComment || ''} ${r.feedbackComment || ''}`;
+  if (!/空白|未作答|未作|未写|没写|白卷/.test(text)) return false;
+  return !(Array.isArray(r.annotations) && r.annotations.length);
+}
+
+function buildTeacherCaseNotes() {
+  const recs = (currentSession && currentSession.records) || [];
+  const strong = [], weak = [];
+  recs.forEach(r => {
+    if (!r || r.score == null) return;
+    if (isBlankPaperRec(r)) return;
+    // 必须老师真的核定过（核对 / 改分 / 回评）才算判例：
+    // 只是被标了「待按此意见复核」的卷还没定论，尤其暂交 0 分的卷不能教 AI 给 0 分。
+    const reviewed = !!(r.allReviewed || r.reviewedAt || /教师/.test(String(r.source || '')));
+    if (!reviewed) return;
+    if (r.pendingReview && !r.reviewedAt) return;
+    const opinion = String(r.teacherComment || r.feedbackComment || r.teacherReason || '').trim();
+    const changed = r.aiScore != null && Number(r.score) !== Number(r.aiScore);
+    const byTeacher = /教师/.test(String(r.source || ''));
+    if (!opinion && !changed && !byTeacher && !r.allReviewed) return;
+    (opinion || changed || byTeacher ? strong : weak).push(r);
+  });
+
+  // 「只挑典型的」：同一条补充意见只作为一条判例，优先留带红框的那份（老师对照得分点最方便）
+  const picked = [];
+  const seen = new Set();
+  strong.slice().reverse().forEach(r => {
+    const opinion = String(r.teacherComment || r.feedbackComment || r.teacherReason || '').replace(/\s+/g, '');
+    const key = opinion ? `op:${opinion}` : `sc:${r.score}`;
+    if (seen.has(key)) {
+      // 同一意见已收录：只有当已收录那份没红框、这份有红框时才替换
+      const idx = picked.findIndex(x => x.key === key);
+      if (idx >= 0 && !picked[idx].hasBox && Array.isArray(r.annotations) && r.annotations.length) {
+        picked[idx] = { key, r, hasBox: true };
+      }
+      return;
+    }
+    if (picked.length >= TEACHER_CASES_TYPICAL) return;
+    seen.add(key);
+    picked.push({ key, r, hasBox: !!(Array.isArray(r.annotations) && r.annotations.length) });
+  });
+  // 「确认没问题」的只补少量，够 AI 知道哪些写法可以放行即可
+  const weakPicked = weak.slice(-TEACHER_CASES_WEAK);
+
+  const lines = [];
+  let used = 0, dropped = 0;
+  picked.map(x => x.r).concat(weakPicked).forEach(r => {
+    // 先摆 AI 原判，再摆老师核定分和补充，形式和老师核对时的思考顺序一致
+    const aiPart = r.aiScore != null
+      ? `AI 原判 ${r.aiScore} 分${String(r.reason || '').trim() ? `（${clip60(r.reason)}）` : ''}`
+      : (String(r.reason || '').trim() ? `AI 判断：${clip60(r.reason)}` : 'AI 判断');
+    const extra = teacherCaseText(r);
+    const line = `- 卷号 ${r.no || '难卷'}：${aiPart} → 老师核定 ${r.score} 分${extra ? `；${extra}` : ''}`;
+    if (used + line.length > TEACHER_CASES_CHARS && lines.length) { dropped++; return; }
+    lines.push(line);
+    used += line.length + 1;
+  });
+  if (!lines.length && !recs.some(r => r && r.recheckConflict)) return '';
+  // 老师亲手推翻过 AI 的复核结论：这几条是 AI 把判例套错了的地方，必须原样摆给 AI 看。
+  // 只写「老师核定 X 分」是不够的——AI 会以为自己的判法没错，下一批照样套同一个错口径。
+  const fixes = recs
+    .filter(r => r && r.recheckConflict && r.score != null)
+    .slice(-TEACHER_CASES_FIXES)
+    .map(r => {
+      const c = r.recheckConflict || {};
+      const aiSc = c.score == null ? null : Number(c.score);
+      const teSc = Number(r.score);
+      const dir = aiSc == null ? '' : (teSc > aiSc ? 'AI 判低了' : 'AI 判高了');
+      const op = String(r.teacherComment || r.feedbackComment || '').trim();
+      return `- 卷号 ${r.no || '难卷'}：同一写法 AI 按判例判 ${aiSc == null ? '—' : aiSc + ' 分'}，老师改成 ${teSc} 分${dir ? `（${dir}）` : ''}${op ? `；老师补充：${clip60(op)}` : ''}`;
+    });
+  const body = lines.join('\n');
+  const tail = dropped
+    ? `（本场共 ${lines.length + dropped} 条可作判例，按典型程度列出 ${lines.length} 条）\n${body}`
+    : body;
+  if (!fixes.length) return tail;
+  const blocks = [];
+  if (tail) blocks.push(tail, '');
+  blocks.push(
+    '【AI 判例理解纠正（老师亲手改回来的，必须据此修正口径）】',
+    ...fixes,
+    '纠正记录的读法：这些分是老师在**同一份卷、同一个得分点**上对 AI 判法的直接否定。再遇到同样写法，一律按老师改后的分判，不要退回原来那套更严/更松的理解。'
+  );
+  return blocks.join('\n');
+}
+
+function buildPrompt(paper, referenceText) {
+  const list = (cfg.assignment || []).map(a => `- ${a.no || '题目'}：${a.title || '按上传的评分标准给分'}${a.fullScore != null ? `（满分 ${a.fullScore}）` : ''}`).join('\n');
+  const teacherNotes = buildTeacherCaseNotes();
+  return [
+    '你是严格的阅卷评分助手。只依据老师给出的评分标准给分，不得自行增加或删减给分点。',
+    '',
+    '【本次确认过的题目分配】',
+    list || '（未列出，按老师材料判断）',
+    '',
+    '【页面识别题目】',
+    String(paper.title || paper.pageTitle || ''),
+    '【页面识别满分】' + (paper.fullScore == null ? '未识别' : paper.fullScore),
+    '【本次满分】' + cfg.maxScore,
+    '【给分步长】' + cfg.scoreStep,
+    '',
+    '【老师提供的材料（原题 / 答案 / 评分标准）】',
+    referenceText || '（未提供文字材料）',
+    '',
+    '【本次评分标准（最高优先，冲突时一律以此为准）】',
+    cfg.rubric || '（未提供）',
+    '',
+    '【老师补充过的判例（同一场考试的真实判例）】',
+    teacherNotes || '（暂无）',
+    '判例的读法：老师的话是在 AI 原判基础上补充/纠正**同一个得分点**的判法（例如「存在比较时没写 McG，就无法说明哪个组更大，所以该点不得分」），不是另起一条新标准。遇到同类卷面，按补充后的口径判断同一个得分点，不要自行扩大成新规则。',
+    '',
+    '【判定规则】',
+    '- 标准写清的分值必须照给，不能四舍五入到标准之外的分数。',
+    '【逐空对位·答非所问不给分·老师 2026-12-08 10:28 定】每个得分点必须到它**对应的那个空位**找答案，不能扫整张卷看到相关词就给分：①先把评分标准每个得分点对应到卷面具体空位（如「你的观点：」「理由：」、①②③那行各是一个空）；②逐空只读**写在这个空里**的内容判该空的分，别处写的再像也不算；③答非所问 got=0——该空写的内容完全不是在回答这个空的问题（如「理由：」空写净光合速率数值而非曲线对比），才叫答非所问；④绝不把写在 A 空的话挪去给 B 空的分。',
+    '【否定意思按语境·老师 10:28 纠正】标准写「写出否定意思即可」时不要死抠有没有「不认同」三个字：题目问「该曲线是否说明了X？」学生答「未说明/无法说明/不能说明/未体现/没说明」就是否定（该曲线没有说明X），算否定意思、给1分（软件本地粗分也把「未说明/不能说明」判为否定，口径一致）。只有明确肯定（说明了/能说明）或答非所问才不得分。',
+    '- 看不清、答案超出标准覆盖范围、或无法唯一确定给分时，判为难卷：hard=true，score=null，不要猜分。',
+    '- 其余情况给出 score，并在 reason 里按给分点逐点说明「学生写了什么→得/不得分原因」。',
+    '',
+    '【输出要求·理由怎么写（老师 2026-12-08 10:03 定）】reason 按得分点逐点写，每个点一句「学生实际写了什么（概括、不抄原文）→ 因为什么原因得/不得分」，几个点就写几句，200 字以内。**理由的目的是让老师扫一眼就能判断你判得对不对**，所以每点都要有卷面依据 + 得分原因；不要复述评分标准原文、不要写推理过程、不要加前言后语。',
+    '【返回格式】只返回严格 JSON，不要 Markdown，不要解释文字：',
+    '{"score": 数字或null, "confidence": 0到1的数字, "reason": "得分点1：学生写了___，得1分（原因）；得分点2：学生写了___，未得分（原因）", "points": [{"id":"得分点1","max":1,"got":1,"why":"学生写了___，得1分（原因）"}], "hard": true或false, "annotations": [{"x":0,"y":0,"w":0,"h":0,"score":1,"label":"1分"}]}',
+    'annotations 给得分点红框：x/y/w/h 是相对原卷图的百分比(0-100)，label 写该点得分。',
+    '【红框定位·必读】原卷图上部(y约0-20%)通常是印刷体题干、题号、得分点标签——**绝对不要框这些**；学生手写答案在题干下方的作答区(y约25-85%)。红框必须落在手写笔迹上、完整包住该得分点那一整段手写答案，不要框到印刷体题干/标签/空白横线/批改痕迹。',
+    '【宁缺勿错】若你无法从图上分辨手写答案的确切位置，或框只能落在题干/标签上，就给 annotations:[]（空数组）——错框比无框更糟。绝对不要把框放在图片顶部 20% 内。',
+    '所有 annotation 的分数标签相加必须等于 score，数量也要与理由里实际给分的点一致；只要有一个框定位不准或分值对不上，就给空数组，不要给近似框。'
+  ].join('\n');
+}
+
+// 难卷辅助意见：AI 第一次判不了也要给老师一份「倾向 + 理由」，只辅助、不定分。
+// 老师 2026-11-30：「难卷 AI 也要给意见，辅助老师判卷。」
+function buildHardOpinionPrompt(rec) {
+  const refs = buildReferenceMaterials();
+  const notes = buildTeacherCaseNotes();
+  const doubt = String(rec.offlineDoubt || rec.reason || rec.recheckDoubt || '之前未能唯一确定给分').trim();
+  return [
+    '你是难卷辅助判卷助手。这份卷之前被判为难卷，现在只给老师一份辅助意见，不替老师定最终分。',
+    '',
+    '【本次评分标准】',
+    cfg.rubric || '（未提供）',
+    '',
+    '【原题 / 答案 / 评分细则】',
+    refs.text || '（未提供文字材料）',
+    '',
+    '【老师判例】',
+    notes || '（暂无）',
+    '',
+    `【这一份之前判不了的原因】${doubt}`,
+    '',
+    '【要求】',
+    '- 再看一遍原卷，按评分标准逐点说明学生写了什么、哪些点能计分、哪些点不能计分。',
+    '- 可以给出「倾向几分」和主要卡点，但必须说明这只是参考；看不清的地方直说看不清，不要猜字。',
+    '- 不写 annotations/红框（红框由专门的标注子代理负责），不改任何记录分数。',
+    '- opinion 不超过 160 字，直接写给老师看的话，不要复述评分标准原文。',
+    '',
+    '【返回格式】只返回严格 JSON：',
+    '{"opinion":"给老师的辅助意见","possibleScore":数字或null}'
+  ].join('\n');
+}
+
+async function generateHardOpinion(no) {
+  if (reviewReadOnly) { toast('归档任务只读，不能生成新意见', true); return; }
+  const rec = ((currentSession && currentSession.records) || []).find(r => String(r.no) === String(no));
+  if (!rec) { toast('未找到这份答卷', true); return; }
+  const localImage = rec.image || await recordImage(rec);
+  if (!localImage) { toast('这份卷没有本地原图，暂时没法生成辅助意见', true); return; }
+  if (!window.api.sessionHardOpinion) { toast('当前版本不支持保存 AI 辅助意见，请升级后重试', true); return; }
+  const btn = $('btnGenHardOpinion');
+  if (btn && btn.dataset.busy === '1') return;
+  if (btn) { btn.dataset.busy = '1'; btn.disabled = true; btn.textContent = '生成中…'; }
+  try {
+    const refs = buildReferenceMaterials();
+    const ai = await window.api.aiScore({
+      images: [localImage, ...refs.images],
+      prompt: buildHardOpinionPrompt(rec),
+      ai: getAiParams()
+    });
+    if (!ai || !ai.ok) throw new Error((ai && ai.error) || '评分会话没有返回意见');
+    let data = {};
+    try {
+      const m = String(ai.answer || '').match(/\{[\s\S]*\}/);
+      if (m) data = JSON.parse(m[0]);
+    } catch (e) {}
+    const opinion = String(data.opinion || data.reason || ai.answer || '').trim();
+    if (!opinion) throw new Error('AI 返回里没有可用意见');
+    const r = await window.api.sessionHardOpinion({
+      no: String(no), opinion, possibleScore: data.possibleScore, by: 'AI'
+    });
+    if (!r || !r.ok) throw new Error((r && r.error) || '保存意见失败');
+    toast('AI 辅助意见已生成，只作参考，分数仍由你定');
+    await refreshSession();
+    renderReviewItem();
+    renderPendingReviews();
+  } catch (e) {
+    toast('生成 AI 辅助意见失败：' + ((e && e.message) || String(e)), true);
+  } finally {
+    if (btn && btn.isConnected) { delete btn.dataset.busy; btn.disabled = false; btn.textContent = '生成意见'; }
+  }
+}
+
+// 每成功提交一份新答卷，网站「已阅量」+1；待批改随网站真实进度递减
+async function noteSiteSubmitted() {
+  if (siteReadCountHint < 0) {
+    siteReadCountHint = Math.max(0, Number((currentSession && currentSession.config && currentSession.config.siteReadCount) || 0));
+  }
+  siteReadCountHint = Math.max(0, Math.floor(siteReadCountHint) + 1);
+  cfg.siteReadCount = siteReadCountHint;
+  try { await window.api.writeConfig(cfg); } catch (e) {}
+}
+
+// 换卷耗时采样（老师 02:04：真站录入可能是瓶颈，假站 2.7 秒/份、真站约 6 秒/份）。
+// 每次「提交 → 拿到下一份」记一次耗时，滑窗 20 次取均值；超过判分速度就提醒一次。
+const siteSwap = { n: 0, avgMs: 0, lastMs: 0, samples: [] };
+function noteSwap(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  siteSwap.n++;
+  siteSwap.lastMs = ms;
+  siteSwap.samples.push(ms);
+  if (siteSwap.samples.length > 20) siteSwap.samples.shift();
+  siteSwap.avgMs = Math.round(siteSwap.samples.reduce((a, b) => a + b, 0) / siteSwap.samples.length);
+  // 真站换卷 6 秒/份 = 10 份/分，比 8 路判分（约 12~13 份/分）慢 → 录入会变瓶颈。
+  // 只在第一次判定时提醒一次，不反复弹。
+  try {
+    const judgeMs = Number(window.__jyLastJudgeMs || 0);
+    if (!window.__jySwapWarned && judgeMs > 0 && siteSwap.avgMs > judgeMs * 2.2 && siteSwap.samples.length >= 5) {
+      window.__jySwapWarned = true;
+      toast(`网站换卷 ${(siteSwap.avgMs / 1000).toFixed(1)} 秒/份，比判分慢：录入会变成瓶颈，后面进度会被换卷卡住（这是网站的物理上限，不是软件卡）`, false);
+    }
+  } catch (e) {}
+}
+async function waitNextPaper(oldNo) {
+  const swapT0 = Date.now();
+  let last = null;
+  for (let i = 0; i < 3; i++) {
+    last = await window.api.siteWaitNext(oldNo, 20000);
+    if (last && last.ok) { noteSwap(Date.now() - swapT0); return last; }
+    // 等待失败（不管是主进程兜底抢答，还是网站根本没换卷）：先把受控窗口叫回来再试一次。
+    // 隐藏窗口下网页的 DOM 度量（rect/opacity）全是 0，零分确认之类的按钮会判不出可见、
+    // 点不掉，于是 0 分没提交、网站也不换卷 —— 一次 show 就能把这一整类问题绕过去。
+    // 但只「瞄一眼」：以前是 siteShowWindow + siteSetSilent(false)，而那份非静默永不恢复，
+    // 之后每次换卷慢一点网站就自己弹到老师脸上（老师 2026-11-30 明确要求完全静默）。
+    if (last && !last.ok) {
+      // 老师 2026-12-03 16:32：批改全部完成后网站已经停在回评页，换卷不会再来，
+      // 这时再 site-peek 把网站弹到老师脸上纯属打扰（截图反馈）。收尾阶段一律不 peek。
+      const finished = (typeof allWorkDone === 'function') && allWorkDone();
+      if (!finished) {
+        if (window.api.sitePeek) {
+          try { await window.api.sitePeek({ ms: 3000 }); } catch (e) {}
+        } else {
+          try { await window.api.siteShowWindow(); } catch (e) {}
+          try { await window.api.siteSetSilent(false); } catch (e) {}
+        }
+      }
+    }
+    // F253：换卷失败时也可能正是网站 tinyint 溢出停判——这里也检测一次，有错就自动重登。
+    // （主循环的 20 秒轮询在 await waitNextPaper 期间走不到，必须在等待内部也覆盖。）
+    try {
+      const sr = await window.api.siteReadStatus().catch(() => null);
+      if (sr && sr.siteError) { await reloginOnSiteError(sr.siteError); return { ok: false, error: '网站报错，已自动重新登录，请等恢复后重试' }; }
+    } catch (e) {}
+    if (i < 2) {
+      toast('网站还在换卷，正在自动重试，不用手动操作');
+      await sleep(200);
+    }
+  }
+  return last || { ok: false, error: '等待换卷超时' };
+}
+
+// ---------- 离线并行批改（先过卷、几路子代理并行判、凑批回评补真分） ----------
+// 为什么这么干：网站换一份卷只要 3~4 秒，模型判一份中位 34 秒 —— 慢在判分，不在网站。
+// 所以先「过卷」把网站喂饱（暂交 0 分立刻换下一份），判分交给几路子代理拿本地原图并行判，
+// 判好攒够一批再一次性走网站「回评」把真分写回去。
+function offlineOn() { return !!(cfg && cfg.offline && cfg.offline.enabled); }
+function offlineLanesN() {
+  return Math.max(1, Math.min(8, Math.floor(Number(cfg && cfg.offline && cfg.offline.lanes) || 8)));
+}
+// 末尾留几份不提前交 0 分（改用软件自己判）：全交完网站会判「批改完成」，回评窗口一关，
+// 前面那些 0 分就再也改不回来了。老师默认 12 份。
+function offlineKeepTail() {
+  const n = Number(cfg && cfg.offline && cfg.offline.keepTail);
+  return Math.max(0, Math.min(40, Number.isFinite(n) ? Math.floor(n) : 12));
+}
+// F283/F284（2026-12-10 一评重构）：收集模式三子阶段——
+//   'collect'    1期：只过卷下载+攒本地收集表，不派活不录入（collectFirstOn()=true）
+//   'dispatched' 2期已派活：卷已收齐，恢复录入/进度/派活补位，但不再过卷
+//   'ready'      判满待命：8路判完，等老师手动切尾卷
+// 【权威源=会话 s.offlinePhase，不是 config】：config 会被 sessionOpen 用会话快照覆盖（切会话/重开就丢phase），
+// 会话才是跟任务走的 truth。collectFirst 开关启动前手动设 config，建会话时固化进会话。
+// 无 collectFirst 或未知值 = 旧流程（collectFirstOn()=false）。
+function collectPhase() {
+  const s = currentSession;
+  return s ? String(s.offlinePhase || '') : '';
+}
+function collectFirstOn() { return collectPhase() === 'collect'; }
+function collectDispatched() { return collectPhase() === 'dispatched'; }
+function collectReady() { return collectPhase() === 'ready'; }
+// 收集阶段过卷到留尾点时的统一短路（feedDone 的两种状态共用）：写收集完成标记+提示，返回 true=已短路、主循环不再往下走。
+async function collectFeedDoneShortCircuit(keepTail, passedN) {
+  if (!collectFirstOn()) return false;
+  // F326b（老师「新版本要修复类似问题」）：写完成标记+报完成前**先核对真收够没有**——
+  // 目标 = total - keepTail - 外部卷基线；passedN 没到就绝不写标记/绝不振"完成"，返回false继续过卷。
+  // 这样即使上层 feedDone 因 siteDone 虚高误判，这里也能兜住、不再误报完成/停过卷。
+  const extBase = Math.max(0, Number((cfg && cfg.siteExternalRead) || 0));
+  const total = Number(currentView && currentView.total) || 0;
+  const target = Math.max(0, total - keepTail - extBase);
+  if (target > 0 && Number(passedN) < target) {
+    try { window.api.tailDiagWrite('collect-done-rejected', { passedN, target, keepTail, extBase }); } catch (e) {}
+    return false;
+  }
+  try { await window.api.collectMarkComplete(); } catch (e) {}
+  // F330：收集满立即建静态分区清单（pK/batch.json）——2期开会话派8路时各读自己的 batch 判完为止
+  try {
+    const br = await window.api.gradeBuildStaticBatches();
+    if (br && br.ok) toast(`一评收集完成 ${passedN} 份（留尾 ${keepTail}）：已按 ${br.lanes.length} 路建静态清单，开会话派8路各判各的`, false, 12000);
+    else toast(`一评收集完成 ${passedN} 份，建静态清单失败：${br && br.error || '?'}; 可点主按钮重试`, true, 12000);
+  } catch (e) {
+    toast(`一评收集完成 ${passedN} 份（建静态清单异常：${e && e.message || e}）`, true, 12000);
+  }
+  return true;
+}
+function offlineBatchN() {
+  return Math.max(1, Math.min(200, Math.floor(Number(cfg && cfg.offline && cfg.offline.batchSize) || 30)));
+}
+function syncOfflineUI() {
+  const on = !!($('offlineOn') && $('offlineOn').checked);
+  if ($('offlineFields')) $('offlineFields').hidden = !on;
+  if ($('btnOfflineAgents')) $('btnOfflineAgents').hidden = !on;
+}
+
+// 多通道面板：复核和离线批改共用（同一套 lane 概念，只是指令不同）
+let lanePanelKind = 'offline';
+
+function lanePanelOpen(kind) {
+  lanePanelKind = kind === 'recheck' ? 'recheck' : 'offline';
+  const view = $('offlineAgentsView');
+  if (!view) return;
+  const title = view.querySelector('.mini-head b');
+  if (title) title.textContent = lanePanelKind === 'recheck' ? '启动各路复核子代理' : '启动各路批改子代理';
+  const hint = view.querySelector('.mini-hint');
+  if (hint) {
+    hint.textContent = lanePanelKind === 'recheck'
+      ? '复核已经拆成几路，但只需要一条指令：粘到当前这个会话里，它会一条消息并行起全部复核子代理，不用开多个对话。这一屏只是看每路判到哪了。'
+      : '每一路都要在 WorkBuddy 里开一个新会话，粘一次对应那一路的指令。四路互不干扰，判完会自动接下一批。';
+  }
+  view.hidden = false;
+  if ($('offlineLaneList')) $('offlineLaneList').dataset.kind = lanePanelKind;
+}
+
+function laneRowHtml(k, state, withCopy, label) {
+  const noText = label || `第 ${k} 路`;
+  const copyAttr = typeof k === 'number' ? String(k) : '';
+  return `<div class="offline-lane-row" data-lane="${typeof k === 'number' ? k : String(k)}">`
+    + `<span class="lane-no">${noText}</span>`
+    + `<span class="lane-state">${state}</span>`
+    // 复核只有一条总控指令（会话内并行派生），逐路按钮会误导老师去开多个对话，所以不给
+    + (withCopy === false || !copyAttr ? '' : `<button class="btn tiny" data-copy-lane="${copyAttr}">复制指令</button>`)
+    + `</div>`;
+}
+
+function renderOfflineLanes(status) {
+  const list = $('offlineLaneList');
+  if (!list || lanePanelKind !== 'offline') return;
+  const n = (status && Number(status.lanes)) || offlineLanesN();
+  const laneState = (status && status.laneState) || [];
+  list.dataset.kind = 'offline';
+  list.innerHTML = Array.from({ length: n }, (_, i) => {
+    const st = laneState.find(x => Number(x.lane) === i + 1) || {};
+    // 心跳是「这一路到底接上没有」的唯一硬证据：子代理每轮轮询都写一次，
+    // 90 秒没写就当它没接上（或者已经退出了），别再让老师干等。
+    const seen = st.lastSeenSec == null ? null : Number(st.lastSeenSec);
+    const online = seen != null && seen <= 90;
+    const pending = Number(st.pending) || 0;
+    const stopped = !!st.stopped;
+    const ago = seen == null ? '没接过活'
+      : (seen < 90 ? `${seen} 秒前` : `${Math.round(seen / 60)} 分钟前`);
+    const work = st.busy
+      ? `判分中 <b>${Number(st.done) || 0}/${Number(st.total) || 0}</b> 份`
+      : (pending > 0 ? `还有 <b>${pending}</b> 份没判` : '空闲，等新卷');
+    // 五种状态分开说：已收工 / 在线 / 有活但掉线 / 本轮已判完 / 待命。
+    // 判满但没写最后心跳的路（实测第 3 路 10/10）按「已完成」认，不再误报掉线。
+    const doneAll = Number(st.total) > 0 && Number(st.done) >= Number(st.total);
+    const dot = stopped ? '<span style="color:#8a9099">●</span> 已收工'
+      : (online ? '<span style="color:#2e9e5b">●</span> 在线'
+        : (pending > 0
+          ? (seen == null ? '<span style="color:#c0392b">●</span> 未接' : '<span style="color:#c0392b">●</span> 掉线')
+          : (doneAll ? '<span style="color:#8a9099">●</span> 已完成' : '<span style="color:#8a9099">○</span> 待命')));
+    return laneRowHtml(i + 1, `${dot} · ${work}（${ago}）`);
+  }).join('');
+  // 标注子代理单独一行：老师能从这里看出红框是不是另起一路在画，而不是混在评分里。
+  const ann = status && status.annotation;
+  if (ann && ann.everActive) {
+    const aSeen = ann.lastSeenSec == null ? null : Number(ann.lastSeenSec);
+    const aOnline = aSeen != null && aSeen <= 90;
+    const aPending = Number(ann.pending) || 0;
+    const aTotal = Number(ann.total) || 0;
+    const aDone = Number(ann.done) || 0;
+    const aAgo = aSeen == null ? '没接过活'
+      : (aSeen < 90 ? `${aSeen} 秒前` : `${Math.round(aSeen / 60)} 分钟前`);
+    const aDot = ann.stopped ? '<span style="color:#8a9099">●</span> 已收工'
+      : (aOnline ? '<span style="color:#2e9e5b">●</span> 在线'
+        : (aPending > 0 ? '<span style="color:#c0392b">●</span> 掉线'
+          : (aTotal > 0 ? '<span style="color:#8a9099">●</span> 已完成' : '<span style="color:#8a9099">○</span> 待命')));
+    const aWork = aPending > 0 ? `标框中 <b>${aDone}/${aTotal}</b> 份`
+      : (aTotal > 0 ? `本轮 <b>${aDone}/${aTotal}</b> 份已标框` : '空闲，等评分结论');
+    list.innerHTML += laneRowHtml('annotate', `${aDot} · ${aWork}（${aAgo}）`, false, '红框标注');
+  }
+  // 同类卷分类子代理单独一行：它不判分、不画框，老师要能一眼看出它在不在。
+  const cls = status && status.classify;
+  if (cls && cls.everActive) {
+    const cSeen = cls.lastSeenSec == null ? null : Number(cls.lastSeenSec);
+    const cOnline = cSeen != null && cSeen <= 90;
+    const cAgo = cSeen == null ? '没接过活'
+      : (cSeen < 90 ? `${cSeen} 秒前` : `${Math.round(cSeen / 60)} 分钟前`);
+    const cDot = cls.stopped ? '<span style="color:#8a9099">●</span> 已收工'
+      : (cOnline ? '<span style="color:#2e9e5b">●</span> 在线'
+        : '<span style="color:#c0392b">●</span> 掉线');
+    const cWork = Number(cls.groups) > 0 ? `已分出 <b>${Number(cls.groups)}</b> 组` : '等待已录入真分';
+    list.innerHTML += laneRowHtml('classify', `${cDot} · ${cWork}（${cAgo}）`, false, '同类卷分类');
+  }
+  renderEta(status);
+}
+
+// 复核批次刚建好：把这一批拆成哪几路摆出来（只看进度，不需要逐路复制指令）
+function renderRecheckLanes(lanes, doneMap) {
+  const list = $('offlineLaneList');
+  if (!list) return;
+  list.dataset.kind = 'recheck';
+  list.innerHTML = (lanes || []).map(L => {
+    const done = doneMap && doneMap[L.lane] ? doneMap[L.lane] : 0;
+    const total = Number(L.total) || 0;
+    return laneRowHtml(L.lane, done >= total && total > 0
+      ? `判完（<b>${total}</b> 份）`
+      : `待判 <b>${Math.max(0, total - done)}</b> / ${total} 份`, false);
+  }).join('');
+}
+
+async function refreshOfflineLanes() {
+  if (lanePanelKind !== 'offline') return;
+  try { renderOfflineLanes(await window.api.offlineStatus()); } catch (e) {}
+}
+
+async function startOfflineAgents() {
+  lanePanelOpen('offline');
+  await refreshOfflineLanes();
+}
+
+function closeOfflineAgents() {
+  if ($('offlineAgentsView')) $('offlineAgentsView').hidden = true;
+}
+
+// 判好的那一批走网站「回评」把真分写回去，写完把占位 0 分换成真分
+// F352（老师18:39「其余时期只有回评一条路」）：回评必须单实例——F338看门狗每5秒一轮，
+// 但一轮16份要1-2分钟，下一轮并发操作同一受控窗口互相踩→689份只成零星5份。
+// 用包装函数加锁：原逻辑改名 _impl，包装层负责加锁/解锁，所有早return都能解锁。
+let rescoreBatchRunning = false;
+async function offlineRescoreBatch(limit) {
+  if (rescoreBatchRunning) return { done: 0, fail: 0, dropped: 0, total: 0, stopped: 'busy', busy: true };
+  rescoreBatchRunning = true;
+  try { return await offlineRescoreBatchImpl(limit); }
+  finally { rescoreBatchRunning = false; }
+}
+async function offlineRescoreBatchImpl(limit) {
+  const st = { done: 0, fail: 0, dropped: 0, total: 0, stopped: '' };
+  let plan = null;
+  try { plan = await window.api.offlineRescorePlan(); } catch (e) { plan = null; }
+  if (!plan || !plan.ok) { st.stopped = (plan && plan.error) || '读离线队列失败'; return st; }
+  // 原来每批只录 rollSize（8 路=8 份），录入时软件会离开阅卷页，恢复一次就是 3 秒左右，
+  // 100 份要恢复十几次。现在只要判分已经攒出 backlog，就把这一批扩到「两路一轮」；
+  // 仍是「够一路一轮就录」，不会为了凑批推迟第一次回评。过完卷/全掉线时照旧全录。
+  const baseCap = Math.max(1, Number(limit) || Number(plan.rollSize) || offlineBatchN());
+  const burstCap = Math.max(baseCap, offlineLanesN() * 2);
+  const cap = Math.max(1, Math.min(burstCap, plan.items.length));
+  const items = plan.items.slice(0, cap);
+  st.total = items.length;
+  if (!items.length) return st;
+  const opened = await ensureSiteOpen();
+  if (!opened.ok) { st.stopped = opened.error || '阅卷窗口打不开'; return st; }
+  for (const it of items) {
+    // 回评靠密号 + 提交时间在批阅记录里认行，没有密号根本定位不到 —— 这种只能交回老师
+    if (!it.paperSecret) { st.fail++; continue; }
+    const rec = (currentSession.records || []).find(r => String(r.no) === String(it.no)) || it;
+    let r = null;
+    try {
+      // 单份回评最长 150 秒：正常一份是「开面板 1.2s + 认行 0.5s + 填分提交 1s」不到 5 秒；
+      // 超过 150 秒一定是某一步的网页 promise 没回来（定位逐张比对也会在这里被截断），
+      // 与其为了这一份把整轮挂死，不如记成失败、继续下一份。
+      const rr = await withTimeout(siteReviewRescore(it.no, it.score, rec, true), 150000, '回评' + String(it.no).slice(0, 8));
+      r = rr && rr.__timeout
+        ? { ok: false, error: '回评这一步超时（网页没响应），先跳过这一份' }
+        : rr;
+    } catch (e) { r = { ok: false, error: e.message }; }
+    if (r && r.ok) {
+      try { await window.api.sessionOfflineScore({ no: it.no, score: it.score }); } catch (e) {}
+      st.done++;
+    } else {
+      st.fail++;
+      const msg = String((r && r.error) || '');
+      // 第一次「网站没收录」先留着：0 分行可能晚几十秒才出现（实测 414609268）。
+      // 第二次仍然找不到，就按老师的要求把这条记录移除：0 分没固定住，网站不会再把它分给老师，
+      // 留在会话里只会让进度永远差一份。移除前 session-drop-record 还会再校验一次结论。
+      const isNoRow = /不在批阅记录里|没有提交成功|网站没有它可改/.test(msg);
+      const hadNoRow = /不在批阅记录里|没有提交成功|网站没有它可改/.test(String(rec.reviewNote || ''));
+      if (isNoRow && hadNoRow) {
+        let d = null;
+        try { d = await window.api.sessionDropRecord({ no: it.no }); } catch (e) { d = null; }
+        if (d && d.ok) {
+          st.fail--;
+          st.dropped++;
+          st.consecutiveFail = 0;
+          continue;
+        }
+      }
+      // 把失败原因写进这条记录：老师点开这一份就能看到「为什么没写进去、该手工做什么」，
+      // 不然只剩一条 count 级的 toast，回头根本对不上是哪几份。
+      try { await window.api.sessionOfflineScore({ no: it.no, failNote: msg }); } catch (e) {}
+      // 只有「回评面板本身进不去」才整批停下（后面每份都会一样失败）。
+      // 「这一份在批阅记录里找不到密号 / 不在列表里 / 点开不是这一份」都是个体的卷的问题，
+      // 不该拖累同批其它卷 —— 记成失败继续往下写，最后如实报给老师手工处理。
+      if (/打不开回评|定位回评记录失败/.test(msg)) { st.stopped = msg; break; }
+      st.failItems = st.failItems || [];
+      if (st.failItems.length < 20) st.failItems.push({ no: it.no, secret: it.paperSecret, error: msg.slice(0, 80) });
+      // 连续失败太多说明整条链坏了，别再空跑
+      st.consecutiveFail = (st.consecutiveFail || 0) + 1;
+      if (st.consecutiveFail >= 3) { st.stopped = '连续 3 份回评失败，先停下：' + msg.slice(0, 60); break; }
+      continue;
+    }
+    st.consecutiveFail = 0;
+    await refreshStats();
+  }
+  await refreshSession();
+  return st;
+}
+
+// 回评会停在「回评」榜单/榜单上的那一卷，过卷前必须先回到正常阅卷页：
+// 否则 siteReadPaper 读到的不是网站刚换的新卷，就会出现「重复过同一份」和「等待换卷超时」。
+// 下载源卷 和 回评 用的是同一个受控窗口，只能一段一段来 —— 这就是「脉冲式」的那道闸。
+async function restoreMarkingView() {
+  let v = null;
+  try {
+    const r = await window.api.siteEval('(()=>({url:location.href, hasEditor:!!document.querySelector("#submitMark"), hasImg:!!document.querySelector("img[data-stu]")}))()');
+    v = r && r.ok ? r.value : null;
+  } catch (e) { v = null; }
+  if (v && v.hasEditor && v.hasImg) return { ok: true, restored: false };
+  try {
+    // 回评面板可能还开着：先按网站自己的关闭入口退出来
+    await window.api.siteEval('(()=>{try{if(typeof Mark!=="undefined"&&Mark.closeReview)Mark.closeReview();}catch(e){}} return 1;})()');
+  } catch (e) {}
+  await sleep(400);
+  try {
+    const again = await window.api.siteEval('(()=>({hasEditor:!!document.querySelector("#submitMark"), hasImg:!!document.querySelector("img[data-stu]"), onList:/\\/mark\\/?$/i.test(location.pathname)}))()');
+    const g = again && again.ok ? again.value : null;
+    if (g && g.hasEditor && g.hasImg) return { ok: true, restored: true };
+    if (g && g.onList) { await siteClickTaskForCurrent(); await sleep(2500); }
+    else { await window.api.siteEval('location.reload()'); await sleep(3000); }
+  } catch (e) {}
+  return { ok: true, restored: true };
+}
+
+// 给 8 路子代理发收工信号（stop.txt）。
+// 老师 2026-11-30 提的「子代理改卷的收工信号」：以前一轮正常批完从来不写 stop.txt，
+// 只有清场才写，于是子代理永远每 10 秒轮询，WorkBuddy 会话不释放、界面看着一直「在线」。
+// 现在批完/老师停止就统一发一次；开跑时再全部撤掉（撤不干净会「心跳在线但 judged 全 0」）。
+let lastLaneStopAt = 0;
+// 进度对齐：网站「已阅量」是**任务级**的，别的老师批同一任务的份也计在里面；
+// 而软件批改时一直停在答题卡页，读不到任务列表，本地只能「每交一份 +1」。
+// 两个老师同时批时，本地会越来越落后于网站 —— 老师看到的进度就是错的。
+// 所以批改过程中每 2 分钟用隐藏窗口（共用 cookie，不动受控窗口）读一次任务页，以网站为准。
+let lastTaskListSync = 0;
+// F291（老师 12-29「二评结束后分发量变了、还有阅卷任务怎么办」）：
+// 本任务已 done 后，网站又分发了新卷——只提示+等老师确认，不自动改 phase、不自动续跑。
+// 记下待续份数，主按钮变「网站新增N份·点此继续」；老师点+确认后才跳新建任务向导。
+let resumeExtraPapers = 0;
+const TASK_LIST_SYNC_MS = 2 * 60 * 1000;
+// 老师 2026-12-04 09:15：网站已阅 vs 本地记录差别大时，对**本地没记录的卷**逐个去回评列表复核——
+// 有本地记录的不用管（软件知道它在判/已录状态）；没记录的分两类：
+//   回评表里非0分 = 别人真批的，算已阅；0分 = 之前意外中断残留的占位，不算。
+// 读回评表所有行的 {no, score}（data-no 或行内文本里的卷号），交给调用方按本地记录做差集。
+async function readReviewRows(_retry) {
+  try {
+    // F347：重试时面板已开，只等数据加载，不再重复 ensureReviewPanel（避免把开着的面板又点关）。
+    if (!_retry) {
+      const opened = await ensureReviewPanel();
+      if (!opened || !opened.ok) {
+      // F242（老师诊断 rows=0）：读不到回评表时写诊断——是面板没打开还是别的，下次定位。
+      try { window.api.tailDiagWrite('reconcile-panel-open-fail', { error: opened && opened.error, opened }); } catch (e) {}
+      return null;
+      }
+    }
+    // F231：回评表分页——沿用 locateReviewRow 里现成的 page.len(-1) 一次全展开（一行代码），
+    // 不再自己写逐页遍历。全展开后读全部行；密号取法同 F230（真站密号在 row.id 里）。
+    const r = await siteEvalSafe(`(() => {
+      // 读当前 DOM 全部行（密号取法同 F230：真站在 row.id 里）
+      const gather = () => {
+        const rows = Array.from(document.querySelectorAll('#reviewTab tbody tr'));
+        const out = [];
+        for (const tr of rows) {
+          const tds = tr.querySelectorAll('td');
+          if (tds.length < 2) continue;
+          let no = (tr.getAttribute('data-no') || '').trim();
+          if (!no) { const m = String(tr.id || '').match(/^row_(.+)$/); if (m) no = m[1].trim(); }
+          const score = Number((tds[1].textContent || '').trim());
+          out.push({ no, score: Number.isFinite(score) ? score : null });
+        }
+        return out;
+      };
+      // F350：行结构诊断——tabRows有15行但gather读0，需看真实行的id/data/td结构定位密号在哪。
+      let rowSample = null;
+      const row0 = document.querySelector('#reviewTab tbody tr');
+      if (row0) rowSample = {
+        html: row0.outerHTML.slice(0, 700), id: row0.id,
+        dataAttrs: Array.from(row0.attributes).filter(a => a.name.indexOf('data') === 0).map(a => a.name + '=' + a.value).join(';'),
+        tdCount: row0.querySelectorAll('td').length,
+        tds: Array.from(row0.querySelectorAll('td')).slice(0,5).map(td => (td.textContent||'').trim().slice(0,30))
+      };
+      let dt = null;
+      try {
+        const jq = window.jQuery;
+        if (jq && jq('#reviewTab').DataTable) dt = jq('#reviewTab').DataTable();
+      } catch (e) {}
+      if (!dt) return { ok:true, rows: gather(), rowSample };
+      // F241（老师"要比对全部"）：先 page.len(-1) 全展开；若行数没到 recordsDisplay，
+      // 就沿用 locateReviewRow 现成的逐页翻手法累积去重，确保 463 行全读到（判完弹窗态全展开常失效）。
+      try { const info = dt.page.info(); if (info.pageSize > 0 && info.pages > 1) dt.page.len(-1).draw(false); } catch (e) {}
+      const first = gather();
+      let total = 0;
+      try { total = Number(dt.page.info().recordsDisplay) || 0; } catch (e) {}
+      // F347（老师18:06诊断一锤定音）：回评面板开着、URL对，但tabRows=1/bodyLen=249/表数据没加载，
+      // 此时 first.length=0 且 total=0，旧判据 0>=0 直接返回"成功读完全部0行"→软件以为读成功、
+      // 实则空表。total=0 必须等数据加载（尤其点开回评面板后DataTable异步加载），不能当成功。
+      if (total === 0 && first.length === 0) return { ok:false, rows: [], error:'回评表数据还没加载出来', pending:true, rowSample };
+      const map = new Map();
+      first.forEach(x => { if (x.no) map.set(x.no, x); });
+      try {
+        const pages = Math.max(1, Number(dt.page.info().pages) || 1);
+        for (let i = 0; i < pages; i++) { dt.page(i).draw(false); gather().forEach(x => { if (x.no) map.set(x.no, x); }); }
+      } catch (e) {}
+      return { ok:true, rows: Array.from(map.values()), by:'paged', rowSample };
+    })()`);
+    const v = r && r.value;
+    // F346：读0行时补诊断——受控窗口到底在哪个页面、有没有回评按钮、DOM行数，一锤定音。
+    // 老师截图(另一可见浏览器)回评表463行正常，但软件受控窗口读到0——需确认是不是两个窗口。
+    try {
+      let ctx = null;
+      const cr = await siteEvalSafe(`(() => {
+        const vis = n => !!(n && n.offsetParent !== null);
+        const btns = Array.from(document.querySelectorAll('a,button,span,div,li'))
+          .filter(vis).filter(n => /回评/.test((n.innerText||'')))
+          .slice(0,10).map(n => (n.innerText||'').replace(/\\s+/g,' ').trim().slice(0,30));
+        return { path: location.pathname, href: location.href.slice(0,120), btns,
+          tabRows: document.querySelectorAll('#reviewTab tbody tr').length,
+          hasPanel: !!document.getElementById('reviewPanel'), bodyLen: (document.body.innerText||'').length };
+      })()`);
+      ctx = cr && cr.value;
+      window.api.tailDiagWrite('reconcile-read-rows', { ok: !!(v && v.ok), count: v && v.rows ? v.rows.length : 0,
+        by: v && v.by, error: v && v.error, rowSample: v && v.rowSample, ctx });
+    } catch (e) { try { window.api.tailDiagWrite('reconcile-read-rows', { ok: !!(v&&v.ok), count: v&&v.rows?v.rows.length:0, by:v&&v.by }); } catch(e2){} }
+    if (v && v.ok && v.rows && v.rows.length) return v.rows;
+    // F347：回评表数据异步加载中(0行/pending)——等1.5秒重读，最多3轮；老师截图463行是真有数据的。
+    const retry = Number(_retry) || 0;
+    if (retry < 3) {
+      try { window.api.tailDiagWrite('reconcile-read-retry', { retry: retry + 1, pending: !!(v && v.pending), error: v && v.error }); } catch (e) {}
+      await sleep(1500);
+      return await readReviewRows(retry + 1);
+    }
+    return null;
+  } catch (e) { return null; }
+}
+
+// F228（老师「软件逐行过、比对记录：有的比对分数不抓图，没有的抓图」）：
+// 二评前逐行过回评表。本地有记录(密号匹配)→比对本地分/网站分、记差异线索、不抓图；
+// 本地无记录→点开该回评行、抓原图→交给后端补记录并重建二评批次。全程不卡判卷主线。
+let reconcileBusy = false;
+// F250：reconcileDone 已删（旧比对 F236 的锁，随旧比对一起作废）。表单期只靠 reconcileBusy 防重复点。
+// F237（老师诊断包看不到比对有没有跑）：比对链路每步写诊断到 USER_DIR（tail-diag-write），
+// 复用直判诊断同一文件，下次诊断包能直接看到比对跑到哪一步、卡在哪。
+function reconDiag(step, detail) {
+  try { window.api.tailDiagWrite('reconcile-' + step, detail || {}); } catch (e) {}
+}
+
+// F244：复制二评复核指令 + 打开 WB（reconcile 主按钮比对完后自动接上；second-enter 也复用）。
+async function launchSecondRecheck() {
+  try {
+    const w = await window.api.recheckInstruction();
+    if (w && w.copied) {
+      toast(w.launched
+        ? '二评复核指令已复制、WorkBuddy 已打开：粘到新会话发送，新子代理会做二评'
+        : '二评复核指令已复制：请打开 WorkBuddy、粘到新会话发送');
+    } else {
+      toast((w && w.error) || '复制复核指令失败，请重试', true);
+    }
+  } catch (e) { toast('复制复核指令失败：' + (e && e.message || e), true); }
+}
+
+// F244：主按钮触发回评比对 → 建二评批次 → 复制指令开 WB，一条龙。
+// F247/F248（老师 19:17 定的二评表单口径）：比对在一评结束后做、没有主线可卡——
+// 按任务总数建一份表单，本地有的直接用、没有的逐份抓图填满，每份凑齐 成绩/原图/记录，
+// 这份表单就是二评内容。表单满才进二评；没满就明确告诉老师差几份、补齐再来，
+// 不再套"保护主线、失败也放行"那套（那是判卷中才需要的，这里不适用）。不写网站、不改成绩。
+async function buildSecondForm() {
+  if (!window.api.secondBuildForm) return { ok: false, error: '后端不支持二评表单' };
+  // F271（老师 01:43「之前不是已经实现抓图吗」+「回评在答题卡页」）：**不要导航离页**。
+  // 回评入口在答题卡页，ensureReviewPanel 自己会在当前页打开回评面板（历史14:18实测读到740行）。
+  // F265/F269 曾强行回 /mark/ 任务列表 → 反而读不到回评表，已回退。
+  const rows = await readReviewRows();          // 全量行（密号+网站分，F241 已能读全463）
+  // F344（老师17:53「一评的表直接变成二评的回评表」）：网站任务完成后回评按钮消失、读不到表，
+  // 不再报错卡死——传空数组让后端直接用一评本地 records（三要素齐）建二评表单。
+  if (!rows || !rows.length) {
+    reconDiag('form-no-rows-use-local', {});
+    return await window.api.secondBuildForm([]).catch(e => ({ ok: false, error: String(e && e.message || e) }));
+  }
+  // 本地已有密号 → 无需抓图；缺的逐份点开回评行抓原图
+  const local = new Map(((currentSession && currentSession.records) || [])
+    .map(r => [String((r && r.paperSecret) || '').trim(), r]).filter(x => x[0]));
+  const out = [];
+  let opened = 0;
+  for (const row of rows) {
+    const secret = String(row.no || '').trim();
+    const score = Number(row.score);
+    if (!secret || !Number.isFinite(score)) continue;
+    const rec = local.get(secret);
+    // 本地有记录且有原图 → 直接进表单（成绩用本地、原图已有、记录就是 rec）
+    if (rec && rec.image) { out.push({ secret, score }); continue; }
+    // 本地没有 / 缺原图 → 逐份点开回评行抓图填满
+    try {
+      const okPanel = await ensureReviewPanel();
+      if (!okPanel || !okPanel.ok) { reconDiag('form-panel-fail', { secret }); out.push({ secret, score, imageFail: true }); continue; }
+      const flip = await siteEvalSafe(`(() => {
+        const tr = document.getElementById('row_' + ${JSON.stringify(secret)})
+          || Array.from(document.querySelectorAll('#reviewTab tbody tr'))
+             .find(x => (x.getAttribute('data-no') || '').trim() === ${JSON.stringify(secret)});
+        if (!tr) return { ok:false };
+        tr.click(); return { ok:true };
+      })()`);
+      if (!flip || !flip.value || !flip.value.ok) { out.push({ secret, score, imageFail: true }); continue; }
+      opened++;
+      await sleep(350);
+      const img = await captureSiteImageForReview();
+      out.push({ secret, score, image: img || '', imageFail: !img });
+    } catch (e) { out.push({ secret, score, imageFail: true }); }
+  }
+  reconDiag('form-to-backend', { rows: out.length, opened });
+  const r = await window.api.secondBuildForm(out).catch(e => ({ ok: false, error: String(e && e.message || e) }));
+  reconDiag('form-result', { ok: !!(r && r.ok), total: r && r.total, ready: r && r.ready, complete: r && r.complete, added: r && r.added, error: r && r.error });
+  return r;
+}
+
+async function reconcileThenSecond() {
+  // F276 诊断：确认到底进没进这个函数、busy锁状态（前面点了没反应、无reconcile日志）
+  try { window.api.tailDiagWrite('reconcile-enter', { busy: !!reconcileBusy, hasSecondBuild: !!(window.api && window.api.secondBuildForm) }); } catch (e) {}
+  if (reconcileBusy) { toast('表单正在建，别重复点', true); return; }
+  reconcileBusy = true;
+  try {
+    toast('正在按任务总数建二评表单：本地有的直接用，没有的逐份抓图补全（成绩/原图/记录三样齐）…', false, 6000);
+    let form = null;
+    try { form = await buildSecondForm(); }
+    catch (e) { reconDiag('form-exception', { error: String(e && e.message || e) }); }
+    if (form && form.ok && form.complete) {
+      // 表单满（三要素齐）= 二评内容就绪 → 后端已用表单建好二评批次，这里跟上入口
+      toast(`二评表单已建全：${form.ready}/${form.total} 份三要素齐全，二评批次就绪`, false, 9000);
+      await refreshSession();
+      await launchSecondRecheck();
+    } else {
+      // 表单没满就不给残缺的二评——明确差几份、补齐再来（F248：一评已结束，没有主线要保护）
+      const got = form && form.ok ? `${form.ready}/${form.total}` : '0/0';
+      const reason = form && form.error ? form.error : '部分卷三要素没凑齐（原图抓取失败）';
+      toast(`二评表单还没建全（${got} 份）：${reason}。请检查回评入口/网络后再点一次，表单齐了才进二评`, true, 10000);
+      reconDiag('form-incomplete-no-second', { ready: form && form.ready, total: form && form.total, error: form && form.error });
+    }
+  } finally { reconcileBusy = false; }
+}
+// F250：旧比对 reconcileExternalForSecond / _reconcileExternalImpl 已删（被 F247 buildSecondForm 取代）。
+
+// 回评抓图：复用受控窗口取图（captureSiteImage 走 site-image IPC），拿 dataURL
+async function captureSiteImageForReview() {
+  try {
+    const r = await window.api.siteImage();
+    if (r && r.ok && r.dataURL) return r.dataURL;
+  } catch (e) {}
+  return '';
+}
+
+async function syncSiteTaskList(force) {
+  if (!window.api.siteSyncTaskList) return;
+  if (!force && Date.now() - lastTaskListSync < TASK_LIST_SYNC_MS) return;
+  lastTaskListSync = Date.now();
+  let r = null;
+  try { r = await window.api.siteSyncTaskList(); } catch (e) { return; }
+  // 读不到（没登录 / 掉线 / 超时 / 落到登录页）就静默退回本地推进，绝不能因此把批改停住。
+  // 必须有 totalPapers 才算真的读到任务列表：登录页也能解析出 0/0，拿它对齐会把已阅量冲成 0。
+  if (!r || !r.ok || !r.taskList || !(Number(r.totalPapers) > 0)) return;
+  // F169（老师 23:03「时不时要去任务列表页确认分发阅卷量有没有变」）：
+  // 这个隐藏窗口本来就每2分钟读一次任务列表、r.totalPapers 就是分发量，
+  // 原来只读已阅量、把分发量丢了。现在记下分发量，变化就提示老师——
+  // **不擅自改老师已 pin 的份数**（那轮批多少是老师的决定），只提示、由老师定夺。
+  try {
+    const d = await window.api.siteNoteDistributed(Number(r.totalPapers));
+    if (d && d.changed) {
+      // F263（老师 23:36「分发量实时同步会改变」+「自动跟着变」）：分发量变了，总份数自动跟着变。
+      // 总份数口径=分发量（老师拍板），不再"只提示不改、要老师去第2步重读"。
+      cfg.totalPapers = d.to;
+      try { await window.api.writeConfig(cfg); } catch (e) {}
+      await refreshStats(true);
+      // F291：本任务已 done 后分发量又变大 = 网站追加了新卷，还有阅卷任务没完成。
+      // 不自动改 phase、不自动续跑（老师拍板「提示确认再续」）——记下待续份数，
+      // 主按钮变「网站新增N份·点此继续」，老师点它、确认后才跳新建任务向导。
+      if (currentView && currentView.phase === 'done' && d.to > d.from) {
+        resumeExtraPapers = Math.max(resumeExtraPapers || 0, d.to - d.from);
+        toast(`网站新增了 ${d.to - d.from} 份待判卷！点主按钮「继续批改」接着判（旧任务成绩已保留）`, false, 9000);
+      } else {
+        toast(`网站分发阅卷量从 ${d.from} 变为 ${d.to} 份，总份数已自动更新`, false, 6000);
+      }
+      try { updateStartButton(); } catch (e) {}
+    }
+  } catch (e) {}
+  const rc = Number(r.readCount);
+  if (!Number.isFinite(rc) || rc < 0) return;
+  // F323（老师「还是在跳回评列表」）：收集期过卷交0分占位，网站已阅涨、本地记录也在涨，
+  // 这个差额校准会误判"有本地没记录的卷"→readReviewRows打开回评列表，打断过卷(跳回评)。
+  // 收集期根本不判分、不需要回评比对（那是判完一评后核对0分占位用的）——直接跳过整段比对。
+  if (collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done') {
+    siteReadCountHint = Math.max(0, Math.floor(rc));
+    cfg.siteReadCount = siteReadCountHint;
+    try { await window.api.writeConfig(cfg); } catch (e) {}
+    return;
+  }
+  // 老师 2026-12-04 09:06/09:10：任务列表"已阅量"分不清两类——真批改的卷 vs 0分占位
+  // （本会话暂交 + 之前意外中断残留）。回评列表有每卷分数，能精确区分。
+  const localRecords = Number((currentSession && currentSession.records && currentSession.records.length) || 0);
+  const before = Number((cfg && cfg.siteReadCount) || 0);
+  let useRead = Math.max(0, Math.floor(rc));
+  // 老师 2026-12-04 09:15：网站已阅 vs 本地记录差别大 → 对本地没记录的卷逐个去回评列表复核：
+  //   软件有已阅记录的卷 → 不用管（本地知道它在判/已录）；
+  //   本地没记录的卷 → 查回评表分数：非0分=别人真批的（算已阅），0分=之前中断残留占位（不算）。
+  // 校准后 useRead = 本地记录数 + 本地无记录但回评表非0分的卷数。
+  if (rc > localRecords + 40) {
+    const rows = await readReviewRows();
+    if (!rows) {
+      // F190：换电脑/新会话本地0记录、又读不到回评表时，不能让进度永远停在 0——
+      // 用网站原始已阅量兜底（可能含占位、略偏高，但比显示 0 准），并提示老师。
+      if (localRecords === 0 && rc > 0) {
+        siteReadCountHint = Math.max(0, Math.floor(rc));
+        cfg.siteReadCount = siteReadCountHint;
+        try { await window.api.writeConfig(cfg); } catch (e) {}
+        await refreshStats(true);
+        toast(`已从网站读到进度 ${rc} 份（新会话本地无记录、回评表暂不可读，先按网站已阅显示）`, false, 6000);
+      }
+      return;   // 读不到回评表就不做精确校准，等下轮
+    }
+    const allLocalRecs = (currentSession && currentSession.records) || [];
+    const localNos = new Set(allLocalRecs.map(r => String(r.no)));
+    // 老师 09:40：0分占位卷（哪怕本地有记录、正在一评）**不算已阅量**——
+    // 它只是过卷，要继续一评判出真分。只有本地有真分的记录才算已阅。
+    const localScored = allLocalRecs.filter(r => {
+      if (!r || !r.no) return false;
+      if (r.offlineState && r.offlineState !== 'rescored') return false;  // 未回评真分=占位
+      const sc = r.score != null ? r.score : r.offlineScore;
+      return Number.isFinite(Number(sc));   // 有分就算（含真批0分）
+    }).length;
+    let outsideScored = 0;
+    for (const row of rows) {
+      if (!row.no || localNos.has(String(row.no))) continue;  // 本地有记录→不用管
+      if (Number.isFinite(row.score) && row.score > 0) outsideScored++;  // 本地无记录且非0分→别人真批
+    }
+    useRead = localScored + outsideScored;
+  }
+  // F195（老师截图「判了一份尾卷进度从452变成1」）：网站读数会抖/读错（停在答题卡页时
+  // SITE_STATUS_CODE 可能把题号等当已阅量），绝不能让进度暴跌。before>10 且新值跌超2 → 忽略本次。
+  // 小幅回落（换卷重读差1~2）允许；新任务重置由 collectConfig 走 786 行那条，不受影响。
+  // F262：新建/切换任务后的第一次网站读数强制接受——换题了数字变小是正常的（24题826→25题3），
+  // 不能被暴跌保护挡住，否则一直显示旧题的826。之后恢复正常保护。
+  if (allowNextSiteRead) {
+    allowNextSiteRead = false;
+    try { await window.api.tailDiagWrite('progress-first-read-accepted', { before, siteRead: rc, useRead }); } catch (e) {}
+  } else if (before > 10 && useRead < before - 2) {
+    siteReadCountHint = before;
+    try { await window.api.tailDiagWrite('progress-drop-ignored', { before, siteRead: rc, useRead }); } catch (e) {}
+    return;
+  }
+  siteReadCountHint = useRead;
+  cfg.siteReadCount = siteReadCountHint;
+  try { await window.api.writeConfig(cfg); } catch (e) {}
+  if (siteReadCountHint !== before) await refreshStats(true);
+}
+// 收尾读一次网站的权威数字：批改过程中软件一直停在答题卡页，「平均分」只有任务列表页才有。
+// 不回列表读一次，界面上的均分会一直停在开工那次（实测 0.2，真值 2.4）。
+async function snapshotSiteStats() {
+  try {
+    await window.api.siteEval("(()=>{try{if(location.pathname.indexOf('/mark')<0)location.href='/mark/';}catch(e){} return 1;})()");
+    await sleep(1600);
+    await window.api.siteReadStatus();       // 内部会 noteSiteAvgScore + noteSiteReadCount
+    await refreshStats(true);
+  } catch (e) {}
+}
+async function offlineFinishLanes(reason, keepAnnotation, force, handoffToLanes) {
+  if (!offlineOn()) return null;
+  // 收工只发一次，别在 break 里连发；但进尾卷这一次是不同信号（留红框 / 转岗画框），
+  // 即使 5 秒内刚发过全停也要覆盖写一遍（否则评分路收不到，一直空转到 phase=done）。
+  if (!force && Date.now() - lastLaneStopAt < 5000) return null;
+  lastLaneStopAt = Date.now();
+  try {
+    const r = await window.api.offlineFinishLanes({
+      reason: reason || '本轮批改完成',
+      keepAnnotation: !!keepAnnotation,
+      handoffToLanes: !!handoffToLanes
+    });
+    if (handoffToLanes && r && r.ok) {
+      toast(`评分子代理已转入画框收尾（按各自分区并行标完红框），红框标注路已收工`);
+    } else if (r && r.ok && (r.stopped || []).length) {
+      const ann = r.annotationStopped ? '，红框标注路也已通知' : (keepAnnotation ? '，红框标注路继续把已判卷标完' : '');
+      toast(`本轮结束，已通知 ${r.stopped.length} 路评分子代理收工${ann}（子代理回一句「第 N 路收工」就停）`);
+    }
+    return r;
+  } catch (e) { return null; }
+}
+
+let offlineToastAt = 0;
+let offlineStallSince = 0;
+// F253（老师 2026-12-09 22:07 改口径）：不做定期重进了——改成「只要网站出现 tinyint 溢出，
+// 工作台就自动重新登录」。软件 site-read-status 已能检测 siteError（F173），这里被动触发重登。
+let siteErrorReloginBusy = false;
+let lastSiteErrorReloginAt = 0;
+let lastSiteErrorCheckAt = 0;
+// F254（老师 2026-12-09 22:23）：评判中第一次出现「没有一份真新卷」（=换卷拿不到新卷、
+// waitNextPaper 两次都失败）就重新登录阅卷平台继续批改。标志保证本轮只自动重登一次，
+// 重登后仍拿不到就按老逻辑 break 交老师，不无限循环。
+let noNewPaperReloginDone = false;
+// 检测到网站报 tinyint 溢出 → 强制重新登录（ensureSiteOpen(true) 走完整登录链）。
+// 冷却 60 秒防反复重登；失败静默、不卡主线（老师会看到 toast，能手动接管）。
+async function reloginOnSiteError(siteError) {
+  if (siteErrorReloginBusy || Date.now() - lastSiteErrorReloginAt < 60000) return false;
+  siteErrorReloginBusy = true;
+  lastSiteErrorReloginAt = Date.now();
+  const at = new Date().toISOString();
+  try {
+    try { window.api.tailDiagWrite('site-error-relogin', { at, siteError }); } catch (e) {}
+    toast(`网站报错（${siteError}），正在自动重新登录恢复改卷…`, true, 6000);
+    const rec = await ensureSiteOpen(true);   // force：报错层盖着、页面看似在答题卡，也要重登
+    try { window.api.tailDiagWrite('site-error-relogin-result', { at, ok: !!(rec && rec.ok), recovered: rec && rec.recovered, error: rec && rec.error }); } catch (e) {}
+    if (rec && rec.ok) toast('网站已重新登录，继续改卷', false, 4000);
+    else toast('自动重新登录没成功，请在阅卷窗口手动登录一次', true, 8000);
+    return !!(rec && rec.ok);
+  } catch (e) {
+    try { window.api.tailDiagWrite('site-error-relogin-exception', { at, error: String(e && e.message || e) }); } catch (e2) {}
+    return false;
+  } finally { siteErrorReloginBusy = false; }
+}
+// 下载原卷和回评共用同一个受控窗口：上一轮实测每轮无条件补图，会让「判完→录回网站」多花约 4 秒。
+// dispatchOffline() 在派活发现 noImage 时已经会按需补图，这里只保留低频兜底（30 秒一次），
+// 避免软件在回评前后反复碰同一个窗口，把脉冲节奏切成碎片。
+let lastPaperRefetchAt = 0;
+// 网站已经判「批改完成」/没有可批的卷了：这时候不能再等新卷。
+// 实测（假站 40 份全交满）：本地过卷数停在 38，passed < total，主循环就一直等答题卡，
+// 白等 5 分钟，队列里剩下的几份也永远回评不上。等卷时读到这个就提前收卷子那一步。
+let siteAllDone = false;
+// 离线子代理全掉线：不能让主循环在「缓冲已满」分支里空转，
+// 已判的先录、没判的直接交回老师（2026-11-30 00:50 的坑）。
+let offlineDeadSince = 0;
+async function offlineLanesDead() {
+  let st = null;
+  try { st = await window.api.offlineStatus(); } catch (e) { return { dead: false, online: 0, detail: '' }; }
+  const lanes = (st && st.laneState) || [];
+  if (!lanes.length) return { dead: false, online: 0, detail: '' };
+  // 已经收到收工信号的路不算「掉线」：它是按软件要求退出的，不是接不上。
+  // 以前把这种路也算进去，于是「本轮已批完」之后界面和日志一律报「8 路全掉线」，
+  // 主循环还会走 deadLong 的兜底分支去用评分会话重判——纯属自己吓自己。
+  const live = lanes.filter(x => x && !x.stopped);
+  const online = live.filter(x => x.online).length;
+  const working = live.filter(x => Number(x.pending) > 0);
+  const ages = live.map(x => Number(x && x.lastSeenSec)).filter(v => Number.isFinite(v));
+  const minAge = ages.length ? Math.min.apply(null, ages) : Infinity;
+  // 只有「确实还有卷等着判、却没有任何一路在线」才算死；没活可判的空闲不算。
+  const dead = working.length > 0 && online === 0 && minAge > 90;
+  return { dead, online, minAge, lanes: lanes.length, working: working.length, stopped: lanes.length - live.length };
+}
+// 尾卷模式：离线池判完、不再过卷以后，剩下的十几份改用软件自己判（普通模式）。
+// 这是为了保住网站的回评窗口 —— 全交成 0 分会被判「批改完成」，前面的分就写不回去了。
+let offlineTailMode = false;
+let offlineTailSessionId = '';
+// 派活统一走这里：一批里若有卷没带上原卷图（老会话/取图失败），先让软件自己把图下回来再重派一次。
+// 子代理没有图只能回「判不了」，那等于把一份本来能判的卷变成难卷 —— 老师明确说过不该这样。
+async function dispatchOffline(opts) {
+  let r = null;
+  try { r = await window.api.offlineDispatch(opts); } catch (e) { return null; }
+  if (r && Number(r.noImage) > 0 && window.api.paperRefetchImages) {
+    try {
+      const rf = await window.api.paperRefetchImages();
+      if (rf && rf.filled) {
+        toast(`有 ${rf.filled} 份原卷没带上，已由软件自动下载并重新派给子代理`);
+        await refreshSession();
+        try { r = await window.api.offlineDispatch(opts); } catch (e) {}
+      }
+    } catch (e) {}
+  }
+  return r;
+}
+// 通道在线情况：谁没写心跳、而且确实还有卷等着判，就把路号点出来。
+// 以前只会说一句「子代理好像没接上」，老师不知道该叫哪一路；现在直接点名。
+// 已经收工的路、没有活的路都不点名——那不是故障，别让老师白折腾。
+async function offlineLaneHint() {
+  try {
+    const st = await window.api.offlineStatus();
+    if (!st || !st.ok) return '';
+    const off = (st.laneState || []).filter(x => !x.online && !x.stopped && Number(x.pending) > 0);
+    if (!off.length) return '';
+    const names = off.map(x => '第 ' + x.lane + ' 路').join('、');
+    const never = off.every(x => x.lastSeenSec == null);
+    if (never) return `；${names}还没接上活，点「⋯ → 复制各路批改指令」把这${off.length}路叫起来`;
+    const worst = Math.max(...off.map(x => Number(x.lastSeenSec) || 0));
+    return `；${names}还有卷没判、已经 ${Math.max(1, Math.round(worst / 60))} 分钟没心跳，点「⋯ → 复制各路批改指令」把它们叫起来`;
+  } catch (e) { return ''; }
+}
+
+// 0 分占位没交上的卷（写记录与交 0 分之间被中断）：网站上没有它，判了也回评不进去。
+// 老师定的口径（2026-11-29 21:05）：「没交上的这份不用管，因为没判，删掉即可」——
+// 所以能补交就补交（网站还停在这份卷上时），补不上就直接从本轮移除，不留待办、不打断批改。
+async function offlineZeroPending() {
+  const recs = (currentSession && currentSession.records) || [];
+  const pend = recs.filter(r => r.offlineState === 'wait' && r.zeroPending);
+  if (!pend.length) return { fixed: 0, dropped: 0 };
+  let paper = null;
+  try { paper = await window.api.siteReadPaper(); } catch (e) { paper = null; }
+  let fixed = 0;
+  let dropped = 0;
+  for (const r of pend) {
+    const same = !!(paper && paper.ok && String(paper.no || '') && String(paper.no) === String(r.no));
+    if (same) {
+      let sub = null;
+      try { sub = await window.api.siteSubmitScore(0); } catch (e) { sub = null; }
+      if (sub && sub.ok) {
+        if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no: r.no, state: 'submitted' });
+        delete r.zeroPending;
+        fixed++;
+        continue;
+      }
+    }
+    // 交不上：这份卷网站上没有、也从没判过，直接删掉（session-drop-record 会记一条痕迹备查）
+    let d = null;
+    try { d = await window.api.sessionDropRecord({ no: r.no, force: true }); } catch (e) { d = null; }
+    if (d && d.ok) dropped++;
+    else { r.zeroPending = false; }   // 删不掉就别再挂着，免得每轮都来一遍
+  }
+  if (fixed) toast(`已补交 ${fixed} 份 0 分占位，这些卷继续正常判`);
+  if (dropped) toast(`已移除 ${dropped} 份「0 分没交上」的卷（没判过，不算在本轮里）`);
+  if (fixed || dropped) await refreshSession();
+  return { fixed, dropped };
+}
+
+// 离线子代理全掉线、但评分会话（老师本来就在用的那一路）还在线时的兜底。
+// 拿本地已经存好的原卷图逐份交给评分会话判，结论走 offlineSelfResult 落库
+// （和子代理同一套 applyOfflineResult：先到先得、判不了进难卷），下一轮由
+// offlineRescoreBatch 原样回评，不需要老师重开任务、也不产生假分。
+// 2026-11-30 的坑：老师配的是单路评分会话，离线 8 路没接上，16 份占位卷顶满缓冲，
+// 主循环每轮都 break，点「继续批改」永远被弹回——这里让会话顶上来把活干完。
+async function offlineSelfJudge(recs) {
+  const list = (recs || []).filter(r => r && (r.image || r.imageFile) && r.offlineState === 'sent'
+    && r.offlineResolvedBy !== '教师');
+  if (!list.length) return { judged: 0, undecided: 0, total: 0, proxyDead: false };
+  const refs = buildReferenceMaterials();
+  let judged = 0, undecided = 0, proxyDead = false;
+  const items = [];
+  for (const r of list) {
+    const localImage = r.image || await recordImage(r);
+    if (!localImage) continue;
+    const ai = await window.api.aiScore({
+      images: [localImage, ...refs.images],
+      prompt: buildPrompt({ title: r.paperTitle || '', fullScore: cfg.maxScore }, refs.text),
+      ai: getAiParams()
+    });
+    if (!ai.ok) {
+      // 评分会话也掉了：别一份份空等到超时，立刻收手让老师去重开，迟到的结果会进缓存
+      if (ai.proxyDead) { proxyDead = true; break; }
+      continue;
+    }
+    const p = parseAiAnswer(ai.answer);
+    items.push({
+      no: r.no,
+      score: p.hard ? null : p.score,
+      decidable: !p.hard,
+      why: p.reason || '',
+      points: p.points || [],
+      annotations: p.annotations || [],
+      judgeMs: ai.elapsedMs
+    });
+    if (p.hard) undecided++; else judged++;
+  }
+  if (items.length) {
+    try { await window.api.offlineSelfResult({ items }); } catch (e) {}
+  }
+  return { judged, undecided, total: items.length, proxyDead };
+}
+
+async function offlineStep(paper) {
+  // 换会话就把尾卷模式清掉，否则新任务会直接跳过离线批改
+  const sid = String((currentSession && currentSession.id) || '');
+  if (sid && sid !== offlineTailSessionId) { offlineTailSessionId = sid; offlineTailMode = false; }
+  // 先把已经判好的收进来（读文件，很便宜）
+  try { await window.api.offlinePoll(); } catch (e) {}
+  // 派活前补缺图：子代理手里没有图就只能判「判不了」。
+  // 低频兜底即可——派活本身会在 noImage 时立即补图；这里不再每轮无条件碰受控窗口，
+  // 否则会和紧接着的回评抢同一个窗口，实测把 judged→rescored 从 16 秒拖到 20 秒。
+  if (Date.now() - lastPaperRefetchAt > 30 * 1000) {
+    lastPaperRefetchAt = Date.now();
+    try {
+      const rf = await window.api.paperRefetchImages();
+      if (rf && rf.filled) { toast(`已由软件自动下载 ${rf.filled} 份原卷`); await refreshSession(); }
+    } catch (e) {}
+  }
+  // 先把「0 分占位没交上」的卷清掉：能补交就补，补不上直接移除（没判过的卷，不影响进度），
+  // 别让它们一直算在 inflight 里空等。
+  try { await offlineZeroPending(); } catch (e) {}
+  let plan = null;
+  try { plan = await window.api.offlineRescorePlan(); } catch (e) { plan = null; }
+  const counts = (plan && plan.counts) || {};
+  const laneState = await offlineLanesDead();
+  const deadLong = !!laneState.dead && (Date.now() - (offlineDeadSince || (offlineDeadSince = Date.now())) > 60 * 1000);
+  if (!laneState.dead) offlineDeadSince = 0;
+  // 网站上已经没有新卷了（份数到齐）：剩下的就是消化积压，不再往下过卷。
+  // 离线模式看「过卷份数 passed」，不能看「已完成 done」——done 只算回评写完的。
+  const passedN = Number(currentView && currentView.passed != null ? currentView.passed : 0);
+  const totalN = Number(currentView && currentView.total ? currentView.total : 0);
+  // 末尾留的那十几份不提前交 0 分：交满了网站会判「批改完成」，回评窗口一关，前面的 0 分就救不回来。
+  // 所以过卷停在 total - keepTail，剩下的用软件自己判（真分直接提交，网站那侧还没「完成」）。
+  const keepTail = offlineKeepTail();
+  // v401（2026-12-05）：分批模式——feedLimit 按当前批上界（400/800/…），不是全程 total-keepTail。
+  // 最后一批才应用 keepTail；中间批不设尾卷、不弹抽检/难卷，全留给最后批统一处理。
+  let batch = null;
+  try { batch = await window.api.batchInfo(); } catch (e) {}
+  const batchUpper = batch && batch.ok && batch.enabled ? Number(batch.upper) : 0;
+  // F309（老师「本地收883但网站886、外部3份吃掉留尾」）：外部卷=本轮开始前网站已判的份数，
+  // 它们占着网站已阅、但不该占留尾名额。收集目标 feedLimit 要扣掉外部基线：
+  //   total=895、keepTail=12、外部=3 → 本地只收 895-12-3=880，
+  //   网站已阅=外部3+本轮880=883，留尾正好=895-883=12份（不扣的话收883→网站886→只剩9份）。
+  const externalBase = Math.max(0, Number((cfg && cfg.siteExternalRead) || 0));
+  const feedLimit = batchUpper > 0
+    ? Math.max(0, batchUpper - (batch.isLast ? keepTail : 0) - externalBase)
+    : (totalN > 0 ? Math.max(0, totalN - keepTail - externalBase) : 0);
+  // 网站已经说「批改完成」：不再有卷可过，等价于过卷到顶。
+  // 不这么处理的话，passed 永远差那几份，主循环会一直去读新卷，白等 5 分钟后报错退出。
+  // 老师 2026-12-04 08:22「无论什么情况都不该卡死」：网站已阅到齐也视为没卷可过——
+  // 假站/真站过完 total 后 siteAllDone 标志未必置上，但 siteDone>=total 是硬事实；
+  // 此时继续过卷只会白等换卷超时（轮次9：siteDone=98、passed=52 卡死）。
+  // F309：siteDone 同样扣外部基线，与上面的 feedLimit 同口径——只用本轮过卷数判提前停。
+  const siteDoneForFeed = Math.max(0, Number(currentView && currentView.siteDone != null ? currentView.siteDone : 0) - externalBase);
+  // 老师 2026-12-04 12:24：网站已阅到留尾点就别再过卷了——剩下的就是留尾份，
+  // 再过卷只会把网站发完、白等换卷超时（轮次12：siteDone=99、passed=54、网站已被过到100、
+  // 本地21份sent没判却一直等换卷卡死）。网站已阅 >= 留尾点时停止过卷、转去消化本地积压。
+  // F326（老师截图「才314份就报收集完成」）：收集期绝不能用 siteDone>=feedLimit 停过卷——
+  // 旧任务没外部卷基线、siteDone虚高到883(=feedLimit)→canFeed=false→报完成、实际才收314。
+  // 收集期只在"网站真判完全部(total)"或"本地收够(passed>=feedLimit)"才停；后者由canFeed管。
+  const siteExhausted = totalN > 0 && siteDoneForFeed >= (collectFirstOn() ? totalN : feedLimit);
+  const canFeed = (siteAllDone || siteExhausted) ? false : (totalN > 0 ? passedN < feedLimit : true);
+  const feedDone = !canFeed;                     // 不再过卷（等价于旧代码里的 noMorePapers）
+
+  const tailLeft = totalN > 0 ? Math.max(0, totalN - passedN) : 0;
+  const inflight = (Number(counts.wait) || 0) + (Number(counts.sent) || 0) + (Number(counts.graded) || 0);
+  // 缓冲：池里始终给每路留一手活，软件在录入的时候子代理也别空等。
+  // （过卷要等网站换卷约 6 秒/份，8 路判分约 4 秒/份，过卷赶不上判分是物理上限，
+  //   这里只保证「不因为软件忙录入把缓冲吃空」。）
+  // 动态投喂：只按当前在线路数决定缓冲，不再固定 16 份顶满。
+  // 在线少时少喂，避免 16 份 sent 全压在两三路上；全掉线时由 deadLong 单独处理。
+  const onlineForFeed = Math.max(0, Number(laneState.online) || 0);
+  // 老师 2026-12-06 12:03 定：在判池恒 32（02:04 定调），不随"在线路数"缩小。
+  // 原逻辑按 online*4：8路掉1路→bufferTarget 28，但 inflight 30 含掉线路占的池位
+  // → inflight>=bufferTarget 卡在④闸门不过卷 → 死路占池位、活路没活干、过卷停滞（本轮 read 2份/分）。
+  // 固定 8路*4=32，掉路时池位不缩、过卷继续；死路名下的 sent 由软件 rescueDeadLaneWork 回收。
+  const bufferTarget = Math.max(4, offlineLanesN() * 4);
+  // 回评刚失败、晾着等老师手工补提交的那几份：它们状态还是 graded，算进 inflight 就是永远等不完。
+  // 单列出来，剩下全是它们时就直接收工并如实告诉老师，别再空转。
+  const blockedByTeacher = Number((plan && plan.blocked) || 0);
+  const onlyTeacherLeft = inflight > 0 && blockedByTeacher >= inflight;
+
+  // ① 判好的够「一路一轮」就录（或者卷子已经过完，剩多少补多少）：先把网站上的 0 分换掉，
+  //    别让 0 分在网站上挂太久 —— 老师在网站上看到的分数必须是真分。
+  //    这是接力滚动：判分和录入同时跑，池子里始终只积压个位数，不再「先攒半小时、再连录半小时」。
+  //    这一轮只录入、不过卷，做完把阅卷页恢复好再继续过卷，
+  //    下载源卷和录入共用同一个受控窗口，混在一起会互相踩（实测会读错卷）。
+  if (plan && plan.ok && plan.items.length && (plan.ready || feedDone || deadLong) && !collectFirstOn()) {
+    // 子代理全掉线时，不足「一路一轮」的也必须录：0 分占位挂在网站上比晚录更糟。
+    const cap = (feedDone || deadLong) ? plan.items.length : (Number(plan.rollSize) || offlineBatchN());
+    if (deadLong && !feedDone) toast(`离线子代理全掉线（${laneState.online}/${laneState.lanes} 路在线），先把已判的 ${plan.items.length} 份录回网站；没判的会交回老师`, true);
+    const st = await offlineRescoreBatch(cap);
+    if (st.done) toast(`离线录分：已写回 ${st.done} 份` + (st.fail ? `，${st.fail} 份没写进去` : ''));
+    if (st.dropped) toast(`${st.dropped} 份网站没有收录（0 分没固定住），已从本轮记录移除`, true);
+    // 失败的那几份要报「叫什么、为什么」，只报个数字老师没法处理：
+    // 绝大多数是当初 0 分没交上、网站上压根不在回评列表里，只能老师手工补提交。
+    if (st.fail && (st.failItems || []).length) {
+      const first = st.failItems[0];
+      toast(`${st.fail} 份没写进去：卷号 ${first.secret || first.no} ${String(first.error || '').slice(0, 40)}`
+        + '；这类多半是当初 0 分没交上，需要老师在网站上手工提交', true);
+    }
+    if (st.stopped) toast('离线补分中断：' + st.stopped + '；剩下的下次继续', true);
+    await restoreMarkingView();
+    await refreshSession();
+    offlineStallSince = 0;
+    // 注意：这里不能清 offlineDeadSince —— 子代理仍然全掉线，清了下一轮又会去喂新占位。
+    return 'continue';
+  }
+
+  // ② 不再过卷、池子也清空了：最后那几份改用软件自己判（普通模式）。
+  //    为什么要留：全交 0 分的话网站会判「批改完成」，回评窗口一关，前面判好的分就再也写不回去。
+  if (feedDone && inflight === 0) {
+    // F284：判满待命态——8路判完写 ready 后，每轮都在这里挡住、不自动进尾卷（老师点主按钮才切）
+    if (collectReady()) return 'continue';
+    // F283：收集阶段过卷到留尾点 → 写完成标记就待命，不进尾卷/不派活/不收工（等2期接手）
+    if (await collectFeedDoneShortCircuit(keepTail, passedN)) return 'continue';
+    // F284（2期判满先待命）：dispatched 阶段8路判完、池子清空 → 写 ready 标记就待命，
+    // 绝不自动进尾卷（老师 10:52 定「判满先待命」）——老师点主按钮手动切尾卷。
+    if (collectDispatched()) {
+      try { await window.api.collectSetPhase('ready'); } catch (e) {}
+      toast('8路评分+红框+分类已全部判完录入；请点主按钮切换到尾卷，逐份判剩下的留尾卷', false, 15000);
+      return 'continue';
+    }
+    // v404（2026-12-05，老师定的分批语义）：中间批（非最后批）过卷到本批上界、且池子消化完
+    // → 这一批的全时序走完，写 batch-N-done.flag 后就地待命等下一批，**绝不进尾卷**。
+    // 之前 bug：tailLeft=total-passed（1000-400=600）被当成尾卷，done=394 误入 tail_gate。
+    // 抽检/难卷在中间批照常产生、老师可点核对页处理，但不设阻塞闸门（见 main.js buildView）。
+    if (batch && batch.ok && batch.enabled && !batch.isLast) {
+      try { await window.api.batchMarkDone(); } catch (e) {}
+      toast(`第 ${batch.current} 批（前 ${batch.upper} 份）已判完录完；抽检/难卷可在核对页随时处理，接着开第 ${batch.current + 1} 批`, false, 12000);
+      return 'continue';
+    }
+    if (tailLeft <= 0 || totalN <= 0) return 'finish';
+    // 老师 2026-12-03 17:40 修正（阻断级）：原来这里 `siteAllDone → return 'finish'`，
+    // 但**留尾设计下网站只发 total−keepTail 份**，readCount 到 88 假站就判「全done」，
+    // 此时尾卷 12 份还没判 → 提前 sessionFinish + 给 8 路写 stop.txt → 尾卷永远走不动。
+    // 正确做法：网站没卷 = 该进尾卷模式（软件自己判那 keepTail 份），不是收工。
+    if (siteAllDone && tailLeft > 0) {
+      toast(`网站已发完前 ${passedN} 份，最后 ${tailLeft} 份按留尾规则由软件自己判，今年一卷一阅`, true);
+      // 落到下面的 !offlineTailMode 分支去开尾卷模式，不 return finish
+    }
+    // 老师 2026-12-02 09:04：核对卷批完就自动跳尾卷，同类卷/复核/红框在尾卷期**继续并行工作**。
+    // 旧逻辑在这里用 blockers 拦着不让进尾卷（难卷/意见/复核没处理完就 break），
+    // 会把尾卷拖住、甚至被网站判完成切掉回评入口。现在改成"通知 + 并行推进"，不拦路：
+    // 难卷/抽检意见留给老师在「判 N 份」里处理，复核交给子代理并行做。
+    if (!offlineTailMode) {
+      const parallel = [];
+      if (Number(currentView.recheckTodo) > 0) parallel.push(`${currentView.recheckTodo} 份同类卷复核`);
+      if (Number(currentView.feedbackPending) > 0) parallel.push(`${currentView.feedbackPending} 份抽检意见`);
+      if (parallel.length) toast(`进入尾卷：${parallel.join('、')}由子代理并行继续，你只需逐份确认尾卷`, true);
+      // 唤醒复核子代理并行做有改变的同类卷（不阻塞尾卷）
+      // 不 await（2026-12-03 08:46 实测）：这是「子代理并行做」的活，等它会把进尾卷这一步
+      // 卡在这里最多 10 分钟（批次建好等子代理开工），老师看不到尾卷，offlineTailMode 也一直不开。
+      if (Number(currentView.recheckTodo) > 0 && !recheckRunning) {
+        recheckBeforeGrading(Number(currentView.recheckTodo)).catch(() => {});
+      }
+    }
+    if (!offlineTailMode) {
+      // F119（2026-12-07 22:06）：到尾卷点 = 第二批结束，但不自动进尾卷循环——
+      // 必须老师点核对按钮唤醒第三批（写 batch3-start.flag）才进。没 flag 就停在批2结束态等老师。
+      let b3 = null;
+      try { b3 = await window.api.batch3StartState().catch(() => null); } catch (e) {}
+      if (!(b3 && b3.exists)) {
+        toast('第二批已到结束点（评分/红框/分类收尾中）；请点「核对」按钮唤醒第三批，AI 接管后才进尾卷', false, 12000);
+        return 'continue';
+      }
+      offlineTailMode = true;
+      // 三清一存（老师 02:25）：先清 pending/hard/feedback 并写 offline/pause-state.json，
+      // 再给各路发收工/转岗信号。断点落盘之后，老师隔几小时回来、甚至关机重启都能回到同一状态。
+      try { await window.api.offlinePauseState('到尾卷点，三清一存'); } catch (e) {}
+      // 老师 23:20「到尾卷子代理为什么不停」+ 23:41「评分路去接红框活」：
+      // 进入尾卷后这几份由评分会话自己判，离线评分路没判分活了。给它们写 handoff.txt
+      // 转去按 part==k 并行画框（红框路此时收工退场，避免重复）；不用 stop 让它们空转。
+      await offlineFinishLanes('离线部分已判完，评分路转入画框收尾', false, true, true);
+      toast(`离线部分已判完，最后 ${tailLeft} 份改成「一卷一阅」：AI 判好先不录入，你确认一份、软件才录一份；评分子代理已转去并行画框收尾`);
+      // 这里必须立刻刷新：进入尾卷后主循环会停在「一卷一阅」等老师确认，
+      // 不再有离线回评那一条 refreshSession() 路径。旧代码只发 handoff/toast，
+      // 界面会卡在最后一次刷新的份数（实测后台 88/88、界面还显示 79/100）。
+      await refreshSession();
+      await refreshStats(true);
+    }
+    return 'fallback';
+  }
+
+  // ②' 只剩「回评没写进去、要老师手工补提交」的那几份：别再等，直接交回老师
+  if (feedDone && onlyTeacherLeft) {
+    toast(`${blockedByTeacher} 份回评没写进去（多半是当初 0 分没交上），已交回老师手工处理；`
+      + '处理完点「继续批改」会自动重试回评', true);
+    return 'finish';
+  }
+
+  // ③ 卷子过完了但还有卷在判：只能等。等太久（子代理没接上）就交回老师，别在这儿空转
+  if (feedDone) {
+    // F283：收集阶段过卷到留尾点（池里还有卷）→ 同样短路待命，不派活/不超时清场/不进尾卷
+    if (await collectFeedDoneShortCircuit(keepTail, passedN)) return 'continue';
+
+    // 过完卷就再没有「过卷时顺手派活」这一步了：这里必须继续喂空闲通道，
+    // 否则子代理判完一批、把通道腾出来以后，仍卡在 wait 里的那几份永远派不出去，
+    // 最后只能等 5 分钟超时交回老师。
+    try { await dispatchOffline({ force: true }); } catch (e) {}
+    // 老师 2026-12-04 14:36：尾卷阶段 feedDone=true 是**正常状态**（网站过完88份、停止过卷、
+    // 剩下由主控逐份判尾卷）。此时 5 分钟超时清场会误把正常尾卷等待当卡死 → offlineReset
+    // → 停心跳/清 hello/写 pK/stop.txt → 主控看到"本轮结束"结束回合、二评没人接（轮次15实测）。
+    // 尾卷/二评/三评阶段绝不走这个超时清场，让主循环一直等信号。
+    const inTailFlow = !!(typeof atTailPause === 'function' && atTailPause())
+      || (currentView && currentView.phase === 'tail_gate')
+      || (typeof currentView !== 'undefined' && currentView && currentView.recheckTodo > 0);
+    if (!offlineStallSince) offlineStallSince = Date.now();
+    if (!inTailFlow && Date.now() - offlineStallSince > 5 * 60 * 1000) {
+
+      toast(`离线队列还剩 ${inflight} 份没人判（子代理可能没接上），已交回老师处理`, true);
+      try { await window.api.offlineReset(); } catch (e) {}
+      await refreshSession();
+      return 'finish';
+    }
+    await refreshStats();
+    if (Date.now() - offlineToastAt > 30000) {
+      offlineToastAt = Date.now();
+      toast(`卷子已经过完了，还在等子代理判剩下的 ${inflight} 份` + (counts.graded ? '' : (await offlineLaneHint())), true);
+    }
+    await sleep(2000);
+    return 'continue';
+  }
+
+  // ④ 缓冲够了（判分跟不上过卷）：别再往下过了，等子代理判完再喂，免得把网站上的卷都交成 0 分。
+  // F283：collectFirst 模式没有子代理消费，inflight 只涨不降——跳过缓冲闸门，靠 feedLimit(total-keepTail) 硬上限停过卷。
+  if (inflight >= bufferTarget && !collectFirstOn()) {
+    // 同上：不过卷的这一轮也要把 wait 里的卷派给刚腾出来的通道
+    try { await dispatchOffline({ force: true }); } catch (e) {}
+    await refreshStats();
+    // 子代理全停了：原来这里每 3 秒空转一次、还等「凑够一路」，结果是 0 分占位一直挂网站、
+    // 老师点「继续批改」跑一轮就被弹回（2026-11-30 的死循环）。
+    // 现在：评分会话还在线就拿它把卡住的 sent 卷判掉并落库（真分，不是假分），
+    // 下一轮 ① 会把 graded 回评录回网站；会话也不在线才交回老师、明确说出哪里没接上。
+    if (deadLong) {
+      const ag = await gradeAgentStatus();
+      if (ag.ready) {
+        const sentRecs = ((currentSession && currentSession.records) || [])
+          .filter(r => r && r.offlineState === 'sent' && (r.image || r.imageFile) && r.offlineResolvedBy !== '教师');
+        if (sentRecs.length) {
+          if (Date.now() - offlineToastAt > 30000) {
+            offlineToastAt = Date.now();
+            toast(`离线 ${laneState.lanes} 路没接上，正在用评分会话把卡住的 ${sentRecs.length} 份判掉，判好自动回评到网站`, true);
+          }
+          const jr = await offlineSelfJudge(sentRecs);
+          await refreshSession();
+          if (jr.total) {
+            const tip = jr.judged ? `评分会话已判 ${jr.judged} 份` : '';
+            const hardTip = jr.undecided ? `${tip ? '，' : ''}${jr.undecided} 份判不了已交老师定分` : '';
+            toast(`${tip}${hardTip}；正在把真分写回网站`, true);
+          }
+          // 落库后回本轮开头：① 会拿 graded 去回评。若一份都没判出来（会话刚掉），
+          // 别空转，落到下面的交回老师分支。
+          if (jr.total && !jr.proxyDead) { offlineStallSince = 0; return 'continue'; }
+        }
+      }
+      if (Date.now() - offlineToastAt > 30000) {
+        offlineToastAt = Date.now();
+        const who = ag.ready
+          ? `离线 ${laneState.lanes} 路和评分会话都没接上`
+          : '评分会话没接上（回 WorkBuddy 回复「开始」）';
+        toast(`${who}，还有 ${counts.sent || 0} 份没人判；已停止过卷，别让 0 分占位继续挂着`, true);
+      }
+      return 'break';
+    }
+    if (Date.now() - offlineToastAt > 30000) {
+      offlineToastAt = Date.now();
+      toast(`离线缓冲已满 ${inflight} 份，先等子代理判完（已判待录入 ${counts.graded || 0} 份）`
+        + (counts.graded ? '' : (await offlineLaneHint())), true);
+    }
+    await sleep(1500);
+    return 'continue';
+  }
+
+  // ⑤ 过卷前审查（老师 2026-12-04 15:50：过卷前要确认未评卷都审查好，才允许过卷）
+  // 网站已阅数 vs 本地记录数——差额 = 网站收了0分占位、但本地没落记录的卷（脱节）。
+  // 轮次17实测：网站90、本地50、差40份 → done虚高、过早进尾卷、尾卷在残缺数据上跑。
+  // 有脱节就停止过卷，让兜底子代理(advisor)审查并回报主控，不许继续把0分占位挂到网站。
+  const siteReadForAudit = Number((currentView && currentView.siteDone) || 0);
+  const localRecN = ((currentSession && currentSession.records) || []).length;
+  const unrecordedGap = Math.max(0, siteReadForAudit - localRecN);
+  // 老师 2026-12-04 16:40 正本清源：轮次19的 8 vs 5 差3是**真脱节**（假站从0重置无快照），
+  // v356 把它当"正常启动基准差"放宽闸是错的——等于放行脱节。已修根因（换卷重试不再重复交0分），
+  // 这里恢复严格审查：测试模式 siteDone-localRecN>2 就拦（真站有别人批的卷、差额正常不拦）。
+  const auditOn = !!(currentView && currentView.testMode);
+  if (auditOn && unrecordedGap > 2) {
+    if (Date.now() - offlineToastAt > 30000) {
+      offlineToastAt = Date.now();
+      toast(`过卷前审查：网站已阅 ${siteReadForAudit}、本地记录 ${localRecN}，有 ${unrecordedGap} 份卷网站收了0分但本地没记录——已停止过卷，等兜底代理审查补录，不许继续挂0分占位`, true);
+    }
+    return 'break';
+  }
+  // ⑤ 过卷：取图 → 落地记录（暂 0 分）→ 提交 → 立刻派给空闲通道
+
+  const img = await window.api.siteImage();
+  if (!img.ok) throw new Error('取图失败：' + img.error);
+  const no = paper.no || `第${(currentSession.records || []).length + 1}份`;
+  const rec = await window.api.sessionRecord({
+    no,
+    score: 0,
+    aiScore: null,
+    image: img.dataURL,
+    paperUrl: paper.url || '',
+    paperTitle: paper.title || paper.pageTitle || '',
+    paperSecret: paper.secret || '',
+    reason: '离线并行批改：已过卷，等子代理判分',
+    annotations: [],
+    points: [],
+    offlineWait: true
+  });
+  if (!rec.ok) throw new Error(rec.error);
+  // 同一密号重复下发时，sessionRecord 会复用原记录（返回 dup:true 和原记录的卷号），
+  // 后面的「已提交」标记必须打在**那条原有记录**上，否则标记落在新建的空卷号上、等于没打。
+  const recNo = (rec.record && rec.record.no) || no;
+  await refreshSession();
+  // v366：同一密号被重复下发时 sessionRecord 会复用原记录；这条记录若已经交过 0 分，
+  // 再交一次会打到网站已换好的下一卷（0 分错挂 / 重复提交）。已交过就跳过提交，只补派活。
+  const alreadySubmitted = !!(rec.record && (rec.record.siteSubmitState === 'submitted' || rec.record.siteSubmitted));
+  if (!alreadySubmitted) {
+    const submit = await window.api.siteSubmitScore(0);
+    if (!submit.ok) throw new Error('暂交 0 分失败：' + submit.error);
+    if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no: recNo, state: 'submitted' });
+  }
+  // 过完立刻派活：子代理手里马上就有卷可判，不用等凑批
+  // F283：collectFirst 模式只攒卷不派活（1期），交给2期一次性建批派8路
+  if (!collectFirstOn()) {
+    try { await dispatchOffline(); } catch (e) {}
+  }
+  await refreshStats();
+  offlineStallSince = 0;
+  if (gateBlocking()) { toast('本轮闸门已生成，请先核对'); return 'break'; }
+  // 份数已经到齐：不用再等下一卷。等下去必然超时，还会弹一条「等待换卷超时」
+  // 看起来像报错，老师会以为出问题了；剩下的交给下面的消化逻辑。
+  // 老师 2026-12-04 08:17：网站已阅到齐也要跳过换卷——假站/真站过完 total 份后没卷了，
+  // 但本地 passed 可能还落后（判分/录入跟不上），只看 passed>=total 会白等换卷直到超时、
+  // 主循环空转、尾卷永远触发不了（轮次9实测：siteDone=100、passed=52，卡死）。
+  if (currentView && Number(currentView.total) > 0
+    && (Number(currentView.passed != null ? currentView.passed : currentView.done) >= Number(currentView.total)
+        || Number(currentView.siteDone || 0) >= Number(currentView.total))) {
+    // 老师 2026-12-04 09:05：这里原本无条件 noteSiteSubmitted()——但"份数到齐跳过换卷"
+    // 并没有真的再提交一份，每循环一次 +1 会让 siteReadCount 虚涨（实测涨到98、
+    // 本地只有52条记录），造成"网站过完、本地没跟上"的假象、进而卡死。
+    // 只有真的 siteSubmitScore 成功才 note（在下面的新卷提交成功后调）。
+    return 'continue';
+  }
+  let next = await waitNextPaper(no);
+  if (!next.ok) {
+    // 老师 2026-12-04 16:40：原实现这里**再交一次 0 分**——但 0 分已经在上面 siteSubmitScore 交过了，
+    // waitNextPaper 超时多半只是换卷慢/遮罩挡住，不是没提交。重复交会打到"已经换好的下一卷"，
+    // 造成假站记了卷A已阅、本地记录是卷B → 脱节（轮次19的 8 vs 5 就是这么来的）。
+    // 正确做法：只清提示层、再等一次换卷，绝不重复提交分数。
+    try { await dismissSiteTips(); } catch (e) {}
+    next = await waitNextPaper(no);
+  }
+  if (!next.ok) {
+    // F254：第一次「没有一份真新卷」（两次换卷都失败）→ 自动重新登录阅卷平台、再试一次换卷。
+    // 用标志保证本轮只自动重登一次；重登后仍拿不到新卷就按老逻辑 break 交老师，绝不无限循环。
+    if (!noNewPaperReloginDone) {
+      noNewPaperReloginDone = true;
+      try {
+        const at = new Date().toISOString();
+        try { window.api.tailDiagWrite('no-new-paper-relogin', { at, error: next.error }); } catch (e) {}
+        toast('没拿到真新卷，正在自动重新登录阅卷平台后继续批改…', true, 6000);
+        const rec = await ensureSiteOpen(true);
+        if (rec && rec.ok) {
+          try { await dismissSiteTips(); } catch (e) {}
+          next = await waitNextPaper(no);   // 重登后再试一次换卷
+          if (next.ok) {
+            try { window.api.tailDiagWrite('no-new-paper-relogin-ok', { at }); } catch (e) {}
+            toast('已重新登录并拿到新卷，继续批改', false, 4000);
+          }
+        }
+      } catch (e) {
+        try { window.api.tailDiagWrite('no-new-paper-relogin-exception', { error: String(e && e.message || e) }); } catch (e2) {}
+      }
+    }
+  }
+  if (!next.ok) {
+    if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no: recNo, state: 'failed' });
+    toast(next.error + '；这一份暂 0 分可能没交上，已标记待补交；手动换卷后可再次点击继续批改', true);
+    return 'break';
+  }
+  await noteSiteSubmitted();
+  return 'continue';
+}
+
+async function runGradingLoop(opts = {}) {
+
+  // F154：闸门确认后的续跑（force）——尾卷闸 break 时 running 仍 true 但循环已退出，
+  // 必须允许重启；否则老师核对页点确认后没人判下一份（按钮到不了下一步）。
+  if (opts.force) running = false;
+  if (running) return;
+  // F156：暂停/结束信号在新一轮开跑时统一清零（原来的 F132 补丁只清 WB 模式，
+  // 现在两种模式共用暂停/结束控制，改到 running=true 处统一处理，见 7325 附近）。
+  // 复核在跑就别再进来：这里会再调一次 recheckBeforeGrading，叠着建批次会把旧结论重复应用
+  // 例外：尾卷暂停期。这一段是判留尾卷 + 老师逐份确认，复核是子代理并行做的后台活，
+  // 不能因为它把尾卷整段挡住（2026-12-03 08:46 实测「判 12 份尾卷」点不动的根因之一）。
+  if (recheckRunning && !atTailPause()) { toast('复核还没跑完，先等它判完再继续批改', true); return; }
+  if (!currentSession || (currentView && currentView.phase === 'done')) { toast('请先通过阅卷向导新建任务', true); return; }
+  // 所有自动续跑路径的最后一道闸：没有 WorkBuddy 评分会话就不读卷、不过卷、不写占位。
+  // F283（1期 collectFirst）：收集模式不派活、不需要评分会话，跳过这道闸直接过卷收集。
+  if (!collectFirstOn()) {
+    const agent = await gradeAgentStatus();
+    if (!agent.ready) {
+
+      toast(agent.reason + '；不会自动批改，打开评分会话后再点主按钮继续', true);
+      updateStartButton();
+      return;
+    }
+  }
+  // 评分会话已就绪，但受控阅卷网站可能被关掉/软件重启过。
+  // 旧代码直接进循环，网站没开就空等 5 分钟才提示老师手动重连（2026-11-30 20:14「怎么卡住了」）。
+  // 开循环前先自动恢复网站；继续任务硬静默恢复后再压回后台。
+  try {
+    const st = await window.api.siteWindowStatus();
+    if (!st || !st.ok) {
+      const rec = await ensureSiteOpen();
+      if (!rec.ok) {
+        toast('阅卷网站自动恢复失败：' + (rec.error || '未知错误') + '；点右上角「⋯ → 重新连接阅卷网站」', true);
+        updateStartButton();
+        return;
+      }
+      if (siteHardSilent) {
+        try { await window.api.siteSetSilent(true); } catch (e) {}
+        try { await window.api.siteHideWindow(); } catch (e) {}
+      }
+    }
+  } catch (e) {
+    toast('检查阅卷网站状态失败：' + (e && e.message ? e.message : String(e)), true);
+    updateStartButton();
+    return;
+  }
+  if (gateBlocking()) { toast('闸门待核对，请先核对', true); return; }
+  // AI 判不了的卷必须老师先定分，否则批新卷会把待办淹没、再也找不到入口。
+  // 这是最后一道闸：continue 任务、向导、自动 takeover 任何一条路进来都拦住。
+  // 例外：离线并行批改判不了的那几份（网站上已经交过 0 分），卷子没批完就先不拦，
+  // 否则一份看不清的卷就能把整条流水线停住；等过完卷主按钮自然会变成「判 N 份」。
+  {
+    const stillGrading = offlineOn() && Number(currentView.todo || 0) > 0;
+    const mustJudge = stillGrading ? Number(currentView.pendingJudgeBlocking || 0) : Number(currentView.pendingJudgement || 0);
+    if (mustJudge > 0) {
+      toast(`还有 ${mustJudge} 份 AI 判不了的没定分，先点「判 ${mustJudge} 份」处理完再批新卷`, true);
+      updateStartButton();
+      return;
+    }
+  }
+  // 老师 2026-12-03 19:05 定稿：「抽检之后优先复核」里的「复核」= 老师亲自核对抽检卷（核对闸门），
+  // 由 gateBlocking() 在 6613/6985 拦——那个才该挡开跑。
+  // 判例被老师改过后、同类卷 needsRecheck 走复核子代理——这是后台活，不该挡老师阅新卷。
+  // 原来这里同步 await recheckBeforeGrading + if(!ok) return，把子代理的活写成「复核没做完不阅新卷」，
+  // 张冠李戴：老师改一个判例→同类卷标复核→开跑被自己挡住（轮次2 88份时「复核23份」挡住尾卷）。
+  // 改成后台触发：不 await、不 return，复核在后台跑，结果由 watchRecheckResults 收。
+  if (!atTailPause() && Number(currentView.recheckTodo) > 0) {
+    recheckBeforeGrading(Number(currentView.recheckTodo)).catch(() => {});
+  }
+  // 速度、ETA 都从本次开始重新算；上一轮中断前的样本一律不带进来。
+  // 老师 2026-12-04 09:33：速度=**我们开始批之后已阅量的变化**——
+  // 起点必须是本次点开始的时刻，所以 doneSamples（速度的真实样本）必须一起清空。
+  // 原来只清了 etaSamples、漏了 doneSamples，开跑后速度仍混着开跑前的采样点、
+  // 甚至把上一轮中断前的已阅量涨跌幅算进本次速度（实测踩过）。
+  gradingRunStartedAt = Date.now();
+  etaSamples = [];
+  doneSamples = [];
+  running = true;
+  // F156：新一轮开跑清掉上一轮的暂停/结束信号（两种模式共用，替代 F132 只清 WB 的旧补丁）
+  apiAutoPaused = false;
+  apiAutoStop = false;
+
+  // 开跑就把上一轮的收工信号撤掉：不清的话子代理一看到 stop.txt 就退回合，
+  // 现象是「8 路心跳都在、judged 全 0」（实测踩过）。
+  if (offlineOn() && window.api.offlineClearStops) {
+    try { await window.api.offlineClearStops(); } catch (e) {}
+  }
+  lastLaneStopAt = 0;
+  siteAllDone = false;   // 新的一轮从「网站还有卷」开始判断
+  noNewPaperReloginDone = false;   // F254：新一轮允许再一次「没真新卷就重登」
+  lastTaskListSync = Date.now();   // 2 分钟后第一次回任务列表对齐已阅量
+  updateStartButton();
+  let aiTimeouts = 0;
+  try {
+    while (true) {
+
+      await refreshSession();
+
+      // F137（老师 2026-12-07 23:59 定「暂停要停过卷+停判分、结束保进度」）：
+      // F156 扩展到 WB 模式：暂停/结束按钮两种模式都可用。
+      // apiAutoStop=点「结束批改」→ 干净退出主循环，running=false、进度已落库保留。
+      if (apiAutoStop) {
+        running = false;
+        updateStartButton();
+        toast('批改已结束，进度已保留');
+        try { window.api.apiRunClear(); } catch (e) {}   // F144：清续跑标记（API 模式才有，幂等）
+        break;
+      }
+      // apiAutoPaused=点「暂停批改」→ 主循环停过卷（不再读新卷/不再挂0分占位），
+      // 但不 break：已在飞的那份由 worker/子代理自己交完；老师点「继续」后恢复。
+      // 这里短 sleep 防 CPU 空转。
+      while (apiAutoPaused && !apiAutoStop) {
+        await sleep(600);
+        if (currentView && currentView.archived) break;
+        if (apiAutoStop) break;
+      }
+      if (apiAutoStop) {
+        running = false; updateStartButton(); toast('批改已结束，进度已保留');
+        try { window.api.apiRunClear(); } catch (e) {}
+        break;
+      }
+
+      // 老师可能在批改中点「归档」：下一轮立刻停，别再过卷/交分
+      if (currentView && currentView.archived) { toast('本任务已归档，批改已停止'); break; }
+      if (currentView.phase === 'done') { toast('本次批改已完成'); break; }
+      if (gateBlocking()) { toast('闸门待核对：' + currentView.gate.title + '，先核对这一批再继续'); break; }
+      // 进度对齐网站：网站「已阅量」是任务级的（别的老师批的也算），本地只能每交一份 +1，
+      // 越批越落后。每 2 分钟后台读一次任务页，以网站为准（失败就静默退回本地）。
+      await syncSiteTaskList();
+
+      // F253：低频检测网站错误（tinyint 溢出等）——20 秒一次，出现就自动重新登录。
+      // 不再定期重进（F252 作废）；改被动触发，更精准。重登有 60 秒冷却、失败静默不卡主线。
+      if (Date.now() - lastSiteErrorCheckAt > 20000) {
+        lastSiteErrorCheckAt = Date.now();
+        try {
+          const sr = await window.api.siteReadStatus().catch(() => null);
+          if (sr && sr.siteError) await reloginOnSiteError(sr.siteError);
+        } catch (e) {}
+      }
+
+      // 离线模式不能在这儿收工：records 的份数到齐了，网站上还挂着没补分的 0 分卷。
+      // 交给 offlineStep 把积压消化完再收（它判完队列空了会返回 'finish'）。
+      // 普通模式、或者离线已切到「尾卷模式」（最后十几份用软件自己判），done 到齐就能收工
+      // 尾卷判好了但还没提交（等老师确认）的，不能算完成：done 只按「有没有分」算，会把这类算进去
+      const tailUnsent = ((currentSession && currentSession.records) || []).filter(r => !!(r.tailPred || r.tailConfirm)
+        && r.siteSubmitState !== 'submitted' && !r.siteSubmitted).length;
+      if ((!offlineOn() || offlineTailMode) && currentView.total > 0
+        && currentView.done >= currentView.total && tailUnsent === 0) {
+        await window.api.sessionFinish({ gradeOnly: true });
+        await refreshSession();
+        if (offlineOn()) await offlineFinishLanes('本轮批改完成');
+        await snapshotSiteStats();
+        toast('本次批改已完成');
+        break;
+      }
+      // 离线模式 + 卷子已经过完（含末尾留的那部分也不再过卷，即 feedLimit 到顶）：
+      // 不再读新卷，直接把还在判的等回来、把判好的录入掉
+      if (offlineOn() && !offlineTailMode && currentView.total > 0
+        && Number(currentView.passed != null ? currentView.passed : 0) >= Number(currentView.total)) {
+        const step = await offlineStep(null);
+        if (step === 'break') break;
+        if (step === 'finish') {
+          await window.api.sessionFinish({ gradeOnly: true });
+          await refreshSession();
+          // 活干完了：给 8 路子代理发收工信号，别让它们每 10 秒空转一晚上
+          await offlineFinishLanes('本轮批改完成');
+          await snapshotSiteStats();
+          toast('本次批改已完成');
+          break;
+        }
+        continue;
+      }
+      // 必须先读到真正的答题卡原图；接管瞬间答题卡可能还没渲染完。
+      // 老师说「开始」后这里要一直等，不能 20 秒读不到就退出把按钮打回「继续批改」。
+      let paper = null;
+      let waited = 0;
+      let bounced = '';
+
+      while (!paper || !(paper.ok && paper.no && paper.url)) {
+        try { paper = await window.api.siteReadPaper(); } catch (e) { paper = null; }
+        if (paper && paper.ok && paper.no && paper.url) { siteAllDone = false; break; }
+        // 每 30 秒补一次静默和点任务，让慢跳转/会话重建后仍能进入阅卷页
+        if (waited > 0 && waited % 30 === 0) {
+          try { await window.api.siteSetSilent(true); } catch (e) {}
+          try { await window.api.siteHideWindow(); } catch (e) {}
+          try { await siteClickTaskForCurrent(); } catch (e) {}
+          // 掉了/回到登录页：别再空转，停下来让老师重新连
+          if (waited >= 120) {
+            const st = await siteStatusLite();
+            if (st && (st.loginPage || st.ok === false)) { bounced = '阅卷网站掉回登录页了'; break; }
+          }
+        }
+        // 网站判「批改完成」了就别再等：本地过卷数可能还没到 total（份数对不上、
+        // 或几份回评没写进去被移除），死等 5 分钟只会让队列里剩下那几份永远落不了库。
+        if (waited > 0 && waited % 15 === 0) {
+          const st2 = await siteStatusLite();
+          if (st2 && st2.allDone) { siteAllDone = true; break; }
+        }
+        // 读不到卷超过 5 分钟：停下来，别让老师对着一动不动的界面等
+        if (waited >= 300) { bounced = '5 分钟没读到新的答题卡'; break; }
+        waited++;
+        await sleep(1000);
+      }
+      if (siteAllDone && !(paper && paper.ok && paper.no && paper.url)) {
+        // 没卷可过了：交给 offlineStep 把还在判的等回来、把判好的录回去，然后收工。
+        const step = await offlineStep(null);
+        if (step === 'break') break;
+        if (step === 'finish') {
+          await window.api.sessionFinish({ gradeOnly: true });
+          await refreshSession();
+          await offlineFinishLanes('本轮批改完成');
+          await snapshotSiteStats();
+          toast('本次批改已完成');
+          break;
+        }
+        continue;
+      }
+      if (bounced) {
+        siteNeedsReconnect = true;
+        syncMenuVisibility();
+        toast(`${bounced}：点右上角「⋯ → 重新连接阅卷网站」，连上后再点主按钮继续`, true);
+        break;
+      }
+
+      // 老师填分未提交，或难卷暂交 0 分未成功：先把这一份提交掉，网站才会换下一卷
+      const pendingTeacher = (currentSession.records || []).find(r => {
+        const notSubmitted = r.siteSubmitState ? r.siteSubmitState !== 'submitted' : !r.siteSubmitted;
+        return notSubmitted && r.score != null
+          && (r.source === '教师' || !!(r.tailPred || r.tailConfirm)
+            || (r.hard && String(r.source || '').includes('暂0分')));
+      });
+      if (pendingTeacher) {
+        // v380 尾卷硬闸（老师 2026-12-05 01:38）：AI 对尾卷只能读原卷+预判（写 tailPred），
+        // 绝不能把预判分数提交到网站。只有老师在核对页点确认（写 tailConfirm）后，主循环才提交。
+        // 非尾卷（难卷老师定分/抽检改分）走原路径，不受此闸影响。
+        if ((pendingTeacher.tailPred || pendingTeacher.tailConfirm) && !pendingTeacher.tailConfirm) {
+          toast('这份尾卷是 AI 预判分，按硬闸不能提交网站——请在核对页逐点核对、点确认后才提交', true);
+          break;
+        }
+        const samePaper = !paper.no || !pendingTeacher.no || String(paper.no) === String(pendingTeacher.no);
+        // 只在**真的提交成功**之后才标 submitted。以前不管交没交都标，网站上的 0 分就永远换不掉了。
+        if (!samePaper) {
+          // 网站已经不在这一份上了。尾卷期遇到这种情况只可能是「上一轮其实已经交过，提交标记丢了」——
+          // 尾卷一份一确认，网站已阅量往前走就是提交成功的证据。以前这里一律 break 并让老师手动核对，
+          // 尾卷期直接卡死在这一份上（2026-12-03 09:06 实测）。
+          // 所以尾卷自愈：按已交记账、继续判网站现在这一份；非尾卷期保持原来的保守处理。
+          if (atTailPause() && (pendingTeacher.tailPred || pendingTeacher.tailConfirm)) {
+            try { if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no: pendingTeacher.no, state: 'submitted' }); } catch (e) {}
+            await refreshSession();
+            toast('这一份网站已经收过了（提交标记丢了），按已交记账，接着判下一份', false);
+            continue;
+          }
+          toast('网站当前不是这一份了（可能上一轮已经交过）：先回阅卷页核对再点继续批改', true);
+          break;
+        }
+        const t = await window.api.siteSubmitScore(pendingTeacher.score);
+        if (!t.ok) throw new Error('提交老师填分失败：' + t.error);
+        if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no: pendingTeacher.no, state: 'submitted' });
+        await refreshSession();
+        // 尾卷确认提交时页面常停在回评面板/回评列表：先回正常阅卷页，再去等换卷，
+        // 否则读到的不是新卷，主循环会一直空转（实测 running=true 但不往下走）。
+        try { await restoreMarkingView(); } catch (e) {}
+        let waited = await waitNextPaper(pendingTeacher.no || paper.no);
+        if (!waited.ok) {
+          // 提交按钮偶尔被残留遮罩吃掉：清一次提示层再点一次，仍不换卷才认输
+          try { await dismissSiteTips(); } catch (e) {}
+          try { await window.api.siteSubmitScore(pendingTeacher.score); } catch (e) {}
+          waited = await waitNextPaper(pendingTeacher.no || paper.no);
+        }
+        if (!waited.ok) { toast(waited.error + '；网站换卷后可再点继续', true); break; }
+        continue;
+      }
+
+      // ---------- 离线并行批改：这一轮「过卷」或者「录入」，不在这里判分 ----------
+      // 判分交给几路离线子代理（各自读自己分区），主循环负责把网站喂饱 + 把真分写回去。
+      // 尾卷模式（offlineTailMode）下不再过卷，落到下面的普通流程用软件自己判最后那十几份。
+      if (offlineOn() && !offlineTailMode) {
+        const step = await offlineStep(paper);
+        if (step === 'break') break;
+        if (step === 'finish') {
+          await window.api.sessionFinish({ gradeOnly: true });
+          await refreshSession();
+          // 这条 finish 分支原先漏发收工信号：离线卷子消化完直接完成，也要通知子代理收工
+          await offlineFinishLanes('本轮批改完成');
+          await snapshotSiteStats();
+          toast('本次批改已完成');
+          break;
+        }
+        if (step !== 'fallback') continue;   // 过卷/录入都做完了，下一轮重新读卷
+      }
+
+      // ---------- 尾卷：一卷一阅，AI 判完先不录入，等老师确认 ----------
+      // 为什么不一判就交：最后这十几份是「网站还没判完」的保命份额，交一份少一份，
+      // 而且老师要在每一步都能改分，所以这里判完就停，等他点「继续批改」。
+      if (offlineOn() && offlineTailMode) {
+        const recs0 = (currentSession && currentSession.records) || [];
+        const doneThisPaper = recs0.find(r => !!(r.tailPred || r.tailConfirm)
+          && String(r.no) === String(paper.no || ''));
+        if (doneThisPaper) {
+          // 分已经判出来了但没提交成功（或者 AI 判不了），别再重判一份新的
+          toast(Number.isFinite(Number(doneThisPaper.score))
+            ? '这一份还没提交成功：点「继续批改」重试提交，成功后才判下一份'
+            : '这一份 AI 判不了：先在「判 N 份」里定分，定完点「继续批改」', true);
+          break;
+        }
+        const noT = paper.no || `第${recs0.length + 1}份`;
+        // 老师 2026-12-02 13:36：用主控派子代理预判好的第一份（卷号必须匹配），老师不用等 AI。
+        // 预判结果由主控通过 IPC 注入 tailPrefetch（见 site-prefetch IPC）。
+        const usePrefetch = tailPrefetch && String(tailPrefetch.no || '') === String(paper.no || '')
+          && Date.now() - tailPrefetch.at < 30 * 60 * 1000;
+        let img, parsedT;
+        if (usePrefetch) {
+          const ir = await window.api.siteImage();   // 图仍从网站取（预判只给了分数）
+          img = ir.ok ? ir : { ok: true, dataURL: '' };
+          parsedT = { score: tailPrefetch.score, reason: tailPrefetch.reason, points: tailPrefetch.points,
+            annotations: tailPrefetch.annotations || [], hard: !!tailPrefetch.hard, confidence: null };
+          toast('第一份尾卷已提前判好，直接显示');
+        } else {
+          const imgR = await window.api.siteImage();
+          if (!imgR.ok) throw new Error('取图失败：' + imgR.error);
+          img = imgR;
+          const refsT = buildReferenceMaterials();
+          const aiT = await window.api.aiScore({
+            images: [img.dataURL, ...refsT.images],
+            prompt: buildPrompt(paper, refsT.text),
+            ai: getAiParams()
+          });
+          if (!aiT.ok) throw new Error('AI 评分失败（尾卷）：' + aiT.error);
+          parsedT = parseAiAnswer(aiT.answer);
+        }
+        tailPrefetch = null;   // 用掉（或作废）预判缓存，下一份重新走正常流程
+        const saveT = await window.api.sessionRecord({
+          no: noT,
+          score: parsedT.score,
+          aiScore: parsedT.score,
+          confidence: parsedT.confidence,
+          reason: parsedT.reason || '',
+          image: img.dataURL,
+          paperUrl: paper.url || '',
+          paperTitle: paper.title || paper.pageTitle || '',
+          paperSecret: paper.secret || '',
+          annotations: parsedT.annotations || [],
+          points: parsedT.points || [],
+          hard: !!parsedT.hard,
+          evalMs: (typeof aiT !== 'undefined' && aiT && aiT.elapsedMs) ? aiT.elapsedMs : 0,   // 预判分支没有 aiT
+          tailPred: true
+        });
+        if (!saveT.ok) throw new Error(saveT.error);
+        await refreshSession();
+        const tailTotal = Math.max(0, Number(currentView.total) || 0) - Math.max(0, Number(currentView.passed) || 0);
+        const leftNow = Math.max(1, tailTotal);
+        // 落到核对页：老师要能看着原卷和逐点理由确认，不能只给一句 toast 让他盲点「继续批改」。
+        // 尾卷「一卷一阅」：上一份放行后核对页没关，这里直接把当前这份换成新落库的尾卷，
+        // 不让老师被弹回工作台再点一次（2026-12-02 13:52）。
+        let placed = false;
+        try { placed = openTailReviewInPlace(noT); } catch (e) {}
+        if (!placed) {
+          try { switchView('dashboard'); } catch (e) {}
+          try { $('checkTable') && $('checkTable').scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch (e) {}
+        }
+        toast(Number.isFinite(Number(parsedT.score))
+          ? `尾卷还剩 ${leftNow} 份：这一份 AI 判 ${parsedT.score} 分，已在核对页切到这一份，看完点「没问题」放行，软件才录入并判下一份`
+          : `尾卷还剩 ${leftNow} 份：这一份 AI 判不了，先在核对页定分，定完点「按此分通过」`, !Number.isFinite(Number(parsedT.score)));
+        break;
+      }
+
+      const img = await window.api.siteImage();
+      if (!img.ok) throw new Error('取图失败：' + img.error);
+
+      const refs = buildReferenceMaterials();
+      const ai = await window.api.aiScore({
+        images: [img.dataURL, ...refs.images],
+        prompt: buildPrompt(paper, refs.text),
+        ai: getAiParams()
+      });
+      if (!ai.ok) {
+        // 超时不要直接把整个循环抛停：同一份重投一次。
+        // 主进程在超时后仍会盯 result.json，迟到的结果会写进指纹缓存，
+        // 重投时直接命中，不会再等满一次超时。
+        // 代理掉线时重投没有意义（投了也没人接），直接停下来告诉老师去重开，
+        // 别让他在这儿白等第二次超时。
+        if (ai.timedOut && ai.proxyDead) {
+          throw new Error(ai.error);
+        }
+        if (ai.timedOut && aiTimeouts < 1) {
+          aiTimeouts++;
+          toast('这一份等结果超时，重投一次（迟到的结果会被自动接住）', true);
+          // 停 10 秒再重投：让代理把上一轮的结果写完（迟到结果会进指纹缓存，
+          // 重投时直接命中，不再占一次模型调用）
+          await new Promise(r => setTimeout(r, 10000));
+          continue;
+        }
+        throw new Error('AI 评分失败（重试一次仍失败，点「继续批改」可再试）：' + ai.error);
+      }
+      aiTimeouts = 0;
+
+      const parsed = parseAiAnswer(ai.answer);
+      const threshold = Number(cfg.confidenceThreshold);
+      const hard = parsed.hard || (parsed.confidence != null && Number.isFinite(threshold) && parsed.confidence < threshold);
+      const no = paper.no || `第${(currentSession.records || []).length + 1}份`;
+      const rec = await window.api.sessionRecord({
+        no,
+        score: parsed.score,
+        aiScore: parsed.score,
+        confidence: parsed.confidence,
+        reason: parsed.reason || (hard ? 'AI 置信度不足' : ''),
+        image: img.dataURL,
+        paperUrl: paper.url || '',
+        paperTitle: paper.title || paper.pageTitle || '',
+        paperSecret: paper.secret || '',
+        annotations: parsed.annotations || [],
+        points: parsed.points || [],
+        hard,
+        evalMs: ai.elapsedMs,
+        zeroSubmit: true
+      });
+      if (!rec.ok) throw new Error(rec.error);
+      await refreshSession();
+
+      // 难卷先交 0 分让网站换卷，真实分数由老师在阅卷网站「回评」里改，循环不中断
+      const submitScore = hard ? 0 : parsed.score;
+      const submit = await window.api.siteSubmitScore(submitScore);
+      if (!submit.ok) throw new Error('填分提交失败：' + submit.error);
+      if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no });
+      await noteSiteSubmitted();
+      await refreshSession();
+      if (hard) toast('难卷已暂给 0 分通过，老师可在阅卷网站回评改分；继续下一份');
+      if (gateBlocking()) { toast('本轮闸门已生成，请先核对'); break; }
+      const next = await waitNextPaper(no);
+      if (!next.ok) { toast(next.error + '；手动换卷后可再次点击继续批改', true); break; }
+    }
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    if (/网站|登录|401|掉线|断开|没打开|窗口|换卷/.test(msg)) {
+      siteNeedsReconnect = true;
+      syncMenuVisibility();
+    }
+    toast(msg, true);
+  } finally {
+    running = false;
+    // 批改循环退出（完成/闸门/异常/老师中断）都要把内嵌网站收回后台，
+    // 否则它一直盖在软件上，老师看着像「跳到了阅卷网站、回不来工作台」。
+    // 收回后顶部工具栏也会随视图一起隐藏；老师想对照可随时点「重新读取」再看。
+    try {
+      const st = await window.api.siteWindowStatus();
+      if (st && st.visible) await window.api.siteHideWindow();
+    } catch (e) {}
+    updateStartButton();
+  }
+}
+
+async function prepareGradingUI() {
+  // 老师要求：开始批改不要再最小化 WorkBuddy（评分会话要留在桌面方便照看）。
+  // 只把软件窗口带回前台，不动其它窗口。
+  try { if (window.api.focusMainWindow) await window.api.focusMainWindow(); } catch (e) {}
+}
+
+async function startGrading() {
+  cfg = collectConfig();
+  await window.api.writeConfig(cfg);
+  await refreshSession();
+  if (currentView && currentView.archived) { toast('本任务已归档，不能继续批改；请新建任务', true); updateStartButton(); return; }
+  // 老师 2026-12-03 17:24：评尾卷时点「交已确认的尾卷」经过这里，无条件 switchView('dashboard')
+  // 会把老师从核对页弹回工作台，等下一份判出来才切回来（几十秒空白）。
+  // 尾卷暂停期本来就该留在核对页等下一份（见 5094 注释 + _改前必读踩坑），这里不切。
+  if (!atTailPause()) switchView('dashboard');
+  if (running) { toast('正在批改中，不用重复点继续'); return; }
+  if (!currentSession || (currentView && currentView.phase === 'done')) {
+    switchView('setup');
+    setWizardStep(1);
+    toast('请先走阅卷向导新建任务', true);
+    return;
+  }
+  if (gateBlocking()) { toast('闸门未放行，请先核对', true); return; }
+  // 抽检后先复核再阅新卷：这里先拦一道，别等唤醒完 WorkBuddy 才发现还要复核
+  // 尾卷暂停期同样不拦（同 runGradingLoop 里的说明）：这一段只判留尾卷，二评等尾卷确认完再走
+  if (!atTailPause() && Number(currentView.recheckTodo) > 0) {
+    const ok = await recheckBeforeGrading(Number(currentView.recheckTodo));
+    if (!ok) return;
+  }
+  // 继续任务硬静默：唤醒和重开网站都不能把受控窗口带出来
+  if (siteHardSilent) {
+    try { await window.api.siteSetSilent(true); } catch (e) {}
+    try { await window.api.siteHideWindow(); } catch (e) {}
+  }
+  if (cfg.aiMode === 'wbproxy') {
+    // 老师 2026-12-02 13:10：不要用 offlineTailMode 内存变量判断（重启后是 false，会误走唤醒）！
+    // 用数据判据：网站已阅到达留尾点（siteDone >= total−keepTail）且会话在线 → 直接进循环判尾卷，
+    // 不复制"新建会话+8路指令"（那会把老师踢去开新会话、进度不动）。
+    // F283（1期 collectFirst）：收集模式不派活、不需要评分会话心跳——跳过下面整段"唤醒WB等心跳"，
+    // 直接进评分循环去过卷收集（循环内已按 collectFirst 跳过派活/录分/缓冲闸）。
+    if (collectFirstOn()) {
+      await prepareGradingUI();
+      runGradingLoop();
+      await refreshStats(true);
+      return;
+    }
+    const agentNow = await window.api.gradeAgentState().catch(() => null);
+    const agentAlive = !!(agentNow && agentNow.alive);
+    // 和主按钮/循环用同一个判据：难卷没定分、待录没交时网站已阅会卡住，不能只看 siteDone
+    const atTailPoint = tailPointReached(currentView);
+    if (offlineOn() && atTailPoint && agentAlive) {
+      // 已到留尾点、会话在线：直接进循环判下一份尾卷，不复制指令
+    } else {
+      const w = await window.api.wakeWorkbuddy();
+      const what = offlineOn() ? '新建会话 + 8 路子代理指令' : '评分代理指令';
+      if (w && w.copied) {
+        toast(w.launched
+          ? `已复制「${what}」并打开 WorkBuddy；请在新会话里粘贴发送，8 路子代理起来后自动继续`
+          : (`已复制「${what}」` + (w.error ? '；' + w.error : '，请手动打开 WorkBuddy 粘贴发送') + '；没有评分会话心跳前不会读卷'), !!(w.error && !w.launched));
+      } else {
+        toast((w && w.error) || '复制评分代理指令失败', true);
+      }
+      const ready = await waitForGradeAgent(cfg.aiMode);
+      if (!ready.ready) {
+        toast(ready.reason + '；没有开始批改，回 WorkBuddy 回复「开始」后再点主按钮', true);
+        updateStartButton();
+        return;
+      }
+    }
+  }
+  // WorkBuddy 会话已就绪（或不是代理模式）才进评分循环；答题卡没渲染出来时由循环内部持续等待。
+  // 不再在这里重开网站把老师踢回登录页，也不再因为一次读卷失败就退出。
+  await prepareGradingUI();
+  toast('已开始批改，正在等待并读取当前答题卡');
+  runGradingLoop();
+}
+
+async function exportCsv() {
+  // 老师 2026-12-03 21:00：改分已直接回评，不再因 syncPending 拦导出
+  await refreshStats(true);
+  const rows = ((currentSession && currentSession.records) || []).map(r => ({
+    no: r.no, score: r.score, aiScore: r.aiScore, source: r.source, hard: r.hard,
+    reason: r.reason || r.teacherReason, teacherComment: r.teacherComment || '', annotations: r.annotations || []
+  }));
+  if (!rows.length) { toast('暂无可导出的成绩', true); return; }
+  const r = await window.api.exportCsv(rows);
+  if (r.ok) toast('已导出：' + r.file);
+}
+
+// ---------- 开始改卷工作区 ----------
+let wsLoggedIn = false;
+let wsInfoConfirmed = false;
+// 受控窗口自动恢复期间为真：禁止 finishWorkspaceLogin 弹接管确认框阻塞主进程
+let siteRecovering = false;
+// 后台自动连接（工作台按钮/第一步）：接管成功后正常进入第 2 步，区别于回评恢复
+let siteAutoConnect = false;
+// 新建任务：自动登录到任务列表就停，等老师在网站点「开始改卷」后再接管
+let siteAwaitTeacherStart = false;
+// 继续任务：接管完成后直接启动 WorkBuddy 评分循环，不需要老师再点开始批改
+let siteAutoStart = false;
+// 继续任务硬静默：整条接管链路禁止显示受控网站窗口
+let siteHardSilent = false;
+// 本轮接管已经完成：防止 watchSiteLogin 与 onSiteReady 重复进入，第二次走旧路径弹确认框
+let siteAutoTakeoverDone = false;
+// 新建任务接管确认框点了「信息有误」：顶部工具栏这次先回第 2 步，而不是回工作台首页
+let siteConfirmCanceled = false;
+let wsNextTimer = null;
+let siteHistory = [];
+
+const DEFAULT_SITE_SUGGESTION = 'https://www.sipd.cn/';
+
+async function loadSiteHistory() {
+  try {
+    const rows = await window.api.listSites();
+    siteHistory = Array.isArray(rows) ? rows : [];
+  } catch (e) {
+    siteHistory = [];
+  }
+  // 内置常用网址：只作为候选供点选，不默认填进输入框（老师要求）。
+  if (!siteHistory.some(s => String(s.url || '') === DEFAULT_SITE_SUGGESTION)) {
+    siteHistory = [{ url: DEFAULT_SITE_SUGGESTION, subject: '常用' }, ...siteHistory];
+  }
+  renderSiteHistory();
+}
+
+function renderSiteHistory() {
+  const box = $('wsSiteHistoryBox');
+  const list = $('wsSiteHistory');
+  const chips = $('wsSiteHistoryChips');
+  if (list) {
+    list.innerHTML = '';
+    siteHistory.forEach(s => {
+      const opt = document.createElement('option');
+      opt.value = String(s.url || '');
+      opt.label = String(s.subject || '阅卷网站');
+      list.appendChild(opt);
+    });
+  }
+  if (chips) {
+    chips.innerHTML = '';
+    siteHistory.slice(0, 5).forEach(s => {
+      const u = String(s.url || '');
+      const b = document.createElement('button');
+      b.className = 'ws-site-chip';
+      b.type = 'button';
+      b.textContent = (s.subject ? s.subject + ' · ' : '') + u;
+      b.title = u;
+      b.onclick = () => {
+        if ($('wsSiteUrl')) { $('wsSiteUrl').value = u; $('wsSiteUrl').focus(); }
+        toast('已填入最近使用的阅卷网址');
+      };
+      chips.appendChild(b);
+    });
+  }
+  if (box) box.hidden = siteHistory.length === 0;
+}
+
+function scheduleWsNext() {
+  // 第 3 步不自动跳转：老师传完材料后自己点「下一步」，避免误跳
+  return;
+}
+
+function wsMarkStep(card, stateEl, done, text) {
+  if (card) card.classList.toggle('done', !!done);
+  if (stateEl) {
+    stateEl.textContent = text;
+    stateEl.style.color = done ? '#0f6e56' : '';
+  }
+}
+
+function fillWorkspaceForm() {
+  if ($('wsSiteUrl')) $('wsSiteUrl').value = cfg.siteUrl || '';
+  if ($('wsSubject')) $('wsSubject').value = cfg.subject || '';
+  if ($('wsTeacher')) $('wsTeacher').value = cfg.teacher || '';
+  if ($('wsTotal')) $('wsTotal').value = cfg.totalPapers || 0;
+  if ($('wsMaxScore')) $('wsMaxScore').value = cfg.maxScore || 60;
+}
+
+function collectWsAssignment() {
+  return Array.from(document.querySelectorAll('#wsAssignBox .ws-assign-row[data-idx]')).map(row => {
+    const i = Number(row.dataset.idx);
+    const val = field => {
+      const el = row.querySelector(`[data-wsfield="${field}"]`);
+      return el ? el.value.trim() : '';
+    };
+    return { no: val('no'), title: row.dataset.title || '', fullScore: num(val('fullScore'), null) || null };
+  });
+}
+
+function renderWsAssignment() {
+  const box = $('wsAssignBox');
+  if (!box) return;
+  box.innerHTML = '';
+  if (!assignment.length) {
+    box.innerHTML = '<div class="ws-assign-empty">未读取到题目，请点「重新读取」或手动添加</div>';
+    return;
+  }
+  assignment.forEach((a, i) => {
+    const row = document.createElement('div');
+    row.className = 'ws-assign-row';
+    row.dataset.idx = i;
+    row.dataset.title = a.title || ''; // 题目/给分点列已去掉，保留原值供 AI 评分
+    [['no', a.no, '题号'], ['fullScore', a.fullScore == null ? '' : a.fullScore, '满分']].forEach(([field, value, ph]) => {
+      const input = document.createElement('input');
+      input.dataset.wsfield = field;
+      input.value = value == null ? '' : value;
+      input.placeholder = ph;
+      if (field === 'fullScore') input.type = 'number';
+      row.appendChild(input);
+    });
+    const del = document.createElement('button');
+    del.className = 'ws-del';
+    del.textContent = '×';
+    del.title = '删除这道题';
+    del.onclick = () => {
+      assignment = collectWsAssignment();
+      assignment.splice(i, 1);
+      renderWsAssignment();
+    };
+    row.appendChild(del);
+    box.appendChild(row);
+  });
+}
+
+function addWsAssignment() {
+  assignment = collectWsAssignment();
+  assignment.push({ no: String(assignment.length + 1), title: '', fullScore: null });
+  renderWsAssignment();
+}
+
+// ---------- 抽检强度 ----------
+// 老师不用算数字：四档直接映射到底层的试阅/抽检参数。custom = 老师自己改过第 4 步的数字
+const AUDIT_LEVELS = {
+  strict: { label: '严格', trialCount: 50, trialSample: 15, auditEvery: 20, auditSample: 8 },
+  normal: { label: '标准', trialCount: 100, trialSample: 20, auditEvery: 50, auditSample: 8 },
+  loose: { label: '宽松', trialCount: 100, trialSample: 15, auditEvery: 200, auditSample: 5 },
+  once: { label: '只在开头看一次', trialCount: 100, trialSample: 20, auditEvery: 0, auditSample: 8 }
+};
+const AUDIT_KEYS = ['trialCount', 'trialSample', 'auditEvery', 'auditSample'];
+
+function auditLevelOf(c) {
+  const src = c || cfg || {};
+  for (const k of Object.keys(AUDIT_LEVELS)) {
+    if (AUDIT_KEYS.every(x => Number(src[x]) === Number(AUDIT_LEVELS[k][x]))) return k;
+  }
+  return 'custom';
+}
+
+function renderAuditLevel() {
+  if (!cfg || cfg.trialCount == null) return;
+  // 选择控件只在准备向导第 2 步；工作台上只显示一行文字（改密度走「⋯ → 调整抽检强度」）
+  const boxes = [$('wsAuditLevel')].filter(Boolean);
+  const lv = auditLevelOf(cfg);
+  boxes.forEach(box => box.querySelectorAll('.ws-audit-opt').forEach(b => {
+    const on = b.dataset.level === lv;
+    b.classList.toggle('active', on);
+    if (b.dataset.level === 'custom') b.hidden = !on;
+  }));
+  const total = Number(($('wsTotal') && $('wsTotal').value) || cfg.totalPapers || 0);
+  const trial = Math.max(1, Number(cfg.trialCount) || 100);
+  const sample = Number(cfg.trialSample) || 0;
+  const every = Number(cfg.auditEvery) || 0;
+  const per = Number(cfg.auditSample) || 0;
+  const head = `先试阅 ${trial} 份抽 ${sample} 份给你看`;
+  const custom = lv === 'custom' ? '（自定义参数，可在高级设置第 4 步里改）' : '';
+  const LEVEL_NAME = { strict: '严格', normal: '标准', loose: '宽松', once: '只在开头看一次', custom: '自定义' };
+
+  const wsHint = $('wsAuditHint');
+  if (wsHint) {
+    if (!every) {
+      wsHint.textContent = `${head}；之后不再周期抽检，攒池不打断批改。难卷也不停：先暂交 0 分让网站换卷，之后在阅卷网站「回评」里改`;
+    } else {
+      const stops = total > trial ? Math.ceil((total - trial) / every) : 0;
+      wsHint.textContent = `${head}；之后每 ${every} 份抽 ${per} 份`
+        + (total > trial ? `，本任务约再攒 ${stops} 批` : '') + custom + '；只攒卷，不暂停批改';
+    }
+  }
+
+  // 工作台：一行说清现在是什么强度，不占地方也不给误触
+  const line = $('dashAuditLine');
+  if (line) {
+    const name = LEVEL_NAME[lv] || '自定义';
+    const body = every ? `${name}（每 ${every} 份抽 ${per} 份，不暂停）` : `${name}（之后不再周期抽检）`;
+    line.textContent = body;
+    line.title = `${head}；改密度：右上角「⋯ → 调整抽检强度」`;
+  }
+}
+
+// 只改这四个字段就写盘：避免走 collectConfig 时把工作台还没提交的其它字段一起冲掉
+async function applyAuditLevel(level) {
+  const L = AUDIT_LEVELS[level];
+  if (!L) return;
+  if ($('trialCount')) $('trialCount').value = L.trialCount;
+  if ($('trialSample')) $('trialSample').value = L.trialSample;
+  if ($('auditEvery')) $('auditEvery').value = L.auditEvery;
+  if ($('auditSample')) $('auditSample').value = L.auditSample;
+  cfg = { ...cfg, trialCount: L.trialCount, trialSample: L.trialSample, auditEvery: L.auditEvery, auditSample: L.auditSample };
+  await window.api.writeConfig(cfg);
+  // 正在改卷时，闸门读的是会话自己的 config：必须同时写进会话，否则「改了不生效、还得回第 2 步重开」
+  try {
+    await window.api.sessionAuditLevel({
+      trialCount: L.trialCount, trialSample: L.trialSample, auditEvery: L.auditEvery, auditSample: L.auditSample
+    });
+  } catch (e) {}
+  renderAuditLevel();
+  renderAuditLevelPicker();
+  toast(`抽检强度：${L.label}${L.auditEvery ? `（每 ${L.auditEvery} 份抽 ${L.auditSample} 份，不暂停）` : '（之后不再周期抽检）'}，立刻生效`);
+}
+
+// 「⋯ → 调整抽检强度」：就地弹小面板，不切页面——切走会把正在跑的同步/批改打断（2026-11-29 04:08）
+function renderAuditLevelPicker() {
+  const box = $('auditLevelOpts');
+  if (!box || !cfg) return;
+  const lv = auditLevelOf(cfg);
+  box.querySelectorAll('.ws-audit-opt').forEach(b => {
+    const on = b.dataset.level === lv;
+    b.classList.toggle('active', on);
+    if (b.dataset.level === 'custom') b.hidden = !on;
+  });
+  const hint = $('auditLevelHint');
+  if (hint) {
+    const trial = Math.max(1, Number(cfg.trialCount) || 100);
+    const sample = Number(cfg.trialSample) || 0;
+    const every = Number(cfg.auditEvery) || 0;
+    const per = Number(cfg.auditSample) || 0;
+    hint.textContent = `现在是：先试阅 ${trial} 份抽 ${sample} 份给你看`
+      + (every ? `；之后每 ${every} 份抽 ${per} 份` : '；之后不再周期抽检')
+      + '；只攒待核对池，不暂停批改';
+  }
+}
+
+// F173：网站异常记录面板（从「⋯ → 查看网站异常记录」进入）
+async function openSiteExceptions() {
+  const box = $('siteExceptionView');
+  if (!box) return;
+  box.hidden = false;
+  const list = $('siteExceptionList');
+  if (!list) return;
+  list.innerHTML = '<div class="mini-hint">加载中…</div>';
+  try {
+    const r = await window.api.siteExceptionList();
+    const items = (r && r.items) || [];
+    if (!items.length) { list.innerHTML = '<div class="mini-hint">暂无网站异常记录</div>'; return; }
+    list.innerHTML = items.slice().reverse().map(x => {
+      const t = String(x.at || '').replace('T', ' ').slice(0, 19);
+      return `<div class="exception-item"><b>${t}</b> · ${escHtml(String(x.type || ''))}${x.count > 1 ? '（连续 ' + x.count + ' 次）' : ''}<div class="exception-detail">${escHtml(String(x.detail || ''))}</div></div>`;
+    }).join('');
+  } catch (e) { list.innerHTML = '<div class="mini-hint">读取失败：' + escHtml(String(e && e.message || e)) + '</div>'; }
+}
+
+function openAuditLevel() {
+  renderAuditLevelPicker();
+  if ($('auditLevelView')) $('auditLevelView').hidden = false;
+}
+
+function closeAuditLevel() {
+  if ($('auditLevelView')) $('auditLevelView').hidden = true;
+}
+
+function renderWorkspace() {
+  const hasQuestion = ((materials.original?.files || []).length > 0 || !!(materials.original?.text || '').trim()) || ((materials.answer?.files || []).length > 0);
+  const hasRubric = (materials.rubric?.files || []).length > 0 || !!(materials.rubric?.text || '').trim();
+  const hasFiles = hasQuestion && hasRubric;
+  // 第3步「下一步」：两框没传齐就置灰禁用，传齐了才可点
+  const filesNext = $('btnWsFilesNext');
+  if (filesNext) filesNext.disabled = !hasFiles;
+  const total = Number(($('wsTotal') && $('wsTotal').value) || cfg.totalPapers || 0);
+  const assigned = (cfg.assignment || []).length;
+  const subject = String((cfg.subject || ($('wsSubject') && $('wsSubject').value) || '')).trim() || '本次阅卷';
+
+  if ($('wsBrandSub')) {
+    $('wsBrandSub').textContent = `${subject} · ${total > 0 ? '共 ' + total + ' 份' : '份数待识别'} · ${wsLoggedIn ? '已连接阅卷网站' : '未连接阅卷网站'}`;
+  }
+
+  wsMarkStep($('wsCard1'), $('wsLoginState'), wsLoggedIn, wsLoggedIn ? '已登录' : '未登录');
+  wsMarkStep($('wsCard2'), $('wsInfoState'), wsInfoConfirmed, wsInfoConfirmed ? '已确认' : '待确认');
+  const filesLabel = hasFiles ? '题目+评分标准已上传' : `题目${hasQuestion ? '✓' : '×'} 评分标准${hasRubric ? '✓' : '×'}`;
+  wsMarkStep($('wsCard3'), $('wsFilesState'), hasFiles, filesLabel);
+
+  if ($('wsInfoLine')) {
+    $('wsInfoLine').textContent = `题目：${assigned ? assigned + ' 道（可直接修改）' : '未读取'}　·　总份数：${total || '待识别'}　·　AI：WorkBuddy 代理（免密钥）`;
+  }
+  renderWsAssignment();
+  renderWsFiles();
+  renderAuditLevel();
+  const checks = [
+    [wsLoggedIn, '登录阅卷网站'],
+    [wsInfoConfirmed, '确认信息'],
+    [hasFiles, '上传原题 / 答案 / 评分标准'],
+    [cfg.aiMode === 'wbproxy', 'WorkBuddy 代理模式']
+  ];
+  const ready = checks.every(x => x[0]);
+  if ($('wsReadyList')) {
+    $('wsReadyList').innerHTML = checks.map(c => `<div class="${c[0] ? 'ok' : ''}">${c[1]}</div>`).join('');
+  }
+  wsMarkStep($('wsCard4'), $('wsReadyState'), ready, ready ? '可以开始' : '待完成前面步骤');
+  if ($('btnWsStart')) $('btnWsStart').disabled = !ready;
+  reportLiveProgress();
+}
+
+function renderWsFiles() {
+  // 左右两框分别渲染：题目(original) / 评分标准(rubric)
+  [['wsChipsQuestion', 'original'], ['wsChipsRubric', 'rubric']].forEach(([boxId, kind]) => {
+    const box = $(boxId);
+    if (!box) return;
+    box.innerHTML = '';
+    const m = materials[kind] || { text: '', files: [] };
+    (m.files || []).forEach((f, i) => {
+      const chip = document.createElement('div');
+      chip.className = 'ws-chip';
+      const name = document.createElement('span');
+      name.textContent = f.name;
+      const del = document.createElement('button');
+      del.className = 'del';
+      del.textContent = '移除';
+      del.onclick = () => {
+        m.files.splice(i, 1);
+        // 同步从 all 移除同名文件
+        const ai = (materials.all.files || []).findIndex(x => x.name === f.name);
+        if (ai >= 0) materials.all.files.splice(ai, 1);
+        persistWorkspaceMaterials(); renderWorkspace();
+      };
+      chip.appendChild(name); chip.appendChild(del);
+      box.appendChild(chip);
+    });
+    if ((m.text || '').trim()) {
+      const chip = document.createElement('div');
+      chip.className = 'ws-chip';
+      const name = document.createElement('span');
+      name.textContent = '粘贴文字：' + m.text.trim().slice(0, 30) + (m.text.trim().length > 30 ? '…' : '');
+      chip.appendChild(name);
+      box.appendChild(chip);
+    }
+    if (!(m.files || []).length && !(m.text || '').trim()) {
+      box.innerHTML = '<div class="ws-assign-empty">还没上传</div>';
+    }
+  });
+}
+
+function guessKind(name) {
+  const s = String(name || '');
+  if (/评分|标准|细则|rubric|答案|answer|参考/i.test(s)) return '标准/答案';
+  if (/原题|试题|试卷|question|题目/i.test(s)) return '原题';
+  return '材料';
+}
+
+function persistWorkspaceMaterials() {
+  cfg = collectConfig();
+  window.api.writeConfig(cfg);
+}
+
+async function addWorkspacePaths(paths, kind) {
+  const clean = (paths || []).filter(Boolean);
+  if (!clean.length) return;
+  const r = await window.api.parseFiles(clean);
+  if (!r.ok || !r.files || !r.files.length) { toast('文件读取失败', true); return; }
+  // 左右两框各自归类：题目→original，评分标准→rubric；兼容 all
+  const k = (kind === 'original' || kind === 'rubric') ? kind : 'original';
+  if (!materials[k]) materials[k] = { text: '', files: [] };
+  materials[k].files.push(...r.files);
+  materials.all.files.push(...r.files);
+  persistWorkspaceMaterials();
+  renderWorkspace();
+  toast(`已加入 ${r.files.length} 个文件到${k === 'rubric' ? '评分标准' : '题目'}`);
+  scheduleWsNext();
+}
+
+async function onWorkspaceDrop(e) {
+  e.preventDefault();
+  const box = e.currentTarget;
+  if (box) box.classList.remove('over');
+  const kind = box && box.dataset ? box.dataset.kind : 'original';
+  const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+  const paths = files.map(f => window.api.getFilePath(f)).filter(Boolean);
+  if (paths.length) await addWorkspacePaths(paths, kind);
+  else toast('请从文件资源管理器拖入文件', true);
+}
+
+function onWorkspacePaste(e) {
+  const files = Array.from((e.clipboardData && e.clipboardData.files) || []);
+  const paths = files.map(f => window.api.getFilePath(f)).filter(Boolean);
+  if (paths.length) {
+    e.preventDefault();
+    addWorkspacePaths(paths);
+    return;
+  }
+  const text = (e.clipboardData && e.clipboardData.getData('text')) || '';
+  if (text.trim()) {
+    e.preventDefault();
+    materials.all.text = (materials.all.text ? materials.all.text + '\n\n' : '') + text.trim();
+    // 粘贴文字归到题目（original），让题目框有内容
+    if (!materials.original) materials.original = { text: '', files: [] };
+    materials.original.text = (materials.original.text ? materials.original.text + '\n\n' : '') + text.trim();
+    if ($('wsPasteBox')) $('wsPasteBox').textContent = '';
+    persistWorkspaceMaterials();
+    renderWorkspace();
+    toast('文字已加入题目材料');
+    scheduleWsNext();
+  }
+}
+
+async function confirmWorkspaceInfo() {
+  cfg.subject = ($('wsSubject') && $('wsSubject').value.trim()) || '';
+  cfg.teacher = ($('wsTeacher') && $('wsTeacher').value.trim()) || '';
+  cfg.siteUrl = ($('wsSiteUrl') && $('wsSiteUrl').value.trim()) || '';
+  cfg.totalPapers = Math.max(0, Math.floor(num(($('wsTotal') && $('wsTotal').value) || 0, 0)));
+  if (!cfg.subject) { toast('请填写科目', true); return; }
+  if (!cfg.siteUrl) { toast('请填写阅卷网址', true); return; }
+  assignment = collectWsAssignment();
+  if (!assignment.length) { toast('请先读取或添加网站分配的题目', true); return; }
+  // 题号必填；给分点说明可空（上传评分标准后再填，或让 AI 按标准自由评分）
+  if (assignment.some(a => !a.no)) { toast('题号有空项，请补全', true); return; }
+  // 满分不再单独填，直接用题目表格里的满分（避免两处分数打架）
+  const withScore = assignment.find(a => a.fullScore != null);
+  if (withScore) cfg.maxScore = Math.max(1, Number(withScore.fullScore) || cfg.maxScore);
+  // 同步到原有题目确认表，后续批改与导出都使用同一份数据
+  const confirmed = JSON.parse(JSON.stringify(assignment));
+  renderAssignment();
+  if ($('assignmentConfirm')) $('assignmentConfirm').checked = true;
+  cfg = collectConfig();
+  cfg.assignment = confirmed;
+  if (withScore) cfg.maxScore = Math.max(1, Number(withScore.fullScore) || cfg.maxScore);
+  // F255d：新任务走完向导、信息确认时，最后再钉一次 siteReadCount=0——
+  // 之前向导第2步读题目/全局 cfg 可能把网站的旧已阅量（826）带进来，这里彻底清掉。
+  if (newTaskWizard) cfg.siteReadCount = 0;
+  // F309（老师「收集前网站已有的外部卷要排除，否则留尾点失准」）：
+  // 第2步确认这一刻，快照网站"本轮开始前就已被判"的外部卷数作基线。过卷判留尾时把
+  // 网站已阅减去这个基线，才等于本轮自己过卷交0分的份数——外部卷不占留尾名额。
+  // 只读快照、不改显示口径（界面"已阅"仍跟随网站真实值）。
+  if (newTaskWizard) {
+    let ext = 0;
+    try { const ti = await window.api.readTaskInfo(); if (ti && ti.ok) ext = Number(ti.readCount) || 0; } catch (e) {}
+    cfg.siteExternalRead = Math.max(0, ext);
+  }
+  // 钉死份数只是测试版跑 50 份小批量的手段；老师版不钉，份数跟网站走。
+  // 不加这个标记，测试版接管时（会话里还没有记录）会被网站整站量覆盖：实测 5 份被写成 1085，
+  // 主循环按 1085 - keepTail 一路过卷，58 秒就多交了 4 份 0 分出去。
+  cfg.totalPinned = appIsTest ? true : false;
+  assignment = confirmed;
+  await window.api.writeConfig(cfg);
+  fillConfigForm();
+  wsInfoConfirmed = true;
+  newTaskWizard = false;   // F255d：向导走完（信息已确认），现在才允许采纳网站已阅量
+  allowNextSiteRead = true;  // F262：新任务第一次网站读数强制接受（换题后数字变小正常）
+  renderWorkspace();
+  showWorkspaceStep(3);
+  toast('信息已确认');
+  // F305：第二步「信息无误」后前端 currentView 还是新建空会话的旧值(总份数0/题目空)，
+  // 但 writeConfig 已把 895/题目/selectedTaskNo 写进磁盘会话——刷新一次让它显示真实任务信息。
+  // 只读、不改数据、不动 siteReadCount=0 的口径（新任务已阅量从0开始）。
+  try { await refreshSession(); } catch (e) {}
+  // F293（老师 12-10 定）：第三步确认题目无误后，网站先退回任务列表页待命——
+  // 老师是点某题「开始阅卷」进答题卡做确认的，确认完停在答题卡页干等软件派活会网站超时退出。
+  // 现在回 /mark/ 待命；软件真正开始过卷时 ensureSiteOpen/siteClickTaskForCurrent 会按
+  // cfg.selectedTaskNo（F292/F293 已钉）重新点开同一道题进答题卡。
+  try {
+    await window.api.siteEval("(()=>{try{if(location.pathname.indexOf('/view/')>=0)location.href='/mark/';}catch(e){} return 1;})()").catch(() => null);
+  } catch (e) {}
+}
+
+async function workspaceOpenSite(mode = 'continue') {
+  const newTask = mode === 'new';
+  siteHardSilent = !newTask;
+  siteAutoTakeoverDone = false;
+  siteConfirmCanceled = false;
+  cfg.siteUrl = ($('wsSiteUrl') && $('wsSiteUrl').value.trim()) || cfg.siteUrl;
+  // 登录阶段始终静默；到任务列表后，新建任务才显示窗口给老师点「开始改卷」
+  try { if (window.api.siteSetSilent) await window.api.siteSetSilent(true); } catch (e) {}
+  if (!cfg.siteUrl) { toast('请先填写阅卷网址', true); return; }
+  // 老师这次输入的网址/账号/密码：先按当前网址记住，自动登录直接用这三个值。
+  // 只在老师确实填了账号和密码时保存；没填就用上次记住的（输入过一次就不用再输）。
+  const typedAccount = ($('wsAccount') && $('wsAccount').value.trim()) || '';
+  const typedPassword = ($('wsPassword') && $('wsPassword').value) || '';
+  if (typedAccount && typedPassword) {
+    try {
+      const saved = await window.api.saveCredential(typedAccount, typedPassword, cfg.siteUrl);
+      if (!saved || !saved.ok) {
+        toast((saved && saved.error) || '账号密码保存失败，不能自动登录', true);
+        return;
+      }
+    } catch (e) { toast('账号密码保存失败：' + (e && e.message), true); return; }
+  }
+  // 重新连接=新一轮接管：重置标志；siteRecovering 期间不弹原生确认框
+  wsLoggedIn = false;
+  wsInfoConfirmed = false;
+  wsLoginWatcher++;
+  siteRecovering = true;
+  siteAutoConnect = !newTask;
+  siteAwaitTeacherStart = newTask;
+  siteAutoStart = !newTask;
+  await window.api.writeConfig(cfg);
+  const r = await window.api.openGradingSite(cfg.siteUrl);
+  if (!r.ok) {
+    siteRecovering = false; siteAutoConnect = false; siteAwaitTeacherStart = false; siteAutoStart = false; siteHardSilent = false; siteAutoTakeoverDone = false;
+    toast('连接失败：' + r.error, true); return;
+  }
+  try {
+    await window.api.rememberSite(cfg.siteUrl, cfg.subject);
+    await loadSiteHistory();
+  } catch (e) {}
+  try { await window.api.siteHideWindow(); } catch (e) {}
+  if ($('wsLoginHint')) $('wsLoginHint').textContent = newTask
+    ? '正在后台登录到任务列表，完成后会显示网站让你点「开始改卷」'
+    : '正在后台自动登录并读取，不用操作网站';
+  toast(newTask ? '正在后台登录到阅卷网站任务列表，不会先弹窗口' : '正在后台连接并接管阅卷网站，不会弹出窗口');
+  const hasCred = await window.api.loadCredential(cfg.siteUrl);
+  if (!hasCred.ok) {
+    siteRecovering = false; siteAutoConnect = false; siteAwaitTeacherStart = false; siteAutoStart = false; siteHardSilent = false; siteAutoTakeoverDone = false;
+    // 存坏了（比如被网站登录脚本写成 "false"）要明说是密码无效，别说成"没保存过"
+    const bad = hasCred.error && /密码无效|密码为空|占位值|加密串/.test(hasCred.error);
+    toast(bad ? (hasCred.error + '，请在第 1 步重新保存') : '未找到本机保存的账号密码，请在第 1 步保存；窗口保持后台不会弹出', true);
+    if ($('wsLoginHint')) $('wsLoginHint').textContent = bad ? '本机保存的密码无效，请在第 1 步重新输入密码' : '未找到本机账号，请在第 1 步保存后重试';
+    watchSiteLogin();
+    return;
+  }
+  (async () => {
+    for (let i = 0; i < 15; i++) {
+      await new Promise(r => setTimeout(r, 1000));
+      try {
+        const a = await window.api.siteAutofillLogin();
+        if (a && a.ok) {
+          if (a.submitted || a.phase === 'filled') {
+            toast(newTask ? '已自动登录，正在进入任务列表' : '已自动登录，正在后台接管任务');
+            // 该站登录成功有时仍停留首页：确认后直接进任务列表，不靠页面自身跳转
+            await new Promise(r => setTimeout(r, 1200));
+            try {
+              const href = await window.api.siteEval('location.href');
+              const cur = href && href.ok ? String(href.value || '') : '';
+              if (!/\/mark\//i.test(cur)) {
+                const markUrl = new URL(cfg.siteUrl).origin + '/mark/';
+                await window.api.siteEval('location.href=' + JSON.stringify(markUrl));
+              }
+            } catch (e) {}
+            if (!newTask) { try { await siteClickTaskForCurrent(); } catch (e) {} }
+            await dismissSiteTips();
+            return;
+          }
+          // entry-clicked / navigating：刚点开网上阅卷入口，等页面跳到登录页后再填
+          if (a.phase === 'entry-clicked' || a.phase === 'navigating') continue;
+        }
+      } catch (e) {}
+    }
+    // 兜底：继续任务才自动点任务；新建任务必须等老师自己点「开始改卷」
+    if (!newTask) { try { await siteClickTaskForCurrent(); } catch (e) {} }
+  })();
+  watchSiteLogin();
+}
+
+let wsLoginWatcher = 0;
+
+async function finishWorkspaceLogin(r, auto) {
+  // F301：记录调用栈——F300 挡了 onSiteReady 仍"跳"，说明还有别的路径调 finishWorkspaceLogin。
+  // new Error().stack 直接给出调用者（watchSiteLogin / onSiteReady / workspaceCheckLogin / 启动恢复），
+  // 一次复现就能定位真凶，不再猜。
+  try { window.api.tailDiagWrite('F301-finish-stack', { auto, wsLoggedIn, siteAwaitTeacherStart, newTaskWizard, siteAutoTakeoverDone, siteRecovering, ready: !!(r && r.ready), stack: String(new Error().stack || '').split('\n').slice(1, 7).join(' | ') }); } catch (e) {}
+  if (wsLoggedIn) return;
+  wsLoggedIn = true;
+  wsLoginWatcher++;
+  // 记住「已经成功登录过」：以后恢复窗口走静默，不再弹首页/登录页
+  try { if (window.api.siteRememberLogged) await window.api.siteRememberLogged(); } catch (e) {}
+  // 前端 watchSiteLogin 没跑时，从主进程存的任务页信息文件补 hint
+  try {
+    const ti = await window.api.readTaskInfo();
+    if (ti && ti.ok) {
+      if (!siteTotalHint && Number(ti.totalPapers) > 0) siteTotalHint = Number(ti.totalPapers);
+      if (ti.readCount != null && Number.isFinite(Number(ti.readCount)) && Number(ti.readCount) >= 0) siteReadCountHint = Number(ti.readCount);
+      if (!siteSubjectHint && ti.subjectText) siteSubjectHint = String(ti.subjectText);
+      if (!siteTeacherHint && ti.teacherText) siteTeacherHint = String(ti.teacherText);
+    }
+  } catch (e) {}
+  // 科目兜底（老师反馈假站科目没识别）：接管时主动读一次网站状态拿科目。
+  // 不能只靠 watchSiteLogin 的时序——老师点「开始改卷」快时，那条还没轮到读就被接管了。
+  // siteReadStatus 在任务页走「已阅量 <科目>」、在阅卷页走标题兜底，两条都能给出科目。
+  try {
+    if (!siteSubjectHint) {
+      const sr = await window.api.siteReadStatus();
+      if (sr && sr.ok && sr.subjectText) siteSubjectHint = String(sr.subjectText);
+    }
+  } catch (e) {}
+  // 份数是**老师这一轮的决定**，不是网站的事实。
+  // 网站任务页给的是整站计划量（实测 1085），老师这一轮可能只要 30 份。
+  // 一旦这一轮已经开批（会话里已经有记录），就绝不能用网站值覆盖 ——
+  // 否则受控窗口每重载一次（回评后 restoreMarkingView 就会 reload）、每自动接管一次，
+  // 份数就被改回 1085，软件会一路把整站的卷全过一遍。
+  // roundStarted 还要认 totalPinned：向导第 2 步老师点过「信息无误」，
+  // 这时会话里通常还是 0 条记录，只按记录数判会把刚定的份数立刻冲掉（v208 前的坑）。
+  const roundStarted = !!(currentSession && (Number(cfg.totalPapers) > 0)
+    && ((currentSession.records || []).length > 0 || cfg.totalPinned === true));
+  if (roundStarted) siteTotalHint = Number(cfg.totalPapers);
+  const useTotal = roundStarted ? Number(cfg.totalPapers) : (siteTotalHint || (r && r.totalPapers));
+  const useSubject = siteSubjectHint || (r && r.subjectText);
+  const useTeacher = siteTeacherHint || (r && r.teacherText);
+  // 已阅量同样以网站为准；0 也是有效值，不能当成「未读到」
+  const useRead = siteReadCountHint >= 0
+    ? siteReadCountHint
+    : (r && r.readCount != null && Number.isFinite(Number(r.readCount)) ? Number(r.readCount) : 0);
+  // 网站任务页读到的信息是权威：接管时无条件覆盖旧值（老师还没在第 2 步核对过）
+  if (useSubject) {
+    cfg.subject = String(useSubject);
+    if ($('wsSubject')) $('wsSubject').value = cfg.subject;
+  }
+  if (useTeacher && !cfg.teacher) {
+    cfg.teacher = String(useTeacher);
+    if ($('wsTeacher')) $('wsTeacher').value = cfg.teacher;
+  }
+  // F170（2026-12-08 23:06，老师「总份数被自动覆盖了」）：老师已在第2步确认并 pin 份数后，
+  // 网站自动恢复/再次接管会走这里，原来无条件用 useTotal（旧 siteTotalHint=计划量487）
+  // 覆盖老师手动改的 461。已确认/已 pin 就把份数当老师的决定，绝不再覆盖。
+  const totalLocked = wsInfoConfirmed || cfg.totalPinned === true;
+  if (useTotal && !totalLocked) {
+    cfg.totalPapers = Number(useTotal);
+    if ($('wsTotal')) $('wsTotal').value = cfg.totalPapers;
+    if ($('totalPapers')) $('totalPapers').value = cfg.totalPapers;
+  }
+  cfg.siteReadCount = Math.max(0, Math.floor(Number(useRead) || 0));
+  await window.api.writeConfig(cfg);
+  // 先只读当前页（不重新打开网站），拿到题目和份数后请老师确认
+  await workspaceReread();
+  // workspaceReread 内部 readSiteAssignment 可能从阅卷页读回计划量覆盖掉分发量，这里再钉一次
+  if (useTotal && !totalLocked) {
+    cfg.totalPapers = Number(useTotal);
+    if ($('wsTotal')) $('wsTotal').value = cfg.totalPapers;
+    if ($('totalPapers')) $('totalPapers').value = cfg.totalPapers;
+  }
+  cfg.siteReadCount = Math.max(0, Math.floor(Number(useRead) || 0));
+  await window.api.writeConfig(cfg);
+  renderWorkspace();
+  // 继续任务 / 工作台连接：接管后直接回工作台并启动 WorkBuddy 评分循环
+  if (siteAutoConnect) {
+    // 先钉住「本轮已接管」，onSiteReady 后到也不能再次进入 finishWorkspaceLogin。
+    siteAutoTakeoverDone = true;
+    const autoStart = siteAutoStart;
+    siteAutoConnect = false;
+    siteAutoStart = false;
+    siteAwaitTeacherStart = false;
+    siteRecovering = false;
+    wsLoggedIn = true;
+    wsInfoConfirmed = true;
+    showWorkspaceStep(2);
+    if (autoStart) {
+      if (siteHardSilent) {
+        try { await window.api.siteSetSilent(true); } catch (e) {}
+        try { await window.api.siteHideWindow(); } catch (e) {}
+      }
+      switchView('dashboard');
+      // 自动开始批改前必须先看还有没有待办：待判（AI 判不了的）、待复核、待同步、闸门没核完，
+      // 任一条没清都不能往下批新卷。以前这里直接 startGrading()，老师点「继续上次」就
+      // 被直接甩进批改页，待判的卷连入口都找不到了（2026-11-29 01:44 老师报的「点判断就跳转」）。
+      await refreshSession();
+      const v0 = currentView || {};
+      const gateLeft = v0.gate ? ((v0.gate.unresolved || []).length) : 0;
+      const judgeLeft = Number(v0.pendingJudgement || 0);
+      const recheckLeft = Number(v0.recheckTodo || 0);
+      const syncLeft = Number(v0.syncPending || 0);
+      if (gateLeft || judgeLeft || recheckLeft || syncLeft) {
+        const bits = [];
+        if (gateLeft) bits.push(`抽检 ${gateLeft} 份`);
+        if (judgeLeft) bits.push(`判 ${judgeLeft} 份 AI 判不了的`);
+        if (recheckLeft) bits.push(`复核 ${recheckLeft} 份同类卷`);
+        if (syncLeft) bits.push(`同步 ${syncLeft} 份改分`);
+        updateStartButton();
+        toast(`阅卷网站已接管，但还有${bits.join('、')}没处理完，先处理这些，不会自动往下批新卷`, true);
+        return;
+      }
+      // 接管网站不等于有人评分。没打开 WorkBuddy 评分会话就只进工作台，
+      // 绝不自动 startGrading()：以前这样会过卷、写 0 分占位，但没人能把真分写回来。
+      const autoAgent = await gradeAgentStatus(cfg.aiMode);
+      if (!autoAgent.ready) {
+        updateStartButton();
+        toast('阅卷网站已自动接管，但 WorkBuddy 评分会话还没打开；已进入工作台，不会自动批改。打开会话后再点主按钮继续', true);
+        return;
+      }
+      toast('阅卷网站已自动接管，WorkBuddy 评分会话已就绪，开始批改');
+      await startGrading();
+    } else {
+      toast('阅卷网站已自动接管，进入第 2 步');
+    }
+    return;
+  }
+  // 新建任务：老师点过网站「开始改卷」后到这里，必须先弹确认框让老师核对科目/份数/题目/满分。
+  // 只拦新建任务（siteAwaitTeacherStart）；窗口自动恢复/继续任务仍走原来的静默路径。
+  if (siteRecovering && siteAwaitTeacherStart) {
+    // 老师能在网站点「开始改卷」说明内嵌视图已经显示；这里再确保不是静默态，
+    // 否则主进程 confirm-grading-info 会按静默规则直接放行，确认框就白设了。
+    try { if (window.api.siteSetSilent) await window.api.siteSetSilent(false); } catch (e) {}
+    // F292（老师真站截图「题目：未识别到」）：真站任务列表多道题（24(3-4)/25(1-2)/25(3)），
+    // 老师点某题的「开始阅卷」= 已经选题，但新建任务时 assignment 被清空、确认框读内存 assignment
+    // → 题目空。老师点完开始阅卷页面已在答题卡页，这里读当前页真实题号（site-read-assignment
+    // 读 #answerPanel .panel-heading span），用老师点的那道题填确认框并同步 assignment/cfg。
+    let confirmItems = (assignment || []).map(a => ({ no: a.no, fullScore: a.fullScore }));
+    let confirmMax = Number(((assignment || []).find(a => a.fullScore != null) || {}).fullScore || cfg.maxScore || 0);
+    if (!confirmItems.length || !confirmItems.some(x => String(x.no || '').trim() && x.no !== '总分')) {
+      try {
+        const read = await window.api.siteReadAssignment();
+        if (read && read.ok && Array.isArray(read.items)) {
+          const good = read.items.filter(x => String(x.no || '').trim() && x.no !== '总分');
+          if (good.length) {
+            confirmItems = good.map(x => ({ no: x.no, fullScore: x.fullScore }));
+            confirmMax = Number((good.find(x => x.fullScore != null) || {}).fullScore || confirmMax);
+            assignment = good.map(x => ({ no: x.no, title: '', fullScore: x.fullScore }));
+            cfg = collectConfig();
+            cfg.assignment = JSON.parse(JSON.stringify(assignment));
+            if (confirmMax) cfg.maxScore = confirmMax;
+            try { await window.api.writeConfig(cfg); } catch (e) {}
+          }
+        }
+      } catch (e) {}
+    }
+    let takeoverConfirmed = true;
+    try {
+      const cr = await window.api.confirmGradingInfo({
+        // F168b：科目用本次真站识别的 siteSubjectHint，不用 cfg.subject（旧缓存=生物）
+        subject: String(siteSubjectHint || cfg.subject || ''),
+        total: Number(useTotal || cfg.totalPapers || 0),
+        maxScore: confirmMax,
+        items: confirmItems,
+        auto: false
+      });
+      takeoverConfirmed = !cr || cr.ok !== false;
+    } catch (e) {}
+    siteAwaitTeacherStart = false;
+    siteRecovering = false;
+    if (takeoverConfirmed) {
+      // 网站是内嵌视图，接管完成必须卸载，否则一直盖在软件界面上像「没接管」。
+      try { await window.api.siteHideWindow(); } catch (e) {}
+      siteConfirmCanceled = false;
+      if ($('siteToolbarHint')) $('siteToolbarHint').textContent = '正在查看阅卷网站';
+      siteAutoTakeoverDone = true;
+      wsLoggedIn = true;
+      // F304：确认框确认 ≠ 第2步信息确认——这是两个动作。确认框确认后到第二步待命，
+      // wsInfoConfirmed 必须保持 false，等老师在第二步点「信息无误，下一步」才设 true
+      // (confirmWorkspaceInfo)。原来这里设 true 导致步骤状态/份数锁/过卷闸全乱。
+      wsInfoConfirmed = false;
+      // newTaskWizard 从 doNewTask 起一直是 true，这里不重设——保持 F255/F255d 已阅量口径：
+      // 向导期间不采纳网站已阅量(845行)、第二步确认时钉0(9399行)、确认后才允许采纳(9408行)。
+      // F305：确认框确认后同样刷新 currentView——F292 刚把选题写进磁盘会话，
+      // 前端还是空会话的0，刷新后第二步才显示真实的总份数/题目。只读、不动已阅量口径。
+      try { await refreshSession(); } catch (e) {}
+      try { switchView('workspace'); } catch (e) {}
+      showWorkspaceStep(2);
+      toast('已确认阅卷信息并接管网站，请在第二步核对后点「信息无误」');
+      return;
+    }
+    // 老师点了「信息有误」：网站视图先留着供对照，顶部工具栏这次改成回第 2 步。
+    siteConfirmCanceled = true;
+    if ($('siteToolbarHint')) $('siteToolbarHint').textContent = '信息有误：点左上角返回，到第 2 步修改';
+    wsLoggedIn = true;
+    wsInfoConfirmed = false;
+    try { switchView('workspace'); } catch (e) {}
+    showWorkspaceStep(2);
+    toast('信息有误：网站保持打开，请点左上角「← 返回工作台」到第 2 步修改', true);
+    return;
+  }
+  // 其他 siteRecovering（受控窗口自动恢复等）仍不弹确认框，避免后台恢复被模态框卡住。
+  if (siteRecovering) {
+    // 网站是内嵌视图，接管完成必须卸载，否则一直盖在软件界面上像「没接管」。
+    try { await window.api.siteHideWindow(); } catch (e) {}
+    siteAutoTakeoverDone = true;
+    siteAwaitTeacherStart = false;
+    siteRecovering = false;
+    wsLoggedIn = true;
+    wsInfoConfirmed = true;
+    showWorkspaceStep(2);
+    toast('已接管阅卷网站，请继续完成第 2～4 步');
+    return;
+  }
+  let confirmed = true;
+  // 自动接管/继续任务/受控窗口恢复：都不再弹原生确认框。
+  const skipConfirm = auto === true || siteHardSilent || siteRecovering || siteAwaitTeacherStart || siteAutoTakeoverDone;
+  if (!skipConfirm) {
+    try {
+      const r = await window.api.confirmGradingInfo({
+        // F168b：科目用本次真站识别的 siteSubjectHint，不用 cfg.subject（旧缓存=生物）
+        subject: String(siteSubjectHint || cfg.subject || ''),
+        total: Number(useTotal || cfg.totalPapers || 0),
+        maxScore: Number(((assignment || []).find(a => a.fullScore != null) || {}).fullScore || cfg.maxScore || 0),
+        items: (assignment || []).map(a => ({ no: a.no, fullScore: a.fullScore })),
+        auto: false
+      });
+      confirmed = !r || r.ok !== false;
+    } catch (e) {}
+  }
+  if (confirmed) {
+    try { await window.api.siteHideWindow(); } catch (e) {}
+    toast(auto ? '已接管阅卷网站，进入第 2 步' : '已连接阅卷网站，进入第 2 步');
+  } else {
+    // 老师认为信息有误：网站窗口保持打开，方便对照修改；第 2 步可直接改题号/份数
+    toast('信息有误：网站窗口保持打开，请在第 2 步修改题目和份数', true);
+  }
+  showWorkspaceStep(2);
+}
+
+// 单独高频盯着登录页：老师一输完密码就抓住，避免登录跳转后密码框消失
+async function captureCredentialsLoop(token) {
+  let tries = 0;
+  while (!wsLoggedIn && token === wsLoginWatcher && tries < 1200) {
+    try {
+      const c = await window.api.siteCaptureCredentials();
+      if (c && c.ok) { toast('已记住本次输入的账号密码，下次自动填入'); return; }
+    } catch (e) {}
+    tries++;
+    await sleep(400);
+  }
+}
+
+// 站点状态轻量读取：原 site-read-status 的任务页脚本在 sipd.cn 上会报错，
+// 这里走已验证可用的 siteEval 通道，只取自动接管需要的几个字段。
+const SITE_STATUS_LITE_CODE = `(() => {
+  const t = document.body ? document.body.innerText : '';
+  const all = Array.from(document.querySelectorAll('*')).map(e => (e.innerText || e.textContent || '')).join(' ') + ' ' + t;
+  const u = location.href || '';
+  const p = location.pathname || '';
+  // 严格识别答题卡：任务列表上也可能有 #imageFullScreen 容器或隐藏面板，不能据此提前 ready。
+  const paperBox = document.querySelector('#imageFullScreen') || document.querySelector('img[data-stu]');
+  const paperImg = paperBox && paperBox.tagName === 'IMG' ? paperBox : (paperBox && paperBox.querySelector('img'));
+  const paperSrc = paperImg ? (paperImg.currentSrc || paperImg.src || '') : '';
+  const hasPaper = !!(paperImg && paperImg.getAttribute('data-stu') && /markpic|\\/scan\\//i.test(paperSrc) && paperImg.naturalWidth >= 500 && paperImg.naturalHeight >= 150);
+  const hasEditor = !!((document.querySelector('.panel-item-input .ipt_score') || document.querySelector('#submitMark')) && location.pathname.indexOf('/view/') >= 0);
+  const row = all.match(/(\\d+)\\s+(\\d+)\\s*[（(]分发结束[）)]\\s*(\\d+)/);
+  const loginPage = /login|signin|passport|sso/i.test(u);
+  const taskList = !hasPaper && !hasEditor && !loginPage && !/\\/view\\//i.test(p) && /\\/mark\\//i.test(p) && /计划阅卷量|开始阅卷|分发阅卷量/.test(all);
+  const tm = all.match(/欢迎您[，,]\\s*([\\u4e00-\\u9fa5]{2,8})\\s*老师/);
+  // 网站已判「批改完成」：主循环等新卷时靠这个提前收手，别再白等 5 分钟
+  const allDone = !hasPaper && /批改完成|阅卷完成|已批改完|没有需要批改|暂无需要批改/.test(all);
+  return { ok:true, taskList, loginPage, allDone, ready:hasPaper || hasEditor, url:u,
+    totalPapers:row ? Number(row[2]) : 0, readCount:row ? Number(row[3]) : 0,
+    teacherText:tm ? tm[1] : '' };
+})()`;
+
+async function siteStatusLite() {
+  try { const r = await window.api.siteEval(SITE_STATUS_LITE_CODE); return r && r.ok ? r.value : null; }
+  catch (e) { return null; }
+}
+
+let siteTotalHint = 0; // 任务列表页读到的真实阅卷量，阅卷页可能只剩计划量
+let siteReadCountHint = -1; // 网站任务页「已阅量」；-1 表示尚未读到，0 是真实读到的零
+let siteSubjectHint = ''; // 任务列表页读到的科目
+let siteTeacherHint = ''; // 任务列表页读到的老师姓名
+
+async function watchSiteLogin() {
+  const token = ++wsLoginWatcher;
+  let taskHinted = false;
+  captureCredentialsLoop(token);
+  // 老师登录、找任务、点开任务可能很久：不设超时，接管成功或老师手动继续才停
+  while (!wsLoggedIn && token === wsLoginWatcher) {
+    try {
+      let r = await siteStatusLite();
+      // lite 通道失败才回落原 IPC：它在 sipd.cn 任务页会抛 Script failed to execute
+      if (!r) { try { const old = await window.api.siteReadStatus(); if (old && old.ok) r = old; } catch (e) {} }
+      // 任务列表页的「分发阅卷量」才权威；阅卷页只有计划量，绝不覆盖已读到的值
+      if (r && r.ok && !r.ready) {
+        // 同上：这一轮已经开始批了，份数以老师定的为准，别被整站计划量顶掉
+        const started = !!(currentSession && (currentSession.records || []).length > 0
+          && Number((currentSession.config || {}).totalPapers) > 0);
+        // F168c（2026-12-08 23:02，老师截图第2步显示487而非分发量461）：
+        // 阅卷页顶栏「计划量:487 已阅:1 分发中」没有分发量，SITE_STATUS_CODE 走计划量兜底读到487，
+        // 会覆盖任务列表页已读到的真实分发量461。计划量≠要批的份数，不覆盖已有 hint。
+        // F168c：阅卷页顶栏只有「计划量」没有分发量。先查 task-info 里主进程从任务列表页
+        // 读到的分发量（更权威），有就用它；没有才用阅卷页的计划量兜底。
+        if (!started && Number(r.totalPapers) > 0 && !siteTotalHint) {
+          let authoritative = 0;
+          try {
+            const ti = await window.api.readTaskInfo();
+            if (ti && ti.ok && Number(ti.totalPapers) > 0) authoritative = Number(ti.totalPapers);
+          } catch (e) {}
+          siteTotalHint = authoritative || Number(r.totalPapers);
+        }
+        if (started) siteTotalHint = Number(currentSession.config.totalPapers);
+        if (r.taskList && r.readCount != null && Number.isFinite(Number(r.readCount)) && Number(r.readCount) >= 0) siteReadCountHint = Number(r.readCount);
+        if (r.subjectText) siteSubjectHint = String(r.subjectText);
+        if (r.teacherText) siteTeacherHint = String(r.teacherText);
+      }
+      // 老师在任务列表点某题「开始阅卷」→ 进阅卷页(ready) → 接管、弹确认框给老师核对。
+      // F321：收集期过卷换卷也会被轮询读到 ready——这不是接管，绝不重新接管/碰回评，交给过卷循环。
+      if (r && r.ok && r.ready && collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done') return;
+      // F304 重整：删掉 F297/F303 的"向导期间退回列表/挡接管"闸（基于错误理解、会挡老师真选题）。
+      // 旧页残留由 doNewTask 一进来就回任务列表解决，这里不设多余闸。
+      if (r && r.ok && r.ready) { await finishWorkspaceLogin(r, true); return; }
+      if (r && r.ok && r.loginPage && $('wsLoginHint')) {
+        $('wsLoginHint').textContent = '正在登录页自动填入账号密码…';
+      }
+      // 任务列表页：新建任务只显示窗口等老师点「开始改卷」；继续任务才后台自动点任务
+      if (r && r.ok && r.taskList && !taskHinted) {
+        if (siteAwaitTeacherStart) {
+          taskHinted = true;
+          try { await window.api.siteSetSilent(false); } catch (e) {}
+          try { await window.api.siteShowWindow(); } catch (e) {}
+          if ($('wsLoginHint')) $('wsLoginHint').textContent = '已到任务列表，请在网站点「开始改卷」，软件会先弹确认框再接管';
+          toast('已到任务列表，请在网站点「开始改卷」，接管前会请你核对信息');
+        } else {
+          const clicked = await siteClickTaskForCurrent().catch(() => null);
+          if (clicked && clicked.ok) {
+            taskHinted = true;
+            // 继续任务：点完也立刻压回后台，避免网站窗口闪现
+            if (siteHardSilent) {
+              try { await window.api.siteSetSilent(true); } catch (e) {}
+              try { await window.api.siteHideWindow(); } catch (e) {}
+            }
+            await dismissSiteTips();
+            if ($('wsLoginHint')) $('wsLoginHint').textContent = '已自动登录，正在后台接管阅卷任务…';
+          }
+        }
+      }
+    } catch (e) {}
+    await sleep(500);
+  }
+}
+
+async function workspaceCheckLogin() {
+  const r = await window.api.siteReadPaper();
+  if (r.ok && (r.no || r.url)) await finishWorkspaceLogin(r, false);
+  else toast('还没识别到答题卡，请确认已登录并显示试卷页', true);
+}
+
+// 第 2 步「重新读取」：把网站窗口调出来给老师对照，再读当前页
+async function workspaceRereadWithSite() {
+  // 老师要求对照网站：退出静默模式后再显示窗口
+  try { if (window.api.siteSetSilent) await window.api.siteSetSilent(false); } catch (e) {}
+  try { await window.api.siteShowWindow(); } catch (e) {}
+  await workspaceReread();
+  toast('已打开阅卷网站，请对照核对题目和份数');
+}
+
+async function workspaceReread() {
+  await readSiteAssignment(true);
+  cfg = await window.api.readConfig();
+  fillWorkspaceForm();
+  renderWorkspace();
+}
+
+async function workspaceStart() {
+  if (!wsLoggedIn) { toast('请先登录阅卷网站', true); return; }
+  if (!wsInfoConfirmed) { toast('请先确认信息', true); return; }
+  const hasQuestion = ((materials.original?.files || []).length > 0 || !!(materials.original?.text || '').trim()) || ((materials.answer?.files || []).length > 0);
+  const hasRubric = (materials.rubric?.files || []).length > 0 || !!(materials.rubric?.text || '').trim();
+  if (!hasQuestion) { toast('请先在左边上传题目（原题或参考答案）', true); return; }
+  if (!hasRubric) { toast('请先在右边上传评分标准', true); return; }
+
+  cfg = collectConfig();
+  await window.api.writeConfig(cfg);
+  // 到第 4 步说明信息已经核对过了。若 siteAwaitTeacherStart 还悬着（跳步/恢复向导等），
+  // 这里清掉，免得启动后网站自动恢复时又弹一次「接管前请确认」把 CDP/主循环堵死。
+  siteAwaitTeacherStart = false;
+  siteRecovering = false;
+  // 老师点第4步 = 继续接管网站，不是「老师要对照网站」；这里必须硬静默，
+  // 否则 WorkBuddy 回复开始后 ensureSiteOpen 自动登录/点任务时会把网站窗口露出来。
+  siteHardSilent = true;
+  try { await window.api.siteSetSilent(true); } catch (e) {}
+  try { await window.api.siteHideWindow(); } catch (e) {}
+
+  // F306（老师 12-10 明确完整流程）：第4步 = **过卷期**，不是复制指令期。
+  // 时期分开：①这里启用收集模式(只过卷取卷+本地占位，不派活不判分、不需要WB) → 跳工作台显示「收集中」；
+  // ②过卷到留尾点后主按钮变「收集完成·待派8路」(nextAction 的 collected)；
+  // ③老师再点它 → collected 分支派8路+复制指令 → 老师去WB回复「开始」判分。
+  // 复用现成收集模式(F283~F288 已200份实测)，不新造过卷逻辑。
+  if (!currentSession) {
+    const r = await window.api.sessionNew({ config: cfg, rubric: cfg.rubric });
+    if (!r.ok) { toast(r.error, true); return; }
+    currentSession = r.session;
+    currentView = r.view;
+  }
+  // 开收集模式：config 开关 + 会话 offlinePhase=collect（权威源在会话）
+  cfg.offline = cfg.offline || {};
+  cfg.offline.collectFirst = true;
+  await window.api.writeConfig(cfg);
+  try { await window.api.collectSetPhase('collect'); } catch (e) {}
+  const rr = await window.api.sessionSummary();
+  if (rr && rr.ok) { currentSession = rr.session; currentView = rr.view; }
+  switchView('dashboard');
+  renderSession();
+  await refreshStats(true);
+  toast('第4步：正在过卷取卷（只下载不判分）；过完卷后点主按钮「收集完成·待派8路」复制指令唤醒 WorkBuddy 判分', false, 12000);
+  // 收集期不派活、不需要评分会话心跳——runGradingLoop 内部 collectFirstOn() 会跳过WB闸直接过卷。
+  if (!running) runGradingLoop();
+}
+
+function setupAnnotationDrawing() {
+  const layer = $('annotationLayer');
+  const img = $('reviewImg');
+  const toggle = $('annotateMode');
+  if (!layer || !img || !toggle || layer.dataset.bound === '1') return;
+  layer.dataset.bound = '1';
+  let start = null;
+  let draftEl = null;
+  let box = null;
+  const pct = (e, rect) => ({
+    x: Math.max(0, Math.min(100, (e.clientX - rect.left) / rect.width * 100)),
+    y: Math.max(0, Math.min(100, (e.clientY - rect.top) / rect.height * 100))
+  });
+  layer.addEventListener('pointerdown', e => {
+    if (reviewReadOnly || !toggle.checked) return;
+    const rect = img.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    e.preventDefault();
+    const p = pct(e, rect);
+    start = p;
+    box = { x: p.x, y: p.y, w: 0, h: 0, point: '得分点', label: `得分点·${($('annotationScore') && $('annotationScore').value) || 1}分` };
+    draftEl = document.createElement('div');
+    draftEl.className = 'annotation-draft';
+    layer.appendChild(draftEl);
+    layer.setPointerCapture(e.pointerId);
+  });
+  layer.addEventListener('pointermove', e => {
+    if (!start || !draftEl) return;
+    const rect = img.getBoundingClientRect();
+    const p = pct(e, rect);
+    box.x = Math.min(start.x, p.x); box.y = Math.min(start.y, p.y);
+    box.w = Math.abs(p.x - start.x); box.h = Math.abs(p.y - start.y);
+    draftEl.style.left = box.x + '%'; draftEl.style.top = box.y + '%';
+    draftEl.style.width = box.w + '%'; draftEl.style.height = box.h + '%';
+  });
+  const finish = e => {
+    if (!start) return;
+    try { layer.releasePointerCapture(e.pointerId); } catch (err) {}
+    if (draftEl && draftEl.parentNode) draftEl.parentNode.removeChild(draftEl);
+    if (box && box.w >= 1 && box.h >= 1) draftAnnotations.push({ ...box });
+    start = null; draftEl = null; box = null;
+    renderAnnotations(draftAnnotations);
+  };
+  layer.addEventListener('pointerup', finish);
+  layer.addEventListener('pointercancel', finish);
+  toggle.addEventListener('change', () => layer.classList.toggle('drawing', !!toggle.checked));
+}
+
+function bindAll() {
+  document.querySelectorAll('.nav-item').forEach(b => b.onclick = () => switchView(b.dataset.view));
+
+  if ($('btnWsOpenSite')) $('btnWsOpenSite').onclick = () => workspaceOpenSite('new');
+  if ($('btnWsConfirmInfo')) $('btnWsConfirmInfo').onclick = confirmWorkspaceInfo;
+  if ($('btnWsAddAssign')) $('btnWsAddAssign').onclick = addWsAssignment;
+  if ($('btnWsBack2')) $('btnWsBack2').onclick = () => showWorkspaceStep(2);
+  if ($('btnWsBack3')) $('btnWsBack3').onclick = () => showWorkspaceStep(3);
+  if ($('btnWsFilesNext')) $('btnWsFilesNext').onclick = () => {
+    const hq = ((materials.original?.files || []).length > 0 || !!(materials.original?.text || '').trim()) || ((materials.answer?.files || []).length > 0);
+    const hr = (materials.rubric?.files || []).length > 0 || !!(materials.rubric?.text || '').trim();
+    if (!hq) { toast('请先在左边上传题目', true); return; }
+    if (!hr) { toast('请先在右边上传评分标准', true); return; }
+    showWorkspaceStep(4);
+  };
+  document.querySelectorAll('#wsAuditLevel .ws-audit-opt').forEach(b => {
+    b.onclick = () => { if (b.dataset.level !== 'custom') applyAuditLevel(b.dataset.level); };
+  });
+  if ($('btnAuditNow')) $('btnAuditNow').onclick = auditNow;
+  if ($('btnWsAdvanced')) $('btnWsAdvanced').onclick = async () => {
+    cfg = collectConfig();
+    await window.api.writeConfig(cfg);
+    switchView('setup');
+    setWizardStep(2);
+  };
+  if ($('btnWizardBackWs')) $('btnWizardBackWs').onclick = async () => {
+    cfg = collectConfig();
+    await window.api.writeConfig(cfg);
+    fillWorkspaceForm();
+    renderWorkspace();
+    switchView('workspace');
+  };
+  if ($('btnWsReread')) $('btnWsReread').onclick = workspaceRereadWithSite;
+  if ($('btnWsStart')) $('btnWsStart').onclick = workspaceStart;
+  // v405/F132：第4步「使用 API 接入」入口——展开面板、回填/输入 key、保存走 writeConfig
+  function wsApiRefreshBase() {
+    const port = Number((cfg && cfg.apiPort) || ($('wsApiPort') && $('wsApiPort').value) || 8901);
+    if ($('wsApiBase')) $('wsApiBase').textContent = 'http://127.0.0.1:' + port;
+  }
+  function wsApiToggleOwnFields() {
+    const mode = ($('wsAiMode') && $('wsAiMode').value) || 'wbproxy';
+    const own = isKeyedMode(mode);   // F135：own 和 deepseek 都显示密钥字段
+    if ($('wsOwnKeyFields')) $('wsOwnKeyFields').hidden = !own;
+    // F135：选 DeepSeek 自动预填端点/模型（只填一次、不覆盖老师已改的值）
+    if (mode === 'deepseek') {
+      if ($('wsAiEndpoint') && !$('wsAiEndpoint').value.trim()) $('wsAiEndpoint').value = DEEPSEEK_ENDPOINT;
+      if ($('wsAiModel') && !$('wsAiModel').value.trim()) $('wsAiModel').value = DEEPSEEK_MODEL;
+    }
+  }
+  function wsApiFillForm() {
+    if ($('wsApiPort')) $('wsApiPort').value = Number((cfg && cfg.apiPort) || 8901);
+    if ($('wsApiToken')) $('wsApiToken').value = String((cfg && cfg.apiToken) || '');
+    if ($('wsAiMode')) $('wsAiMode').value = (cfg && cfg.aiMode) || 'wbproxy';
+    // F135：DeepSeek 模式优先用预设（端点/模型），避免回填成残留的旧值
+    const dsmode = ($('wsAiMode') && $('wsAiMode').value) === 'deepseek';
+    if ($('wsAiEndpoint')) $('wsAiEndpoint').value = dsmode ? DEEPSEEK_ENDPOINT : String((cfg && cfg.endpoint) || '');
+    if ($('wsAiKey')) $('wsAiKey').value = String((cfg && cfg.apiKey) || '');
+    if ($('wsAiModel')) $('wsAiModel').value = dsmode ? DEEPSEEK_MODEL : String((cfg && cfg.model) || '');
+    wsApiToggleOwnFields();
+    wsApiRefreshBase();
+    if ($('wsApiSaveHint')) $('wsApiSaveHint').textContent = '';
+  }
+  if ($('btnWsApi')) $('btnWsApi').onclick = () => {
+    const panel = $('wsApiPanel');
+    if (!panel) return;
+    panel.hidden = !panel.hidden;
+    if (!panel.hidden) wsApiFillForm();
+  };
+  if ($('wsApiPort')) $('wsApiPort').oninput = wsApiRefreshBase;
+  if ($('wsAiMode')) $('wsAiMode').onchange = wsApiToggleOwnFields;
+  // F136（2026-12-07 23:57，老师要「密钥可见+自动保存+回来能找到」）：
+  // 输入即自动写盘（防抖 600ms + 失焦立即存），不强制校验、不弹 toast；手动「保存配置」仍做强校验。
+  let wsApiSaveTimer = null;
+  async function wsApiAutoSave() {
+    const mode = ($('wsAiMode') && $('wsAiMode').value) || 'wbproxy';
+    cfg.aiMode = mode;
+    if ($('wsApiPort')) {
+      const port = Number($('wsApiPort').value);
+      if (Number.isInteger(port) && port >= 1 && port <= 65535) cfg.apiPort = port;
+    }
+    if ($('wsApiToken')) cfg.apiToken = $('wsApiToken').value.trim();
+    if (isKeyedMode(mode)) {   // 填一个存一个，不强校验
+      if ($('wsAiEndpoint')) cfg.endpoint = $('wsAiEndpoint').value.trim();
+      if ($('wsAiKey')) cfg.apiKey = $('wsAiKey').value.trim();
+      if ($('wsAiModel')) cfg.model = $('wsAiModel').value.trim();
+    }
+    try {
+      await window.api.writeConfig(cfg);
+      // 同步设置页，回来在任一处都能看到同一份
+      if ($('aiMode')) $('aiMode').value = mode;
+      if ($('aiEndpoint')) $('aiEndpoint').value = String(cfg.endpoint || '');
+      if ($('aiKey')) $('aiKey').value = String(cfg.apiKey || '');
+      if ($('aiModel')) $('aiModel').value = String(cfg.model || '');
+      if ($('wsApiSaveHint')) $('wsApiSaveHint').textContent = '已自动保存 ✓';
+    } catch (e) {
+      if ($('wsApiSaveHint')) $('wsApiSaveHint').textContent = '自动保存失败，请点「保存配置」重试';
+    }
+  }
+  const wsApiScheduleSave = () => {
+    if (wsApiSaveTimer) clearTimeout(wsApiSaveTimer);
+    wsApiSaveTimer = setTimeout(() => { wsApiSaveTimer = null; wsApiAutoSave(); }, 600);
+  };
+  for (const id of ['wsApiPort', 'wsApiToken', 'wsAiKey', 'wsAiEndpoint', 'wsAiModel']) {
+    const el = $(id);
+    if (!el) continue;
+    el.addEventListener('input', wsApiScheduleSave);
+    el.addEventListener('change', () => { if (wsApiSaveTimer) { clearTimeout(wsApiSaveTimer); wsApiSaveTimer = null; } wsApiAutoSave(); });
+  }
+  if ($('wsAiMode')) $('wsAiMode').addEventListener('change', () => { wsApiToggleOwnFields(); wsApiAutoSave(); });
+  if ($('btnWsApiSave')) $('btnWsApiSave').onclick = async () => {
+    const port = Number(($('wsApiPort') && $('wsApiPort').value) || 8901);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) { toast('API 端口需在 1~65535 之间', true); return; }
+    const mode = ($('wsAiMode') && $('wsAiMode').value) || 'wbproxy';
+    // 只改这几个字段，不动份数/材料/评分
+    cfg.apiPort = port;
+    cfg.apiToken = ($('wsApiToken') && $('wsApiToken').value.trim()) || '';
+    cfg.aiMode = mode;
+    if (isKeyedMode(mode)) {   // F135：own / deepseek 都要保存端点+密钥+模型
+      const ep = ($('wsAiEndpoint') && $('wsAiEndpoint').value.trim()) || '';
+      const key = ($('wsAiKey') && $('wsAiKey').value.trim()) || '';
+      const model = ($('wsAiModel') && $('wsAiModel').value.trim()) || '';
+      if (!ep || !key || !model) { toast('自带密钥模式需填接口地址、API 密钥和模型名', true); return; }
+      cfg.endpoint = ep; cfg.apiKey = key; cfg.model = model;
+    }
+    try {
+      await window.api.writeConfig(cfg);
+      // 同步设置页输入框，避免两处显示不一致
+      if ($('aiMode')) $('aiMode').value = mode;
+      if ($('aiEndpoint')) $('aiEndpoint').value = String(cfg.endpoint || '');
+      if ($('aiKey')) $('aiKey').value = String(cfg.apiKey || '');
+      if ($('aiModel')) $('aiModel').value = String(cfg.model || '');
+      try { renderWorkspace(); } catch (e) {}
+      wsApiRefreshBase();
+      if ($('wsApiSaveHint')) $('wsApiSaveHint').textContent = '已保存 ✓';
+      toast('API 配置已保存' + (port !== 8901 ? '；端口改动需重启软件生效' : ''));
+    } catch (e) {
+      toast('保存失败：' + (e && e.message ? e.message : '未知错误'), true);
+    }
+  };
+  // F133（2026-12-07 23:47，老师要「保存后能测 API 有没有接入成功」）：
+  // 真发一次最小请求（不传图、只让 AI 回 OK），成功/失败原因都明确显示，不是只测配置写没写盘。
+  if ($('btnWsApiTest')) $('btnWsApiTest').onclick = async () => {
+    const hint = $('wsApiTestResult');
+    const setHint = (text, bad) => {
+      if (!hint) return;
+      hint.textContent = text;
+      hint.classList.toggle('api-test-bad', !!bad);
+      hint.classList.toggle('api-test-ok', !bad);
+    };
+    const mode = ($('wsAiMode') && $('wsAiMode').value) || 'wbproxy';
+    if (mode === 'wbproxy') { setHint('当前是 WorkBuddy 代理模式（免密钥），无需测试自带密钥；要测请先切到「自带密钥」。', true); return; }
+    // 读面板当前填的值（未保存也能测）；workbuddy 模式复用设置页已配置模型。
+    let ai;
+    if (mode === 'workbuddy') {
+      ai = getAiParams();
+      if (!ai.endpoint || !ai.apiKey || !ai.model) { setHint('未读取到 WorkBuddy 模型，请先在设置里添加或改用自带密钥。', true); return; }
+    } else {
+      ai = {
+        endpoint: ($('wsAiEndpoint') && $('wsAiEndpoint').value.trim()) || String(cfg.endpoint || ''),
+        apiKey: ($('wsAiKey') && $('wsAiKey').value.trim()) || String(cfg.apiKey || ''),
+        model: ($('wsAiModel') && $('wsAiModel').value.trim()) || String(cfg.model || '')
+      };
+      if (!ai.endpoint || !ai.apiKey || !ai.model) { setHint('请先填接口地址、API 密钥和模型名（自带密钥模式三项必填）。', true); return; }
+    }
+    setHint('正在测试连接（真发一次请求，仅回 OK）…', false);
+    try {
+      const r = await window.api.aiScore({ images: [], prompt: '连接测试，请只回复 OK。', ai });
+      if (r && r.ok) {
+        const answer = String(r.answer || '').slice(0, 60);
+        setHint(`连接成功 ✓　端点：${ai.endpoint}　模型：${ai.model}　AI 回复：${answer || '（空回复）'}`, false);
+        toast('API 连接成功');
+      } else {
+        const err = String((r && r.error) || '未知错误');
+        setHint(`连接失败：${err}（常见原因：网络不通/密钥错/模型名不对/该模型不支持纯文本）`, true);
+        toast('API 连接失败：' + err, true);
+      }
+    } catch (e) {
+      const err = (e && e.message) || String(e);
+      setHint(`连接失败：${err}`, true);
+      toast('API 连接失败：' + err, true);
+    }
+  };
+  if ($('btnWsApiClose')) $('btnWsApiClose').onclick = () => { if ($('wsApiPanel')) $('wsApiPanel').hidden = true; };
+  if ($('btnWsApiCopy')) $('btnWsApiCopy').onclick = async () => {
+    const port = Number((cfg && cfg.apiPort) || 8901);
+    const text = [
+      'AI阅卷工作台 通用 API 入口',
+      '地址: http://127.0.0.1:' + port,
+      '（apiPort 可配；apiToken 可选，配了在 header 带 x-api-token）',
+      'GET /api/status  软件当前状态(task-state+进度)',
+      'GET /api/batch   分批状态',
+      'GET /api/queue/:lane  某路待判队列',
+      'POST /api/resume  触发握手(写带seq的wake-main.flag)',
+      'POST /api/config/batch  body {"batchSize":400}（0=不分批）',
+      '说明: 内部只调现成逻辑，判分/录入/优化策略原样保留'
+    ].join('\n');
+    try { const r = await window.api.copyText(text); toast(r && r.ok ? 'API 说明已复制' : '复制失败', !(r && r.ok)); } catch (e) { toast('复制失败', true); }
+  };
+
+  // ===== F132 API 内置判分 worker（v408 集成）=====
+  // 只替换「判分岗位」：内置 8 路并发 AI 顶替 WorkBuddy 子代理；引擎/闸门一行不改。
+  // 复用当前主线已有的 getAiParams / recordImage / parseAiAnswer / buildReferenceMaterials /
+  // buildPrompt / window.api.aiScore / offlinePoll——这些函数在两版都在，无需重写。
+  let apiJudgeTimer = null;
+  let apiJudgeBusy = false;
+  const apiJudgeInFlight = new Set();
+  let apiJudgeJudged = 0;
+  let apiJudgeFailStreak = 0;
+  let apiJudgeLastError = '';
+  async function apiJudgeTick() {
+    if (!apiAutoMode || apiAutoStop) return;
+    // 心跳常刷：让引擎认为 8 路在线，否则 offlineLanesDead() 判「全掉线」→
+    // offlineStep 走 deadLong 兜底把卷交回老师，全自动就断。暂停时也刷。
+    try { await window.api.apiJudgeHeartbeat({ judged: apiJudgeJudged }); } catch (e) {}
+    if (apiAutoPaused || apiJudgeBusy) return;
+    apiJudgeBusy = true;
+    try {
+      let pend = null;
+      try { pend = await window.api.apiJudgePending(); } catch (e) { return; }
+      if (!pend || !pend.ok || !pend.items || !pend.items.length) return;
+      const lanes = Math.max(1, Number(pend.lanes) || offlineLanesN());
+      // 8 路并行：每路同时取一份在判，正在判的卷号跳过防重复。
+      const pick = [];
+      const laneUsed = new Set();
+      for (const t of pend.items) {
+        const no = String(t.no);
+        if (apiJudgeInFlight.has(no) || laneUsed.has(t.lane)) continue;
+        laneUsed.add(t.lane);
+        apiJudgeInFlight.add(no);
+        pick.push(t);
+        if (pick.length >= lanes) break;
+      }
+      if (!pick.length) return;
+      const refs = buildReferenceMaterials();
+      const ai = getAiParams();
+      const results = await Promise.all(pick.map(async (t) => {
+        const no = String(t.no);
+        try {
+          const img = await recordImage({ no }, pend.sid);
+          if (!img) return { t, ok: false };
+          const ans = await window.api.aiScore({
+            images: [img, ...refs.images],
+            prompt: buildPrompt({ title: t.paperTitle || '', fullScore: Number(t.maxScore) || cfg.maxScore }, refs.text),
+            ai
+          });
+          if (!ans || !ans.ok) return { t, ok: false, err: (ans && ans.error) || 'AI 请求失败' };
+          const p = parseAiAnswer(ans.answer);
+          return { t, ok: true, item: {
+            lane: t.lane, no,
+            score: p.hard ? null : p.score,
+            decidable: !p.hard,
+            why: p.reason || '',
+            points: p.points || [],
+            annotations: p.annotations || []
+          } };
+        } catch (e) {
+          return { t, ok: false, err: (e && e.message) || String(e) };
+        }
+      }));
+      const items = [];
+      let failed = 0, lastErr = '';
+      for (const r of results) {
+        if (r.ok) items.push(r.item);
+        else { failed++; lastErr = r.err || lastErr; }
+        apiJudgeInFlight.delete(String(r.t.no));
+      }
+      if (items.length) {
+        // 写各路 result.jsonl；引擎 offline-poll 幂等落库。判不了写 undecided→难卷卡，
+        // 老师定分（难卷退避+人工确认原样保留）。
+        try { await window.api.apiJudgeSubmit({ items }); } catch (e) {}
+        apiJudgeJudged += items.length;
+        try { await window.api.offlinePoll(); } catch (e) {}   // 立刻落库，腾出 8 路缓冲
+        apiJudgeFailStreak = 0;
+        apiJudgeLastError = '';
+      }
+      if (failed) {
+        // 网络/密钥错误不写成「判不了」，下轮自动重试，避免把接口故障伪装成难卷。
+        apiJudgeFailStreak++;
+        apiJudgeLastError = lastErr || '部分卷判分失败';
+        await sleep(Math.min(6000, 600 * apiJudgeFailStreak));
+      }
+    } finally {
+      apiJudgeBusy = false;
+    }
+  }
+  function apiJudgeStart() {
+    if (apiJudgeTimer) return;
+    apiJudgeInFlight.clear();
+    apiJudgeJudged = 0; apiJudgeFailStreak = 0; apiJudgeLastError = '';
+    apiJudgeTimer = setInterval(() => { apiJudgeTick().catch(() => {}); }, 500);
+    apiJudgeTick().catch(() => {});
+  }
+  function apiJudgeStop() {
+    if (apiJudgeTimer) { clearInterval(apiJudgeTimer); apiJudgeTimer = null; }
+    apiJudgeInFlight.clear();
+  }
+
+  // API 独立入口：自带密钥 + 8 路引擎全策略；和 WB 主按钮并行、互不干扰。
+  async function apiStartGrading() {
+    if (!$('wsApiStartHint')) return;
+    $('wsApiStartHint').textContent = '';
+    // F136：先把待触发的自动保存 flush 掉——老师刚输完密钥就点开始，防抖还没写盘，
+    // 这里清掉定时器并立即存一次，确保 worker 起来时 cfg 里是最新密钥。
+    if (wsApiSaveTimer) { clearTimeout(wsApiSaveTimer); wsApiSaveTimer = null; }
+    await wsApiAutoSave();
+    const mode = (cfg && cfg.aiMode) || 'wbproxy';
+    if (mode === 'wbproxy') {
+      if ($('wsApiStartHint')) $('wsApiStartHint').textContent = '当前是 WorkBuddy 代理模式，请先把「AI 模式」切到「自带密钥」或「DeepSeek」并保存，再用 API 开始。';
+      toast('自带密钥/DeepSeek 模式才能不依赖 WorkBuddy 全自动批改，请先切换 AI 模式', true);
+      return;
+    }
+    // 8 路引擎是全策略载体，API 必须开着：startGrading 会 collectConfig() 重读，先同步。
+    if (!cfg.offline) cfg.offline = {};
+    cfg.offline.enabled = true;
+    if ($('offlineOn')) $('offlineOn').checked = true;
+    if ($('wsAiMode') && isKeyedMode($('wsAiMode').value)) {   // F135：own / deepseek 都收面板值
+      cfg.aiMode = ($('wsAiMode').value === 'deepseek') ? 'deepseek' : 'own';
+      if ($('wsAiEndpoint')) cfg.endpoint = $('wsAiEndpoint').value.trim();
+      if ($('wsAiKey')) cfg.apiKey = $('wsAiKey').value.trim();
+      if ($('wsAiModel')) cfg.model = $('wsAiModel').value.trim();
+    }
+    if ($('aiMode')) $('aiMode').value = String(cfg.aiMode || 'own');
+    if ($('aiEndpoint')) $('aiEndpoint').value = String(cfg.endpoint || '');
+    if ($('aiKey')) $('aiKey').value = String(cfg.apiKey || '');
+    if ($('aiModel')) $('aiModel').value = String(cfg.model || '');
+    try { await window.api.writeConfig(cfg); } catch (e) {}
+    // 归档/已完成会话不能直接续跑，自动新建一份。
+    if (!currentSession || (currentView && (currentView.archived || currentView.phase === 'done'))) {
+      const r = await window.api.sessionNew({ config: cfg, rubric: cfg.rubric });
+      if (!r.ok) { toast(r.error || '新建任务失败', true); return; }
+      currentSession = r.session;
+      currentView = r.view;
+    }
+    siteAwaitTeacherStart = false;
+    siteRecovering = false;
+    siteHardSilent = true;
+    try { await window.api.siteSetSilent(true); } catch (e) {}
+    try { await window.api.siteHideWindow(); } catch (e) {}
+    switchView('dashboard');
+    renderSession();
+    apiAutoMode = true;
+    apiAutoPaused = false;
+    apiAutoStop = false;
+    // F153：API 模式点「用 API 开始批改」= 授权全程（含尾卷）——写 batch3-start.flag，
+    // 否则 offlineStep 到尾卷点会被 F119 的 WB 第三批闸门挡住（老师不点核对就进不了尾卷）。
+    // API 没有 WB 主控要唤醒，这个 flag 只是软件侧放行闸门。
+    try { await window.api.batch3MarkStart(); } catch (e) {}
+    // F144：持久化运行状态——软件重启后据此自动续跑（带 sessionId 防旧 flag 误配新会话）
+    try { await window.api.apiRunMark({ sessionId: currentSession && currentSession.id ? String(currentSession.id) : '', aiMode: String(cfg.aiMode || '') }); } catch (e) {}
+    if ($('wsApiRunPanel')) $('wsApiRunPanel').hidden = false;
+    apiJudgeStart();                       // 内置 8 路并发判分执行体
+    if (!apiStatusTimer) apiStatusTimer = setInterval(apiRefreshStatus, 1500);
+    apiSyncControlButtons();
+    await apiRefreshStatus();
+    await startGrading();                  // 主循环：过卷/派活/回评/闸门/尾卷全策略
+    if ($('wsApiStartHint')) $('wsApiStartHint').textContent = '已启动：8 路并发 AI 判分已接管；抽检/难卷/尾卷仍由你确认。';
+  }
+  let apiStatusTimer = null;
+  function apiSyncControlButtons() {
+    const pause = $('btnWsApiPause');
+    const stop = $('btnWsApiStop');
+    // F156：暂停/结束两种模式共用——批改中（running）就可用，不限 API 模式
+    const active = !!running;
+    // F313：收集期只过卷下载、没派子代理判分——暂停/结束"批改"按钮无意义，隐藏掉
+    const feeding = collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done';
+    const head = $('apiRunHead'); if (head) head.textContent = feeding ? '过卷收集运行中' : 'API 批改运行中';
+    const dPause = $('btnDashApiPause'), dStop = $('btnDashApiStop');
+    if (dPause) dPause.hidden = !!feeding;
+    if (dStop) dStop.hidden = !!feeding;
+    if (pause) pause.hidden = !!feeding;   // 第4步面板那个也藏
+    if (stop) stop.hidden = !!feeding;
+    if (pause) {
+      pause.textContent = apiAutoPaused ? '继续批改' : '暂停批改';
+      pause.disabled = !active;
+      pause.classList.toggle('paused', !!apiAutoPaused);
+    }
+    if (stop) stop.disabled = !active;
+    // F142/F156：工作台常驻控制条——WB/API 两种模式批改时都可见
+    const bar = $('apiControlBar');
+    if (bar) {
+      bar.hidden = !running;
+      bar.classList.toggle('paused', !!apiAutoPaused);
+      const dp = $('btnDashApiPause');
+      if (dp) { dp.textContent = apiAutoPaused ? '继续批改' : '暂停批改'; dp.disabled = !active; }
+      const ds = $('btnDashApiStop'); if (ds) ds.disabled = !active;
+      const dot = $('apiRunDot');
+      if (dot) dot.style.background = apiAutoPaused ? '#f59e0b' : '#22c55e';
+      const st = $('apiRunStatus');
+      if (st) st.textContent = !active ? '已停止'
+        : (feeding ? '收集过卷中 · 只下载原卷不判分 · 还没派子代理'
+          : (apiAutoPaused ? '已暂停（不再判新卷、不再过卷）'
+            : (apiAutoMode ? `API 批改中 · 内置 AI 已判 ${apiJudgeJudged} 份` : 'WB 批改中 · WorkBuddy 子代理判分中')));
+    }
+  }
+  async function apiRefreshStatus() {
+    const box = $('wsApiStatusText');
+    // F142：即使第4步状态框不存在（老师已在工作台）也要刷新控制条
+    apiSyncControlButtons();
+    let laneLine = '';
+    try {
+      const st = await window.api.offlineStatus();
+      const ls = (st && st.laneState) || [];
+      const online = ls.filter(x => x && x.online).length;
+      const working = ls.reduce((n, x) => n + (Number(x && x.pending) || 0), 0);
+      laneLine = `8 路：${online}/${ls.length} 在线　待判 ${working} 份　内置 AI 已判 ${apiJudgeJudged} 份`;
+    } catch (e) {}
+    try {
+      const port = Number((cfg && cfg.apiPort) || 8901);
+      const token = String((cfg && cfg.apiToken) || '');
+      const headers = token ? { 'x-api-token': token } : {};
+      const r = await fetch('http://127.0.0.1:' + port + '/api/status', { headers });
+      const j = await r.json();
+      const p = (j && j.progress) || {};
+      const t = (j && j.taskState) || {};
+      const head = [
+        '状态：' + (!running ? '已停止' : (apiAutoPaused ? '已暂停' : '批改中（8 路并发 AI 全自动）')),
+        `进度：${p.done || 0} / ${p.todo || 0}　阶段：${p.phase || '-'}`,
+        `已交卷：${t.siteDone || 0}　已派判：${t.sent || 0}　已判分：${t.graded || 0}`,
+        laneLine,
+        apiJudgeLastError ? `判分异常：${apiJudgeLastError}（网络/密钥问题，恢复后自动重试）` : ''
+      ].filter(Boolean).join('\n');
+      if (box) box.textContent = head + '\n\n' + JSON.stringify(j, null, 2);
+      // F142/F156：工作台状态条也更新进度（WB 模式没有内置 AI 判分计数，只显示已交）
+      const dashSt = $('apiRunStatus');
+      if (dashSt && !apiAutoPaused && running) {
+        // F312：收集期文案不被判分期覆盖
+        if (collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done') {
+          dashSt.textContent = `收集过卷中 · 只下载不判分 · 已收 ${Number(currentView.passed) || 0} 份`;
+        } else {
+          dashSt.textContent = apiAutoMode
+            ? `API 批改中 · 已交 ${t.siteDone || 0} · 已判 ${apiJudgeJudged} 份`
+            : `WB 批改中 · 已交 ${t.siteDone || 0} · 网站已阅 ${p.done || 0}/${p.todo || 0}`;
+        }
+      }
+    } catch (e) {
+      if (box) box.textContent = '读取状态失败：' + (e && e.message ? e.message : String(e));
+    }
+  }
+  // F156：控制条显隐不依赖 API 启动路径——WB 模式点开始时也要出现暂停/结束。
+  // 每 1.5 秒轻量同步一次（函数只在 bindAll 作用域内、DOM 更新开销极小）。
+  setInterval(() => { apiSyncControlButtons(); }, 1500);
+  // F330：静态判分期独立录入定时器——子代理写 result.jsonl 后，软件每5秒自动录入，
+  // 不依赖 running/start.flag/主控派活（静态判分期这些旧派活机制全部作废）。
+  // offlinePoll 本身幂等（按卷号去重），多录无害，所以只判"有会话、非归档、非done"。
+  let _staticBatchChecked = false;
+  setInterval(async () => {
+    try {
+      const v = currentView || {};
+      if (!currentSession || v.archived || v.phase === 'done') return;
+      // 收集已满但还没建静态清单（例如收集完成时是旧版/或中途重启）→ 自动补建一次（幂等）
+      if (!_staticBatchChecked && (Number(v.passed) || 0) > 0) {
+        _staticBatchChecked = true;
+        try { await window.api.gradeBuildStaticBatches(); } catch (e) {}
+      }
+      // F351：先把"假成功"卷(有真分但没回评时间戳)退回 graded，让下面的回评看门狗重新写网站。
+      // 只捞 rescored 且无 offlineRescoredAt 的，退回后变 graded 就不会再被捞——天然幂等。
+      try {
+        if (window.api.offlineRescueFake) {
+          const rescue = await window.api.offlineRescueFake();
+          if (rescue && rescue.fixed) {
+            try { window.api.tailDiagWrite('rescue-fake-submitted', { fixed: rescue.fixed, skipped: rescue.skipped }); } catch (e) {}
+            toast(`发现 ${rescue.fixed} 份"假成功"卷（分没写进网站），正在重新回评补写`, false, 5000);
+          }
+        }
+      } catch (e) {}
+      await window.api.offlinePoll();
+      // F338（照搬二评 watchRecheckResults）：回评写网站也由独立看门狗驱动，不依赖 running/
+      // start.flag/心跳。静态模式 running=false 时主循环不跑回评 → graded 堆积但 rescored 卡住。
+      // 只在 !running 时这里补回评（主循环在跑就交给它，避免两处抢同一个受控窗口）。
+      if (!running && !apiAutoPaused) {
+        let plan = null;
+        try { plan = await window.api.offlineRescorePlan(); } catch (e) {}
+        if (plan && plan.ok && Array.isArray(plan.items) && plan.items.length) {
+          await offlineRescoreBatch(Math.min(16, plan.items.length));
+        }
+      }
+    } catch (e) {}
+  }, 5000);
+  // F142：暂停/结束抽成共用函数，第4步面板和工作台控制条两个入口同一套逻辑
+  function apiTogglePause() {
+    // F156：WB/API 两种模式都能暂停（原来限 apiAutoMode，WB 模式点了没反应）
+    if (!running) { toast('当前没有正在运行的批改'); return; }
+    apiAutoPaused = !apiAutoPaused;
+    apiSyncControlButtons();
+    toast(apiAutoPaused ? '已暂停：不再判新卷、不再过卷；抽检/难卷/尾卷确认后可继续' : '已继续批改', false, 6000);
+    apiRefreshStatus();
+  }
+  function apiStop() {
+    // F156：WB/API 两种模式都能结束批改
+    if (!running) { toast('当前没有正在运行的批改'); return; }
+    apiAutoStop = true;
+    apiAutoPaused = false;
+    apiJudgeStop();
+    apiAutoMode = false;   // 复位，避免残留 stop 标志影响后续 WB 主路径
+    try { window.api.apiRunClear(); } catch (e) {}   // F144：老师主动结束，不再自动续跑
+    apiSyncControlButtons();
+    toast('正在结束：这一份交完后干净停止，进度已保留', false, 6000);
+    apiRefreshStatus();
+  }
+  if ($('btnWsApiStart')) $('btnWsApiStart').onclick = apiStartGrading;
+  if ($('btnWsApiStatus')) $('btnWsApiStatus').onclick = apiRefreshStatus;
+  if ($('btnWsApiPause')) $('btnWsApiPause').onclick = apiTogglePause;
+  if ($('btnWsApiStop')) $('btnWsApiStop').onclick = apiStop;
+  if ($('btnDashApiPause')) $('btnDashApiPause').onclick = apiTogglePause;
+  if ($('btnDashApiStop')) $('btnDashApiStop').onclick = apiStop;
+  if ($('btnDashApiStatus')) $('btnDashApiStatus').onclick = apiRefreshStatus;
+  if ($('btnWsApiRunClose')) $('btnWsApiRunClose').onclick = () => { if ($('wsApiRunPanel')) $('wsApiRunPanel').hidden = true; };
+  // F144：给 init() 用的恢复回调——这些 worker/控制条函数都在 bindAll 作用域内，
+  // init 外部无法直接调用，挂到 window 上由 init 触发。
+  // F146：API 模式批改中定期把已判卷的 annotations 回填到红框路文件——
+  // 内置 worker 没有红框子代理，不补的话核对页永远没框。backfill 幂等去重，开销很小。
+  // F156/F155b：回填定时器两种模式都跑——WB 模式也需要补理由
+  setInterval(async () => {
+    if (!running || document.hidden) return;
+    try { await window.api.apiAnnotateBackfill(); } catch (e) {}
+    // F155b：补「有分但理由空/占位」的历史卷（修复落库前写的），幂等
+    try { await window.api.apiReasonBackfill(); } catch (e) {}
+  }, 5000);
+  // F149：API 模式内置 AI 分类 worker——岗位保留（同类卷照常产出），WB 分类子代理去掉。
+  // 每 8 秒一批（20 份），看图按得分点/写法分组，写 classify/result.jsonl（消费链原样）。
+  let classifyBusy = false;
+  setInterval(async () => {
+    if (!apiAutoMode || !running || document.hidden || apiAutoPaused || classifyBusy) return;
+    classifyBusy = true;
+    try {
+      const task = await window.api.classifyAiTask({ cap: 20 });
+      if (!task || !task.ok || !task.items || !task.items.length) {
+        // 没有待分卷也要刷心跳（节点判据要用到）
+        if (task && task.ok) await window.api.classifyAiHeartbeat();
+        return;
+      }
+      const ai = getAiParams();
+      if (!ai.endpoint || !ai.apiKey || !ai.model) return;
+      const caseText = (task.cases || []).map(c => `判例点${c.pointId || '?'}：${c.match}（${c.why}）`).join('\n').slice(0, 2500);
+      const prompt = [
+        // F152：口径和 WB 分类子代理 instruction 逐条对齐——尤其「coarse 是软件粗分建议、
+        // 归属可能不准，必须逐张看原卷图确认或修正」，不能盲信粗分（老师 12-03 22:47 定）。
+        '你是我的【同类卷分类子代理】。你不登录、不操作阅卷网站，也不改任何分数。',
+        '判「同类」的标准是**同一个根因 / 同一个得分点上的同类失误**，不是分数相同、不是措辞相似。一份卷可以在多组里出现；不要把不同根因硬塞进同一组。',
+        '【关于 coarse 软件粗分】coarse 是软件本地粗分的**预处理建议**（得分点 section / 写法 groupKey / 该点得分 / 样例文字），归属可能不准。你要做的是：**逐张看本批原卷图，确认或修正它**——归属对了沿用、错了按你看到的真实得分点和写法重分组。每一卷都必须给出分组结果，不许漏卷。粗分做预处理更快，你看图把关保证准确（老师 12-03 22:47 定）。',
+        '【难卷】hardPaper=true 的是难卷（涂改/字迹看不清），**单独成组**，绝不和普通卷归到一组；难卷分只在本组内当判例，不套到普通卷（老师 12-03 22:10 定）。',
+        '【空白/看不清】空白卷、图像打不开的卷、没有结构化得分点的卷不要分组。',
+        '【矛盾】同组 nos 在同一得分点上出现不同 score（同写法 0 分和 1 分混在一起）就是矛盾：这组单独列出、在 why 里说明「同写法不同分待复核」，软件会转看图复核。',
+        '【老师判例与口径（最优先）】\n' + (caseText || '（无）'),
+        '@@PAPERS@@',
+        '严格只输出 JSON 数组，不要 markdown、不要解释：[{"seedNo":"卷号","nos":["卷号1","卷号2"],"pointIds":["得分点1"],"why":"同一根因，60字内","rule":{"pointId":"得分点1","max":2,"got":0,"match":"同写法标签20字内","why":"按评分标准这样判，AI暂定"},"conflict":{"items":[{"no":"卷号","state":"same|changed|undecided","score":0或1或null,"why":"40字内"}]}}]',
+        'nos 至少 2 个；pointIds 没有明确得分点写空数组；why 不要复述学生原话；无法归组的卷不要写进任何组。',
+        'rule：每组同写法同分、且组里没有老师意见/教师定分时写一张 AI 暂定口径卡（pointId/max/got/match/why），供评分路复用；同组不同分或组里有老师意见就不要写 rule。',
+        'conflict：只有当同组 nos 在同一得分点上出现不同分（矛盾）时才写，逐份给 state/score/why；没有矛盾就不要写 conflict 字段。'
+      ].join('\n');
+      // 一次只带少量图（20 份全带图 token 大）：分批 5 份一组调 AI
+      for (let i = 0; i < task.items.length; i += 5) {
+        const slice = task.items.slice(i, i + 5);
+        const idxs = slice.map((_, j) => i + j);
+        const subPrompt = prompt.replace('@@PAPERS@@',
+          '【本批答卷（本次只看这几份，必须逐张看原卷图确认/修正粗分）】\n' + slice.map((it, j) => {
+            const coarse = it.coarse ? `软件粗分建议：${it.coarse.sectionName}/${it.coarse.groupKey} 该点${it.coarse.pointScore}分 例：${it.coarse.sampleText || ''}` : '';
+            return `#${j + 1} 卷号=${it.no} 得分=${it.score} 得分点=[${(it.points || []).map(p => `${p.id}:${p.got}/${p.max}`).join(' ')}] 理由=${it.reason}${it.opinion ? ' 老师意见=' + it.opinion : ''}${it.hardPaper ? ' [难卷单独成组]' : ''} ${coarse}`;
+          }).join('\n'));
+        const imgs = slice.map(x => x.image).filter(Boolean).slice(0, 5);
+        const ans = await window.api.aiScore({ images: imgs, prompt: subPrompt, ai });
+        if (!ans || !ans.ok) continue;
+        const m = String(ans.answer || '').match(/\[[\s\S]*\]/);
+        if (!m) continue;
+        let groups = [];
+        try { groups = JSON.parse(m[0]); } catch (e) { continue; }
+        // 卷号白名单：AI 只能分本批的卷，不许编卷号
+        const allow = new Set(slice.map(x => String(x.no)));
+        groups = groups.filter(g => g && allow.has(String(g.seedNo)) && Array.isArray(g.nos) && g.nos.length >= 2 && g.nos.every(n => allow.has(String(n))));
+        if (groups.length) {
+          await window.api.classifyAiResult({ groups, at: task.at });
+          // F152：和 WB 一致——AI 暂定口径卡（评分路复用）+ 矛盾组看图复核结论
+          const rules = [], conflicts = [];
+          for (const g of groups) {
+            if (g.rule && g.rule.pointId && g.rule.match) {
+              rules.push({ ...g.rule, nos: g.nos });
+            }
+            if (g.conflict && Array.isArray(g.conflict.items) && g.conflict.items.length) {
+              conflicts.push({ seedNo: g.seedNo, nos: g.nos, pointIds: g.pointIds || [], why: g.why, items: g.conflict.items });
+            }
+          }
+          if (rules.length) { try { await window.api.classifyAiRules({ rules, at: task.at }); } catch (e) {} }
+          if (conflicts.length) { try { await window.api.classifyAiRecheck({ rows: conflicts, at: task.at }); } catch (e) {} }
+        }
+      }
+      await window.api.classifyAiHeartbeat();
+      await refreshStats(true);
+    } catch (e) {
+    } finally { classifyBusy = false; }
+  }, 8000);
+  window.__apiResumeFn = async () => {
+    apiAutoMode = true; apiAutoPaused = false; apiAutoStop = false;
+    // F153：重启续跑同样放行尾卷闸门（API 模式授权全程）
+    try { await window.api.batch3MarkStart(); } catch (e) {}
+    if ($('wsApiRunPanel')) $('wsApiRunPanel').hidden = false;
+    apiSyncControlButtons();
+    apiJudgeStart();
+    if (!apiStatusTimer) apiStatusTimer = setInterval(apiRefreshStatus, 1500);
+    await apiRefreshStatus();
+    // 网站/受控窗口可能随软件重启关掉：startGrading 内部会 ensureSiteOpen 自动恢复
+    await startGrading();
+  };
+  // ===== /F132 API 内置判分 worker =====
+
+  // WorkBuddy 收到老师「开始」写 start.flag 后，主进程通知这里直接启动评分循环
+  try {
+    if (window.api.onWbStartRequested) window.api.onWbStartRequested(async () => {
+      if (siteHardSilent) {
+        try { await window.api.siteSetSilent(true); } catch (e) {}
+        try { await window.api.siteHideWindow(); } catch (e) {}
+      }
+      // start.flag 可能比第一轮 hello.json 先落盘。先等会话心跳就绪再开循环，
+      // 否则 runGradingLoop 的会话闸会把这次启动直接挡掉，老师还得再点一次。
+      const ready = await waitForGradeAgent(cfg.aiMode);
+      if (!ready.ready) {
+        toast(ready.reason + '；已收到开始信号但还没批改，会话就绪后会自动接住', true);
+        return;
+      }
+      await prepareGradingUI();
+      toast('已收到 WorkBuddy 开始信号，评分会话已就绪，正在启动批改');
+      await runGradingLoop();
+    });
+  } catch (e) {}
+  // 超时后迟到的评分结果：主进程已写进指纹缓存，这里只提醒老师可以接着跑
+  try {
+    if (window.api.onWbProxyLateResult) window.api.onWbProxyLateResult(() => {
+      toast('上一份的结果迟到了，已自动接住；点「继续批改」即可接着跑，不会重评');
+    });
+  } catch (e) {}
+  // 主进程盯到老师点进阅卷页时通知接管，不依赖前端轮询状态
+  try {
+    if (window.api.onSiteReady) window.api.onSiteReady(async () => {
+      try { window.api.tailDiagWrite('F299-onSiteReady', { siteAwaitTeacherStart, newTaskWizard, siteAutoTakeoverDone, wsLoggedIn, siteHardSilent, collecting: collectFirstOn() }); } catch (e) {}
+      // F321（老师「是不是跑到回评去了·还是不动」）：收集期过卷每交一份0分→网站换卷→触发onSiteReady。
+      // 原来的回调会把 wsLoggedIn=false + finishWorkspaceLogin 重新接管 + 跑进回评(ensureReviewPanel/
+      // reconcile)检查，把过卷循环打断、卡在143。收集期换卷是**正常过卷**，不是"新一轮接管"——
+      // 这里直接短路：只保持静默隐藏窗口，绝不接管/不碰回评/不改wsLoggedIn。
+      if (collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done') {
+        if (siteHardSilent) { try { await window.api.siteSetSilent(true); } catch (e) {} try { await window.api.siteHideWindow(); } catch (e) {} }
+        return;
+      }
+      // F304 重整：删掉 F300/F303 的"向导期间 return 不接管"闸——老师点开始阅卷进阅卷页
+      // 就是要接管、弹确认框；旧页残留由 doNewTask 一进来回任务列表挡掉，这里不设多余闸。
+      // 继续任务：进入阅卷页的瞬间就压回后台，连闪一下都不允许
+      if (siteHardSilent) {
+        try { await window.api.siteSetSilent(true); } catch (e) {}
+        try { await window.api.siteHideWindow(); } catch (e) {}
+      }
+      // watchSiteLogin 可能已经先接管过；第二次进入绝不能再走旧路径弹确认框。
+      if (siteAutoTakeoverDone) return;
+      // 页面刚跳转可能还没渲染完，重试几次读答题卡
+      let r = null;
+      for (let i = 0; i < 12; i++) {
+        r = await window.api.siteReadPaper();
+        if (r && r.ok && (r.no || r.url)) break;
+        await new Promise(res => setTimeout(res, 500));
+      }
+      wsLoggedIn = false; // 新一轮进入阅卷页，允许重新接管弹确认
+      if (r && r.ok && (r.no || r.url)) {
+        await finishWorkspaceLogin(r, true);
+      } else {
+        // 导航事件已确认到了阅卷页，即使暂时没读到答题卡也强制接管
+        await finishWorkspaceLogin({ ok: true }, true);
+      }
+    });
+  } catch (e) {}
+  // 内嵌网站视图挂载/卸载：显示/隐藏顶部「返回工作台」工具栏。
+  // 网站是独立渲染层，Dom 盖不过它；主进程把视图下移了 SITE_TOOLBAR_H，这条工具栏占住顶部。
+  try {
+    if (window.api.onSiteViewVisibility) window.api.onSiteViewVisibility(p => {
+      const bar = $('siteToolbar');
+      if (!bar) return;
+      bar.hidden = !(p && p.visible);
+      document.body.classList.toggle('site-view-on', !!(p && p.visible));
+    });
+  } catch (e) {}
+  if ($('btnSiteBackToWorkbench')) $('btnSiteBackToWorkbench').onclick = async () => {
+    const backToConfirmStep = siteConfirmCanceled === true;
+    try { await window.api.siteHideWindow(); } catch (e) {}
+    if (backToConfirmStep) {
+      // 老师刚在接管确认框点了「信息有误」：直接回第 2 步改题目/份数。
+      siteConfirmCanceled = false;
+      if ($('siteToolbarHint')) $('siteToolbarHint').textContent = '正在查看阅卷网站';
+      try { switchView('workspace'); showWorkspaceStep(2); } catch (e) {}
+      toast('已回到第 2 步，请修改题目和份数');
+      return;
+    }
+    // 回到工作台：网站可能停在任务列表/阅卷页，软件这边要保持自己的界面
+    try { switchView('dashboard'); } catch (e) {}
+    toast('已返回工作台');
+  };
+  // 网址变化时带出该网址上次记住的账号密码（输入过一次就不用再输）
+  if ($('wsSiteUrl')) $('wsSiteUrl').addEventListener('change', async () => {
+    const u = $('wsSiteUrl').value.trim();
+    if (!u) return;
+    try {
+      const c = await window.api.loadCredential(u);
+      if (c && c.ok) {
+        if ($('wsAccount')) $('wsAccount').value = c.account || '';
+        if ($('wsCredState')) $('wsCredState').textContent = '已带出本机保存的账号密码；如需更换直接改，登录时自动记住';
+      }
+    } catch (e) {}
+  });
+  // 两个上传框：题目(original) / 评分标准(rubric)
+  [['wsDropQuestion', 'wsFileInputQuestion', 'original'], ['wsDropRubric', 'wsFileInputRubric', 'rubric']].forEach(([dropId, inputId, kind]) => {
+    const drop = $(dropId);
+    const input = $(inputId);
+    if (drop) {
+      drop.onclick = () => { if (input) input.click(); };
+      drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+      drop.ondragleave = () => drop.classList.remove('over');
+      drop.ondrop = onWorkspaceDrop;
+    }
+    if (input) input.onchange = async e => {
+      await addWorkspacePaths(Array.from(e.target.files || []).map(f => window.api.getFilePath(f)).filter(Boolean), kind);
+      e.target.value = '';
+    };
+  });
+  if ($('wsPasteBox')) $('wsPasteBox').onpaste = onWorkspacePaste;
+  document.querySelectorAll('.stepper .step').forEach(s => s.onclick = () => setWizardStep(Number(s.dataset.step)));
+
+  $('btnWizardPrev').onclick = () => setWizardStep(wizardStep - 1);
+  $('btnWizardNext').onclick = nextWizardStep;
+  $('btnFinishWizard').onclick = finishWizard;
+  if ($('btnContinueTask')) $('btnContinueTask').onclick = chooseContinueTask;
+  if ($('btnFreshTask')) $('btnFreshTask').onclick = chooseFreshTask;
+  if ($('btnCloseStartPicker')) $('btnCloseStartPicker').onclick = chooseCloseStartPicker;
+  if ($('btnArchiveTask')) $('btnArchiveTask').onclick = doArchiveTask;
+  if ($('btnArchiveHeader')) $('btnArchiveHeader').onclick = doArchiveTask;
+  if ($('archiveConfirmYes')) $('archiveConfirmYes').onclick = () => closeArchiveConfirm(true);
+  if ($('archiveConfirmCancel')) $('archiveConfirmCancel').onclick = () => closeArchiveConfirm(false);
+  if ($('archiveConfirmClose')) $('archiveConfirmClose').onclick = () => closeArchiveConfirm(false);
+  // F291 续批确认面板
+  if ($('resumeConfirmYes')) $('resumeConfirmYes').onclick = () => closeResumeConfirm(true);
+  if ($('resumeConfirmCancel')) $('resumeConfirmCancel').onclick = () => closeResumeConfirm(false);
+  if ($('resumeConfirmClose')) $('resumeConfirmClose').onclick = () => closeResumeConfirm(false);
+  if ($('archiveConfirmView')) $('archiveConfirmView').addEventListener('click', e => {
+    if (e.target === $('archiveConfirmView')) closeArchiveConfirm(false);
+  });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeArchiveConfirm(false); });
+  if ($('btnArchiveNew')) $('btnArchiveNew').onclick = () => { if ($('btnNewTask')) $('btnNewTask').click(); };
+  // 归档后仍能逐份查看核对页：整批记录进只读模式，不带任何提交入口
+  if ($('btnArchiveView')) $('btnArchiveView').onclick = () => openReview(null, true, null, false, null, true);
+  if ($('btnArchiveSimilar')) $('btnArchiveSimilar').onclick = () => openSimilar('');
+  const goHistory = () => { resetHistorySelection(); switchView('records'); };
+  if ($('btnHistory')) $('btnHistory').onclick = goHistory;
+  if ($('btnHistoryHere')) $('btnHistoryHere').onclick = goHistory;
+  if ($('btnHistoryBack')) $('btnHistoryBack').onclick = () => switchView('dashboard');
+  if ($('btnHistorySimilar')) $('btnHistorySimilar').onclick = () => openSimilar('');
+  const doNewTask = async () => {
+    try { window.api.tailDiagWrite('F299-doNewTask-enter', { siteAwaitTeacherStart, siteAutoTakeoverDone, newTaskWizard, wsLoggedIn }); } catch (e) {}
+    // F258（老师 23:15「是不是等久了自动进阅卷页」——是的）：新建任务时受控窗口还停在
+    // 旧任务最后那道题（如24题）的阅卷页，onSiteReady 就自动弹"接管前请确认"、显示旧题/826，
+    // 读题目也读到旧题。先把窗口送回任务列表 /mark/，清掉旧阅卷页残留，让老师重新选题。
+    // F304 重整（老师完整流程）：新建任务进来，①停掉旧的 watchSiteLogin 轮询；
+    // ②无条件把网站送回任务列表 /mark/（清掉旧任务残留答题卡）；
+    // ③绝不设 siteAutoTakeoverDone——那会连老师后面点「开始阅卷」进阅卷页的接管也一起挡掉。
+    // 老师点某题开始阅卷 → onSiteReady → 弹确认框 → 确认 → 到第二步，全靠这个标志为 false。
+    wsLoginWatcher++;                 // 停旧轮询（不用 siteAutoTakeoverDone 一标志两用）
+    siteAwaitTeacherStart = true;     // 老师点开始阅卷后走确认框分支的判据
+    try {
+      await window.api.siteEval("(()=>{try{if(location.pathname.indexOf('/view/')>=0)location.href='/mark/';}catch(e){}return 1;})()").catch(() => null);
+    } catch (e) {}
+    // F255：标记进入新建任务向导——期间读网站题目不采纳网站累计已阅量
+    newTaskWizard = true;
+    // 每次改卷任务都不同：清空上次的科目/网址/份数/题目/材料，只留长期设置
+    const fresh = await window.api.configNewTask();
+    cfg = fresh.config;
+    materials = normalizeMaterials(cfg.materials);
+    assignment = [];
+    // 再次写回空配置，确保磁盘上的旧材料不会残留（双保险）
+    try { await window.api.writeConfig(cfg); } catch (e) {}
+    if ($('wsSubject')) $('wsSubject').value = '';
+    if ($('wsTeacher')) $('wsTeacher').value = '';
+    if ($('wsTotal')) $('wsTotal').value = 0;
+    if ($('wsSiteUrl')) $('wsSiteUrl').value = '';
+    if ($('assignmentConfirm')) $('assignmentConfirm').checked = false;
+    wsLoggedIn = false;
+    wsInfoConfirmed = false;
+    siteTotalHint = 0;
+    siteReadCountHint = -1;
+    siteSubjectHint = '';
+    siteTeacherHint = '';
+    wsLoginWatcher++;
+    fillWorkspaceForm();
+    renderWorkspace();
+    const r = await window.api.sessionNew({ config: cfg, rubric: '' });
+    // F255d：newTaskWizard 不能在 session-new 后就清——向导第2步「读题目」、第3步「信息确认」
+    // 都还会读/写 siteReadCount，这期间必须保持"新任务"标记，否则网站的826又写回来。
+    // 标志改到第3步信息确认处（wsInfoConfirmed=true）再清。
+    if (!r.ok) { newTaskWizard = false; toast(r.error, true); return; }
+    // F255c（老师 22:56 仍显示826）：session-new 把 config.json/新session 的 siteReadCount 清零了，
+    // 但**前端全局 cfg 内存还是旧的826**——开跑时 collectConfig() 从 cfg.siteReadCount 读回826、
+    // writeConfig 会话同步又覆盖回新 session → 假完成复发。用后端返回的清零 config 刷新全局并落盘。
+    cfg = r.session.config;
+    try { await window.api.writeConfig(cfg); } catch (e) {}
+    currentSession = r.session;
+    currentView = r.view;
+    // F295（老师真站「四步走完却到二评826/826」）：二评进度全局变量在 __secondComplete=true
+    // 时定时器被 clear、不会自己重置；新建一评任务必须显式清零，否则按钮卡"正在二评826/826"、
+    // nextAction 走 second-enter/done、显示旧任务的完成态（后端已清 RECHECK_DIR，前端也要清）。
+    window.__secondComplete = false;
+    window.__secondDone = 0;
+    window.__secondTotal = 0;
+    if (_secondProgressTimer) { try { clearInterval(_secondProgressTimer); } catch (e) {} _secondProgressTimer = null; }
+    if (typeof resumeExtraPapers !== 'undefined') resumeExtraPapers = 0;
+    showWorkspaceStep(1);
+    switchView('workspace');
+    await refreshSession();
+    toast('已新建任务，上次的题目和材料已清空，请从第一步开始');
+  };
+  if ($('btnNewTask')) $('btnNewTask').onclick = doNewTask;
+  if ($('btnNewTaskHere')) $('btnNewTaskHere').onclick = doNewTask;
+
+  $('btnReadSite').onclick = readSiteAssignment;
+  $('btnRereadAssignment').onclick = readSiteAssignment;
+  $('btnAddAssignment').onclick = () => { assignment.push({ no: '', title: '', fullScore: null }); renderAssignment(); };
+
+  document.querySelectorAll('[data-pick]').forEach(b => b.onclick = () => pickMaterials(b.dataset.pick));
+
+  $('aiMode').onchange = async () => {
+    switchAiMode();
+    if ($('aiMode').value === 'workbuddy' && wbModels.length) await applyWorkbuddySelection(false);
+    cfg = collectConfig();
+    await window.api.writeConfig(cfg);
+  };
+  $('wbModels').onchange = () => applyWorkbuddySelection();
+  $('btnReloadWb').onclick = () => loadWorkbuddyModels(false);
+  $('btnTestAi').onclick = testAi;
+
+  $('btnLoadRubric').onclick = loadRubric;
+  $('btnSaveRubric').onclick = saveRubric;
+  $('btnOpenSite').onclick = openSite;
+  $('btnWakeWb').onclick = wakeWb;
+  // 主按钮：一个按钮走完全流程（核对 / 判 / 复核 / 同步 / 继续批改），文案由 updateStartButton 决定
+  $('btnStart').onclick = mainAction;
+  // F199：尾卷判卷只走主按钮 mainAction（内部调 tailDirectFetchAndShow 连续判），工具栏按钮已删。
+  // F188：一键导出诊断包到桌面（卡住/报错时点它，把文件发给 AI 定位）
+  if ($('btnExportDiag')) $('btnExportDiag').onclick = async () => {
+    toast('正在生成诊断包…');
+    try {
+      const r = await window.api.exportDiagnostics();
+      if (r && r.ok) toast('诊断包已保存到桌面：' + (r.file || '').split(/[\\/]/).pop() + '（已打开所在文件夹，直接发给 AI 即可）');
+      else toast((r && r.error) || '导出失败', true);
+    } catch (e) { toast('导出失败：' + (e && e.message || e), true); }
+  };
+  // 改抽检强度：就地弹面板。以前是切到「开始改卷」第 2 步，正在跑的回评同步会被打断（页面一换网站就掉线）
+  if ($('btnAuditLevel')) $('btnAuditLevel').onclick = openAuditLevel;
+  // F173：⋯ → 查看网站异常记录
+  if ($('btnSiteExceptions')) $('btnSiteExceptions').onclick = openSiteExceptions;
+  if ($('siteExceptionClose')) $('siteExceptionClose').onclick = () => { if ($('siteExceptionView')) $('siteExceptionView').hidden = true; };
+  if ($('auditLevelOpts')) $('auditLevelOpts').addEventListener('click', async e => {
+    const b = e.target.closest('[data-level]');
+    if (!b) return;
+    if (b.dataset.level === 'custom') { toast('自定义参数在第 4 步高级设置里改', true); return; }
+    await applyAuditLevel(b.dataset.level);
+    closeAuditLevel();
+  });
+  if ($('auditLevelClose')) $('auditLevelClose').onclick = closeAuditLevel;
+  if ($('auditLevelView')) $('auditLevelView').addEventListener('click', e => {
+    if (e.target === $('auditLevelView')) closeAuditLevel();
+  });
+  // F173：异常面板点遮罩/Esc 关闭
+  if ($('siteExceptionView')) $('siteExceptionView').addEventListener('click', e => {
+    if (e.target === $('siteExceptionView')) $('siteExceptionView').hidden = true;
+  });
+  // F171：评分标准折叠开关——默认收起，把屏幕还给原卷图；点标题展开/收起
+  if ($('reviewRubricToggle')) $('reviewRubricToggle').onclick = () => {
+    const box = $('reviewRubric');
+    if (!box) return;
+    const collapsed = box.classList.toggle('collapsed');
+    const hint = $('rubricToggleHint');
+    if (hint) hint.textContent = collapsed ? '▸ 展开' : '▾ 收起';
+  };
+  if ($('btnReviewAll')) $('btnReviewAll').onclick = () => openReview(null, true);
+  if ($('btnReviewAllHeader')) $('btnReviewAllHeader').onclick = () => openReview(null, true);
+  // 离线并行批改：开关 + 参数。改完立刻生效（存进配置，主进程按它拆通道/定批大小）
+  if ($('offlineOn')) $('offlineOn').onchange = async () => {
+    syncOfflineUI();
+    const on = $('offlineOn').checked;
+    cfg.offline = { ...(cfg.offline || {}), enabled: on };
+    try { await window.api.writeConfig(collectConfig()); } catch (e) {}
+    if (on) {
+      toast(`离线并行批改已开：过卷时先暂交 0 分，${cfg.offline.lanes || 8} 路子代理并行判，判好一批就立刻录入写回真分（边判边录）`);
+      return;
+    }
+    // 关掉时队列里还有没结的卷：那些在网站上还是 0 分，不能就这么不管。
+    // 全部退回「交回老师」（进「判 N 份」），让老师一份份定分写回去，不会有卷停在 0 分上没人管。
+    const o = (currentView && currentView.offline) || {};
+    const back = (Number(o.wait) || 0) + (Number(o.sent) || 0) + (Number(o.graded) || 0);
+    if (back > 0) {
+      // 先把子代理已经判好的写回网站（别浪费它的活），剩下的再退回老师
+      let done = 0;
+      try { const st = await offlineRescoreBatch(999); done = st.done || 0; } catch (e) {}
+      try { await window.api.offlineReset(); } catch (e) {}
+      await refreshSession();
+      toast(`离线并行批改已关：先把已判好的 ${done} 份回评写回了网站，剩下 ${Math.max(0, back - done)} 份退回「判 N 份」，定完分就写回网站`, true);
+    } else {
+      toast('离线并行批改已关，恢复「判一份交一份」');
+    }
+  };
+  ['offlineLanes', 'offlineBatch', 'recheckLanes'].forEach(id => {
+    if (!$(id)) return;
+    $(id).onchange = async () => {
+      try { await window.api.writeConfig(collectConfig()); } catch (e) {}
+      toast('已保存，下一批生效');
+    };
+  });
+  if ($('btnOfflineAgents')) $('btnOfflineAgents').onclick = startOfflineAgents;
+  if ($('offlineAgentsClose')) $('offlineAgentsClose').onclick = closeOfflineAgents;
+  if ($('offlineAgentsView')) $('offlineAgentsView').addEventListener('click', e => {
+    if (e.target === $('offlineAgentsView')) closeOfflineAgents();
+  });
+  if ($('offlineLaneList')) $('offlineLaneList').addEventListener('click', async e => {
+    const b = e.target.closest('[data-copy-lane]');
+    if (!b) return;
+    const lane = Number(b.dataset.copyLane) || 1;
+    const kind = (e.currentTarget.dataset.kind) || lanePanelKind;
+    const w = kind === 'recheck'
+      ? await window.api.recheckInstruction({ lane })
+      : await window.api.offlineInstruction({ lane });
+    const label = kind === 'recheck' ? '复核' : '批改';
+    if (w && w.copied) {
+      if (kind === 'recheck') {
+        // 复核只有一条总控指令：会话内并行派生各路，不再一路一个对话
+        toast(w.launched
+          ? '复核总控指令已复制，WorkBuddy 已打开：粘到当前会话发送，不用开新对话'
+          : '复核总控指令已在剪贴板：粘到当前会话发送，不用开新对话');
+      } else {
+        toast(w.launched
+          ? `第 ${lane} 路${label}指令已复制，WorkBuddy 已打开：新建一个会话粘上发送`
+          : `第 ${lane} 路${label}指令已在剪贴板：打开 WorkBuddy 新建会话粘上发送`);
+      }
+    } else {
+      toast((w && w.error) || '复制指令失败', true);
+    }
+    await refreshOfflineLanes();
+  });
+  // 待办一屏：点数字直接跳去处理
+  if ($('todoBar')) $('todoBar').addEventListener('click', e => {
+    const pill = e.target.closest('[data-todo]');
+    if (!pill) return;
+    const kind = pill.dataset.todo;
+    if (kind === 'review') openReview();
+    else if (kind === 'classify') openClassifyView();
+    else if (kind === 'judge') openUndecidedReview();
+    // 老师 2026-12-03 21:00：changed（看改分）/sync（同步）入口已删，忽略
+    else if (kind === 'recheck') mainAction();
+  });
+  // AI 改分清单：点卡片放大看，点背景/再点一次收回
+  if ($('classifyGrid')) $('classifyGrid').addEventListener('click', e => {
+    const b = e.target.closest('.classify-pick');
+    if (!b) return;
+    const sec = ((classifyData && classifyData.sections) || []).find(x => String(x.k) === String(b.dataset.sk));
+    const g = sec && (sec.groups || [])[Number(b.dataset.g)];
+    if (!g) return;
+    closeClassifyView();
+    // 抽这一组的代表卷看：改分 + 写意见后，同类的卷按这句话复核（不同类的不参与）
+    openReview(g.sampleNo, false, (g.nos && g.nos.length ? g.nos : [g.sampleNo]), true, { k: sec.k, name: sec.name, label: sec.hint || '' });
+  });
+  if ($('classifyClose')) $('classifyClose').onclick = closeClassifyView;
+  if ($('changedGrid')) $('changedGrid').addEventListener('click', async e => {
+    const un = e.target.closest('.changed-undo');
+    if (un) {
+      e.stopPropagation();
+      await undoRejectedScore(un.dataset.undo, un);
+      return;
+    }
+    const rej = e.target.closest('.changed-reject');
+    if (rej) {
+      e.stopPropagation();
+      await rejectChangedScore(rej.dataset.reject, rej);
+      return;
+    }
+    const card = e.target.closest('.changed-card');
+    if (card) zoomChangedCard(card);
+  });
+  // 「待看改分 / 已退回（可撤回）」两个页签
+  if ($('changedTabs')) $('changedTabs').addEventListener('click', e => {
+    const b = e.target.closest('[data-mode]');
+    if (!b) return;
+    changedMode = b.dataset.mode === 'rejected' ? 'rejected' : 'changed';
+    unzoomChangedCard();
+    renderChangedList();
+  });
+  if ($('changedClose')) $('changedClose').onclick = closeChangedView;
+  if ($('changedDone')) $('changedDone').onclick = closeChangedView;
+  if ($('changedView')) $('changedView').addEventListener('click', e => {
+    if (e.target === $('changedView')) closeChangedView();
+  });
+  // 「⋯」菜单：点里面的任何一项、点外部、按 Esc 都收起（避免挡住下面的内容）
+  if ($('moreMenu')) {
+    const mm = $('moreMenu');
+    mm.querySelectorAll('.more-list .btn').forEach(b => b.addEventListener('click', () => { mm.open = false; }));
+    document.addEventListener('click', e => {
+      if (mm.open && !mm.contains(e.target)) mm.open = false;
+    });
+    document.addEventListener('keydown', e => { if (e.key === 'Escape' && mm.open) mm.open = false; });
+  }
+  if ($('clearAnnotations')) $('clearAnnotations').onclick = () => {
+    if (reviewReadOnly) { toast('本任务已归档，不能改标注', true); return; }
+    draftAnnotations = []; renderAnnotations(draftAnnotations); toast('已清除当前原卷标注');
+  };
+  setupAnnotationDrawing();
+  $('reviewPrev').onclick = () => reviewGo(-1);
+  $('reviewNext').onclick = () => reviewGo(1);
+  if ($('reviewJumpBtn')) $('reviewJumpBtn').onclick = reviewJump;
+  if ($('reviewJumpInput')) $('reviewJumpInput').onkeydown = e => {
+    if (e.key === 'Enter') { e.preventDefault(); reviewJump(); }
+  };
+  if ($('reviewCaseListItems')) $('reviewCaseListItems').addEventListener('click', e => {
+    const chip = e.target.closest('[data-case-no]');
+    if (!chip) return;
+    const idx = reviewItems.findIndex(it => String(it.no) === String(chip.dataset.caseNo));
+    if (idx < 0) return;
+    reviewIndex = idx;
+    renderReviewItem();
+  });
+  if ($('btnGenHardOpinion')) $('btnGenHardOpinion').onclick = () => {
+    const it = reviewCurrent();
+    if (it) generateHardOpinion(it.no);
+  };
+  $('reviewExit').onclick = closeReview;
+  // 核对页三个按钮都是「点下去要等一会儿」的：改分走网站回评（定位记录 + 提交约 3~5 秒），
+  // 找同类卷要跑一遍相似度。以前点完没有任何变化，老师以为没点上就一直点，
+  // 现在统一给「提交中…」的忙态，跑完再恢复。
+  bindBusy('reviewOk', () => reviewDecide('confirm'), '提交中…');
+  bindBusy('reviewScoreOk', () => reviewDecide('correct'), '提交中…');
+  bindBusy('btnFindSimilar', () => openSimilar(reviewCurrent() && reviewCurrent().no), '查找中…');
+  if ($('reviewCommentLog')) {
+    $('reviewCommentLog').onclick = e => {
+      if (reviewReadOnly) { toast('本任务已归档，不能撤销或修改意见', true); return; }
+      const b = e.target && e.target.closest ? e.target.closest('[data-undo]') : null;
+      if (b) { undoReviewDecision(b.dataset.undo, b); return; }
+      const fb = e.target && e.target.closest ? e.target.closest('[data-fbundo]') : null;
+      if (fb) { undoFeedbackOpinion(fb.dataset.fbundo, fb); return; }
+      const ed = e.target && e.target.closest ? e.target.closest('[data-fbedit]') : null;
+      if (ed) {
+        const no = ed.dataset.fbedit;
+        const row = ed.closest('.rl-item');
+        const host = row && row.querySelector('.rl-text');
+        const rec = ((currentSession && currentSession.records) || []).find(r => String(r.no) === String(no));
+        const cur = (rec && (rec.feedbackComment || rec.teacherComment)) || (host ? host.textContent : '');
+        openOpinionEditor(host, no, cur, async () => {
+          await refreshSession();
+          // 以会话里的记录为准重绘（闸门 item 是发闸门那刻的快照，可能没有新意见）
+          const rec2 = ((currentSession && currentSession.records) || []).find(r => String(r.no) === String(no));
+          const it = rec2 || reviewItems.find(i => String(i.no) === String(no)) || reviewCurrent();
+          renderCommentLog(it, reviewCurrent());
+          renderReviewItem();
+        });
+      }
+    };
+  }
+  $('batchClose').onclick = closeBatchView;
+  $('batchDone').onclick = markAllViewed;
+  $('batchView').onclick = e => { if (e.target === $('batchView')) closeBatchView(); };
+  $('btnExport').onclick = exportCsv;
+  if ($('btnStuckReport')) $('btnStuckReport').onclick = () => {
+    if (lastStuckReport) window.api.revealPath(lastStuckReport);
+    else toast('还没有生成过排查报告', true);
+  };
+
+  // 卡住卡片上的三个动作：跳过去 / 复制「修复」/ 看报告
+  if ($('stuckJump')) $('stuckJump').onclick = async () => {
+    const r = await window.api.openWorkbuddy();
+    if (!r || !r.ok) { toast((r && r.error) || '没找到 WorkBuddy，手动打开后粘贴也行', true); return; }
+    toast('已切到 WorkBuddy：点那个改卷会话，回一句「修复」');
+  };
+  if ($('stuckFix')) $('stuckFix').onclick = async () => {
+    const r = await window.api.copyText('修复');
+    if (r && r.ok) toast('已复制「修复」，粘到那个会话里回车就行');
+    else toast('复制失败，直接打「修复」两个字也一样', true);
+  };
+  if ($('stuckReport')) $('stuckReport').onclick = () => {
+    if (lastStuckReport) window.api.revealPath(lastStuckReport);
+    else toast('还没有生成过排查报告', true);
+  };
+
+  $('profSubject').oninput = updateProfileInfo;
+  $('profTeacher').oninput = updateProfileInfo;
+
+  $('assignmentConfirm').onchange = async () => {
+    cfg = collectConfig();
+    await window.api.writeConfig(cfg);
+  };
+
+  $('checkBody').addEventListener('click', async e => {
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    const no = el.dataset.no;
+    const act = el.dataset.act;
+    if (act === 'view') {
+      openLightbox({ no, image: el.src, paperTitle: el.dataset.title || '' });
+      if (!viewedItems.has(no)) {
+        viewedItems.add(no);
+        const row = el.closest('tr');
+        if (row) {
+          const td = row.children[1];
+          if (td && !td.querySelector('.paper-seen')) {
+            const seen = document.createElement('div');
+            seen.className = 'paper-seen';
+            seen.textContent = '已看原卷';
+            td.appendChild(seen);
+          }
+        }
+      }
+      return;
+    }
+    if (act === 'review') {
+      // F129（2026-12-07 23:17）：尾卷期 auditPool 里的卷点「核对这份」必须走 onlyNos 模式——
+      // 直接用 openReview(no) 会命中 tail 闸门的 openTailReviewInPlace（2296），把抽检卷当尾卷放行。
+      // onlyNos 模式（reviewOnlyMode）按卷号从 records 重建、只落本地+批改意见，确认后 allReviewed 自动销卷。
+      const pool = ((currentView && currentView.auditPool) || []).map(String);
+      if (pool.includes(String(no))) {
+        // 传整个 pool：老师在核对页内连续看 35 份、内部自动下一份；确认后 allReviewed 自动从 auditPool 销卷
+        const startIdx = pool.indexOf(String(no));
+        const ordered = pool.slice(startIdx).concat(pool.slice(0, startIdx));
+        openReview(null, false, ordered);
+      } else openReview(no);
+    }
+  });
+
+  // 历史答卷表的原卷也用同一个大图查看器；这里只读，不加「已看原卷」状态。
+  if ($('recordBody')) $('recordBody').addEventListener('click', e => {
+    const el = e.target.closest('img[data-act="view"]');
+    if (!el || !el.closest('#recordTable')) return;
+    openLightbox({ no: el.dataset.no || '', image: el.src, paperTitle: el.dataset.title || '' });
+  });
+
+  // 答卷列表一页十份：翻页只重画当前页，不重新读整份会话。
+  const flipRecordPage = delta => {
+    const pages = Math.max(1, Math.ceil(recordRowsSource.length / RECORD_PAGE_SIZE));
+    const next = Math.min(pages, Math.max(1, recordPage + delta));
+    if (next === recordPage) return;
+    renderRecordRows(recordRowsSource, next);
+    // 上一页停在列表底部时，翻页后要回到表头，不然看不到新的一页从哪份开始。
+    // 不用 requestAnimationFrame：窗口隐藏时 rAF 不触发，服务端控制窗口里会失效。
+    try { $('recordTable')?.scrollIntoView({ block: 'start', behavior: 'auto' }); } catch (e) {}
+  };
+  if ($('recordPrev')) $('recordPrev').onclick = () => flipRecordPage(-1);
+  if ($('recordNext')) $('recordNext').onclick = () => flipRecordPage(1);
+
+  if ($('reviewPendingBody')) $('reviewPendingBody').addEventListener('click', async e => {
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    const no = el.dataset.no;
+    const act = el.dataset.act;
+    if (act === 'review-view') {
+      const rec = ((currentSession && currentSession.records) || []).find(r => r.no === no) || {};
+      openLightbox({ no, image: rec.image || '', paperTitle: rec.paperTitle || '' });
+      return;
+    }
+    if (act === 'review-submit') await submitReviewScore(no);
+    if (act === 'hard-opinion') await generateHardOpinion(no);
+  });
+
+  // 同类卷：整页视图，和核对页同一套布局（左原卷 / 右候选与批量操作）
+  if ($('simExit')) $('simExit').onclick = closeSimilar;
+  // 改种子卷这条意见：改完按新说法重算同类卷，判例也跟着换
+  if ($('simEditOpinion')) $('simEditOpinion').onclick = () => {
+    const seed = (similarData && similarData.seed) || {};
+    if (!seed.no) { toast('还没有种子卷', true); return; }
+    const host = $('simSeedText');
+    const box = $('simSeedEdit');
+    if (!host || !box) return;
+    if (box.dataset.editing === '1') return;
+    box.dataset.editing = '1';
+    box.hidden = false;
+    box.innerHTML = '';
+    const done = () => { delete box.dataset.editing; box.hidden = true; box.innerHTML = ''; };
+    // 同一条意见通常已经写在好几份卷上：允许一次改到这一批，省得逐份改
+    const others = (similarData && similarData.sameOpNos) || [];
+    box.appendChild(buildOpinionEditor(seed.no, seed.opinion || '', async () => {
+      done();
+      await refreshSession();
+      await openSimilar(seed.no);
+    }, done, others.length ? { label: `连同同类 ${others.length} 份一起改`, nos: others } : null));
+  };
+  if ($('simUseChecked')) $('simUseChecked').onclick = () => {
+    const first = Array.from(similarSelected)[0];
+    if (!first) { toast('先勾选一份卷，再用它当种子', true); return; }
+    openSimilar(first);
+  };
+  if ($('simList')) {
+    $('simList').addEventListener('click', e => {
+      const cb = e.target && e.target.closest ? e.target.closest('.sim-pick') : null;
+      if (cb) {
+        if (cb.checked) similarSelected.add(cb.dataset.no); else similarSelected.delete(cb.dataset.no);
+        updateSimilarCount();
+        return;
+      }
+      const row = e.target && e.target.closest ? e.target.closest('[data-view-no]') : null;
+      if (row) renderSimPreview(row.dataset.viewNo);   // 点行只看原卷，不勾选、不改分
+    });
+  }
+  if ($('simAll')) $('simAll').onchange = () => {
+    const on = !!$('simAll').checked;
+    // 全选只作用于当前档位里看得到的卷，避免误选到没显示的
+    simVisibleNos.forEach(no => { if (on) similarSelected.add(no); else similarSelected.delete(no); });
+    Array.from(document.querySelectorAll('#simList .sim-pick')).forEach(cb => { cb.checked = on; });
+    updateSimilarCount();
+  };
+  if ($('simChips')) $('simChips').onclick = e => {
+    const rc = e.target && e.target.closest ? e.target.closest('[data-rc]') : null;
+    if (rc) {
+      const key = rc.dataset.rc || '';
+      simRecheckFilter = simRecheckFilter === key ? '' : key;   // 再点一下取消筛选
+      simExpanded = false;
+      renderSimilar();
+      return;
+    }
+    const chip = e.target && e.target.closest ? e.target.closest('[data-band]') : null;
+    if (!chip) return;
+    simBand = chip.dataset.band || 'all';
+    simExpanded = false;
+    renderSimilar();
+  };
+  if ($('simAiRecheck')) $('simAiRecheck').onclick = runAiRecheck;
+  if ($('simAiStop')) $('simAiStop').onclick = stopAiRecheck;
+  if ($('simPrev')) $('simPrev').onclick = () => simStep(-1);
+  if ($('simNext')) $('simNext').onclick = () => simStep(1);
+  if ($('simRelearn')) $('simRelearn').onclick = runRelearnRecheck;
+  // 同步前先逐份看：一键筛出「AI 改过分」的，并且直接把第一份原卷摆出来
+  if ($('simViewChanged')) $('simViewChanged').onclick = () => {
+    if (simRecheckFilter !== 'changed') {
+      simRecheckFilter = 'changed';
+      simExpanded = false;
+      renderSimilar();
+      if (!(simVisibleNos || []).length) {     // 被档位挡住了就放宽到全部档
+        simBand = 'all';
+        renderSimilar();
+      }
+    }
+    const first = (simVisibleNos || [])[0];
+    if (first) renderSimPreview(first);
+    const listEl = $('simList');
+    if (listEl && listEl.scrollIntoView) listEl.scrollIntoView({ block: 'nearest' });
+  };
+  if ($('simSyncSite')) $('simSyncSite').onclick = syncRecheckToSite;
+  if ($('simSpawnAgent')) $('simSpawnAgent').onclick = async () => {
+    const btn = $('simSpawnAgent');
+    if (btn) btn.disabled = true;
+    try {
+      const r = await window.api.recheckInstruction();
+      if (!r || !r.copied) { toast((r && r.error) || '复制复核指令失败', true); return; }
+      toast(r.launched
+        ? '复核总控指令已复制，WorkBuddy 已打开；粘到当前会话发送，它会一条消息并行起各路复核子代理'
+        : ((r.error || '') + '（指令已在剪贴板）'), !r.launched);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+  if ($('simMore')) $('simMore').onclick = () => { simExpanded = !simExpanded; renderSimilar(); };
+  if ($('simGroups')) $('simGroups').onclick = e => {
+    const g = e.target && e.target.closest ? e.target.closest('[data-g]') : null;
+    if (!g) return;
+    const grp = ((similarData && similarData.groups) || [])[Number(g.dataset.g)];
+    if (!grp || !grp.ownNos || !grp.ownNos.length) return;
+    // 用这一类里第一条卷当种子重新找，右侧就是这一类的候选清单
+    openSimilar(grp.ownNos[0]);
+  };
+  if ($('simMark')) $('simMark').onclick = markSimilarFeedbacks;
+  if ($('simApply')) $('simApply').onclick = applySimilarScore;
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && document.querySelector('#view-similar.active')) closeSimilar();
+  });
+
+  $('lightboxClose').onclick = closeLightbox;
+  $('lightbox').onclick = e => { if (e.target === $('lightbox')) closeLightbox(); };
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    if ($('siteExceptionView') && !$('siteExceptionView').hidden) { $('siteExceptionView').hidden = true; return; }
+    if ($('auditLevelView') && !$('auditLevelView').hidden) { closeAuditLevel(); return; }
+    if ($('classifyView') && !$('classifyView').hidden) { closeClassifyView(); return; }
+    // 放大态先收回，再关清单一层，别一下把整个清单关掉
+    if (changedZoomNo) { unzoomChangedCard(); return; }
+    if ($('changedView') && !$('changedView').hidden) { closeChangedView(); return; }
+    if ($('view-review').classList.contains('active')) closeReview();
+    else if (!$('batchView').hidden) closeBatchView();
+    else if (!$('lightbox').hidden) closeLightbox();
+  });
+}
+
+async function init() {
+  if (!window.api) { toast('运行环境异常：预加载接口不可用', true); return; }
+  cfg = await window.api.readConfig();
+  fillConfigForm();
+  fillWorkspaceForm();
+  try {
+    const cred = await window.api.loadCredential(cfg.siteUrl);
+    if (cred.ok) {
+      if ($('wsAccount')) $('wsAccount').value = cred.account;
+      if ($('wsCredState')) $('wsCredState').textContent = '已带出本机保存的账号密码；如需更换直接改，登录时自动记住';
+      if ($('wsCredBox')) $('wsCredBox').open = false;
+    }
+  } catch (e) {}
+  switchAiMode();
+  if (window.api.onFeedbackRecheckReady) {
+    window.api.onFeedbackRecheckReady(async (p) => {
+      await refreshSession();
+      toast(`收到教师新批改意见，已标出 ${(p && p.count) || 0} 份待按新意见复核`);
+    });
+  }
+  // 主进程每 30 秒自检一次，卡单时直接给出结论，不用再人工排查
+  if (window.api.onStuckReport) {
+    window.api.onStuckReport(p => {
+      // 离线 8 路模式不走单路通道，这条判据在这里没有意义：
+      // 只要此刻是离线批改，就直接把卡收掉（老师截图里那张关不掉的提醒就是它）。
+      if (offlineOn()) { hideStuckCard(); return; }
+      // 结果已经本地落盘、只是没接住：不弹卡也不弹 toast，主按钮会接上。
+      if (p && p.action === 'continue') { hideStuckCard(); return; }
+      const verdict = (p && p.verdict) || '卡住了';
+      const name = String((p && p.file) || '').split(/[\\/]/).pop();
+      lastStuckReport = (p && p.file) || '';
+      if ($('btnStuckReport') && lastStuckReport) $('btnStuckReport').hidden = false;
+      renderStuckCard(p || {}, true);
+      // 不自动弹资源管理器（会抢焦点），只把结论摆出来
+      toast(`卡住了：${verdict}`, true);
+    });
+  }
+  if (window.api.onStuckHint) {
+    window.api.onStuckHint(p => { if (offlineOn()) { hideStuckCard(); return; } renderStuckCard(p || {}, false); });
+  }
+  if (window.api.onStuckRecovered) {
+    window.api.onStuckRecovered(() => hideStuckCard());
+  }
+  // 页面重载/切视图后要把「还卡着」的状态找回来，不能只靠一次推送
+  try {
+    const st = await window.api.stuckState();
+    if (!offlineOn() && st && st.ok && st.active) renderStuckCard(st, Number(st.taskAgeSec || 0) >= 300);
+  } catch (e) {}
+  // 版本号：老师报故障时先看这个（对外只报 1.x.y）
+  try {
+    const v = await window.api.appVersion();
+    if (v && $('verChip')) {
+      $('verChip').textContent = 'v' + (v.version || '?');
+      $('verChip').onclick = async () => {
+        const r = await window.api.copyText(`AI阅卷工作台 v${v.version || '?'}（build ${v.build || '-'}）`);
+        toast(r && r.ok ? '版本号已复制' : '复制失败', !(r && r.ok));
+      };
+    }
+  } catch (e) {}
+  bindAll();
+  setWizardStep(1);
+  showWorkspaceStep(1);
+  await loadWorkbuddyModels(true);
+  await loadSiteHistory();
+  await loadProfiles();
+  await refreshSession();
+  // F144：软件重启后自动恢复 API 批改——flag 在、会话匹配、任务未完成就续跑。
+  // 不重复判卷：内置 worker 的 api-judge-pending 只取仍为 SENT 的卷，已 rescored 的不会被再取。
+  try {
+    const run = await window.api.apiRunState();
+    if (run && run.ok && run.active && run.match
+        && cfg.aiMode && cfg.aiMode !== 'wbproxy' && run.aiMode === cfg.aiMode
+        && currentSession && currentView && !currentView.archived && currentView.phase !== 'done') {
+      // 恢复函数定义在 bindAll 内部（能访问 worker/控制条），通过挂载的回调调用，
+      // 避免在这里直接引用局部函数触发 ReferenceError（12-06 踩过的被 catch 吞坑）。
+      if (typeof window.__apiResumeFn === 'function') {
+        // F146：先把已判卷的 annotations 回填到红框路文件（API 模式没有红框子代理），
+        // 否则之前判的卷在核对页一直没框。
+        try { const bf = await window.api.apiAnnotateBackfill(); if (bf && bf.added) console.log('红框回填', bf.added, '份'); } catch (e) {}
+        await window.__apiResumeFn();
+        toast('检测到上次未完成的 API 批改，已自动恢复（接着判，不重复判已完成的卷）', false, 8000);
+      }
+    } else if (run && run.ok && run.active && !run.match) {
+      await window.api.apiRunClear();   // 旧 flag 配了新会话，清掉避免下次误恢复
+    }
+  } catch (e) {}
+  // F308（老师重启后「收集过卷卡住不动」）：收集期(collect)进度在会话里保住了(offlinePhase=collect)，
+  // 但重启后 running=false、没有WB信号(onWbStartRequested)可触发——收集期本来就不需WB，
+  // 所以永远没人重启过卷循环。这里在启动时恢复：会话在 collect 期 + 未到留尾点 + 非归档 → 自动续过卷。
+  // 判据复用 nextAction 的 reached：siteDone或passed >= total-keepTail 就不续（收集已完成等派8路）。
+  try {
+    if (currentSession && currentView && collectFirstOn() && !currentView.archived && currentView.phase !== 'done' && !running) {
+      // F309：cap/siteDone 都扣外部卷基线，与收集期其它判据一致
+      const extBase = Math.max(0, Number((cfg && cfg.siteExternalRead) || 0));
+      const cap = Math.max(0, (Number(currentView.total) || 0) - offlineKeepTail() - extBase);
+      const reached = cap > 0 && ((Math.max(0, (Number(currentView.siteDone) || 0) - extBase)) >= cap || (Number(currentView.passed) || 0) >= cap);
+      if (!reached) {
+        // F311（老师截图「重启又被接管了」：网站窗口弹出停在登录首页）——重启续过卷必须静默：
+        // siteHardSilent=false 时 openGradingSite/ensureSiteOpen 会把受控窗口露出来、看着像又被接管。
+        siteHardSilent = true;
+        siteAwaitTeacherStart = false;
+        siteRecovering = false;
+        try { await window.api.siteSetSilent(true); } catch (e) {}
+        if (cfg.siteUrl) { try { await window.api.openGradingSite(cfg.siteUrl); } catch (e) {} }
+        try { await window.api.siteHideWindow(); } catch (e) {}
+        switchView('dashboard');
+        toast('检测到未完成的收集任务，正在后台静默续过卷…', false, 5000);
+        runGradingLoop();
+      }
+    }
+  } catch (e) {}
+  renderWorkspace();
+  updateAiState();
+  // 测试版不弹「继续上次 / 新建任务」选择层：测试时会被误点，直接把当前会话放回工作台。
+  appIsTest = false;
+  try { const lp = await window.api.getLiveProgress(); appIsTest = !!(lp && lp.isTest); } catch (e) {}
+  if (appIsTest) {
+    if ($('startPicker')) $('startPicker').hidden = true;
+    if (currentSession && currentView && !currentView.archived && currentView.phase !== 'done') switchView('dashboard');
+    else switchView('workspace');
+  } else {
+    await maybeAskStartTask();
+  }
+  // 测试版启动后每 1.5 秒只读刷新一次正式版进度；正式版不启动轮询
+  if (await refreshLiveSync()) setInterval(refreshLiveSync, 1500);
+  // 批改/复核真的在跑时每 20 秒报一次「还在跑」。主进程靠这个判断卡单：
+  // 只是切页/刷数字不算在批，否则盘上残留的旧 task.json 会被误报成「卡住了」。
+  setInterval(() => {
+    if (running || recheckRunning) reportLiveProgress();
+  }, 20000);
+  // 预计完成时间每 3 秒跟着跑一次：判分速度/在线路数一变，剩余时间立刻跟着变，
+  // 不用等下一次 session 刷新（那个由软件动作驱动，子代理纯判分时可能好一会儿不动）。
+  setInterval(() => {
+    if (!document.hidden && (offlineOn() || running)) refreshEta();
+  }, 3000);
+  // 掉线保护必须独立于主循环：主循环一旦 deadLong break，refreshStats 就不再跑，
+  // 1000 份演练里就出现过「评分会话停 10 分钟、8 路全停、按钮还写继续批改」。
+  setInterval(async () => {
+    if (document.hidden || !offlineOn() || running) return;
+    try { await checkGradeSessionDown(true); updateStartButton(); } catch (e) {}
+  }, 10000);
+  // F250：删掉 F238 启动巡检的"判完自动建二评批次"——已被 F247 表单口径取代：
+  // 二评批次必须由「表单满（三要素齐）」后建，表单就是二评内容。巡检绕过表单自动建批次
+  // 会建出不含补全卷的残缺批次、破坏语义。老师点主按钮建表单时才建批次。
+  // 判完后的入口由 nextAction 的 doneAll→reconcile 保证（按钮一直显示，不依赖巡检）。
+}
+
+// 启动时先让老师选：继续上次 / 新建任务
+// 没有会话但有残留配置时也要弹，否则老师没入口新建、只能看到旧数据
+async function maybeAskStartTask() {
+  const s = currentSession;
+  const v = currentView;
+  // 没有「进行中的任务」（没会话 / 已归档 / 已完成）就直接落到新建页；
+  // 归档任务仍可从「历史记录」进去只读查看，不再当它是当前任务。
+  if (!s || !v || v.archived || v.phase === 'done') {
+    if ($('startPicker')) $('startPicker').hidden = true;
+    switchView('workspace');
+    setWizardStep(1);
+    showWorkspaceStep(1);
+    return;
+  }
+  // 有未完成任务就先落到工作台；选择层只是确认，关掉后也在工作台，不再停在第 1 步
+  if (s && v) switchView('dashboard');
+  if (!s || !v) {
+    // 无会话：直接弹选择层，隐藏「继续上次」按钮，只留「新建」
+    const cont = $('btnContinueTask');
+    if (cont) cont.hidden = true;
+    if ($('startTaskInfo')) $('startTaskInfo').textContent = '还没有进行中的任务，请新建改卷任务';
+    if ($('startPicker')) $('startPicker').hidden = false;
+    return;
+  }
+  const cont = $('btnContinueTask');
+  if (cont) cont.hidden = false;
+  const info = $('startTaskInfo');
+  if (info) {
+    info.textContent = [sessionTaskLabel(s), v.phaseLabel || v.phase, sessionCountText(v)]
+      .filter(Boolean).join(' · ');
+  }
+  if ($('startPicker')) $('startPicker').hidden = false;
+}
+
+async function chooseContinueTask() {
+  if ($('startPicker')) $('startPicker').hidden = true;
+  if (currentView && (currentView.archived || currentView.phase === 'done')) {
+    switchView('workspace');
+    toast('这条任务已结束，请新建任务；旧记录可在「历史记录」里看', true);
+    return;
+  }
+  switchView('dashboard');
+  await refreshSession();
+  // 每次改卷单独存：继续上次时载入该任务自己的配置和材料，不串到全局残留数据
+  if (currentSession && currentSession.config) {
+    // 继续上次任务时载入该会话自己的配置；normalizeCfg 是旧代码遗留的未定义函数
+    cfg = { ...cfg, ...(currentSession.config || {}) };
+    materials = normalizeMaterials(cfg.materials);
+    assignment = Array.isArray(cfg.assignment) ? cfg.assignment : [];
+    wsLoggedIn = true;
+    wsInfoConfirmed = true;
+    fillWorkspaceForm();
+    renderWorkspace();
+  }
+  toast('已继续上次任务，正在后台自动登录并读取');
+  // 继续任务：自动登录、自动读取、不弹确认框，接管后由 finishWorkspaceLogin 直接启动 WorkBuddy 循环
+  if (!currentView || currentView.phase !== 'done') await workspaceOpenSite('continue');
+}
+
+async function chooseFreshTask() {
+  if ($('startPicker')) $('startPicker').hidden = true;
+  if ($('btnNewTask')) await $('btnNewTask').onclick();
+}
+
+// 老师只想进工作台核卷/看看，不想立刻触发「继续上次任务」的自动登录与接管：点右上角 × 走这里。
+async function chooseCloseStartPicker() {
+  if ($('startPicker')) $('startPicker').hidden = true;
+  if (currentSession && currentView && !currentView.archived && currentView.phase !== 'done') {
+    switchView('dashboard');
+    await refreshSession();
+  } else {
+    switchView('workspace');
+  }
+}
+
+// ---------- 复核结果看门狗 ----------
+// 批次建好、子代理还在判的时候，软件必须一直等着收结果。
+// 只靠 recheckRecords 里那个循环不够：软件重启、或循环提前收摊，判完的结果就没人收，
+// 老师看到的就是「它明明在判，软件却不动了」。这里做一层兜底：只要批次还在、结果没齐，就接着收。
+let recheckWatchTimer = null;
+const recheckApplied = new Set();
+
+async function applyOneRecheckItem(it) {
+  if (!it || !it.no || recheckApplied.has(String(it.no))) return false;
+  const out = it.decidable === false
+    ? { state: 'undecided', doubt: it.doubt || it.why || 'AI 判断不了', why: it.why }
+    : (it.score == null
+      ? { state: 'undecided', doubt: 'AI 说能判但没给分', why: it.why }
+      : { state: 'changed', score: Number(it.score), why: it.why, doubt: '' });
+  const wr = await window.api.sessionRecheckApply({
+    no: it.no, ...out, point: it.point || null,
+    annotations: it.annotations || null,
+    // 批次里带 fixedScore 的 = 分数老师已定，只重画红框，绝不动分
+    boxOnly: it.fixedScore != null,
+    // 二评批次的结果必须带 second，否则 changed/undecided 会直接改分、绕过三评。
+    // 兜底监听和 recheckRecords 里的主循环走同一套判定。
+    second: !!it.second
+  });
+  if (wr && wr.ok) { recheckApplied.add(String(it.no)); return true; }
+  return false;
+}
+
+function watchRecheckResults(label) {
+  if (recheckWatchTimer) return;
+  // 老师 2026-12-02 12:49：poll 偶发失败（!ok）不能永久停 timer——
+  // 之前一次临时错误就 clearInterval，结果子代理判完了没人收、要老师重新点。改成连续失败才放弃。
+  let failStreak = 0;
+  recheckWatchTimer = setInterval(async () => {
+    try {
+      const r = await window.api.recheckBatchPoll();
+      if (!r || !r.ok) {
+        failStreak++;
+        if (failStreak >= 10) { clearInterval(recheckWatchTimer); recheckWatchTimer = null; }
+        return;
+      }
+      failStreak = 0;
+      const items = r.items || [];
+      let n = 0;
+      for (const it of items) { if (await applyOneRecheckItem(it)) n++; }
+      if (n) { await refreshSession(); await refreshStats(true); }
+      if (r.total && items.length >= r.total) {
+        clearInterval(recheckWatchTimer); recheckWatchTimer = null;
+        await refreshSession();
+        setSimRecheckTip(`这一批 ${r.total} 份已判完，结果都收进来了`);
+      }
+    } catch (e) {}
+  }, 3000);
+  setSimRecheckTip(label || '批次已建好，等复核子代理判完，结果会自动收进来（不用再点）');
+}
+
+// 启动 / 刷新时：有没判完的批次就自动接着收，不用老师再点一次
+async function resumeRecheckIfPending() {
+  // 老师 12:49：去掉 recheckRunning 拦截——它只表示"老师在复核流程里"，
+  // 但 watch timer 可能已被清，结果没人收。有批次就该接上收结果。
+  if (recheckWatchTimer) return;
+  try {
+    const r = await window.api.recheckBatchPoll();
+    if (!r || !r.ok || !r.total) return;
+    const done = (r.items || []).length;
+    if (done >= r.total) return;
+    // 半小时前的批次当废弃，不去接它
+    const age = Date.now() - Number(r.createdAt || 0);
+    if (!Number.isFinite(age) || age > 30 * 60 * 1000) return;
+    watchRecheckResults(`这批 ${r.total} 份还在判（已出 ${done} 条），软件会一直等并自动收结果`);
+  } catch (e) {}
+}
+
+// 按需补图：session.json 已不再带 base64，列表里标 lazy-image 的缩略图进视口时再取。
+function setupLazyImages() {
+  const imgs = Array.from(document.querySelectorAll('img.lazy-image[data-no]'));
+  if (!imgs.length) return;
+  const io = new IntersectionObserver(entries => {
+    for (const en of entries) {
+      if (!en.isIntersecting) continue;
+      const im = en.target;
+      io.unobserve(im);
+      const rec = (currentSession && currentSession.records || []).find(r => String(r.no) === im.dataset.no);
+      if (rec) fillImageElement(im, rec);
+    }
+  }, { root: null, rootMargin: '120px' });
+  imgs.forEach(im => io.observe(im));
+}
+
+const origRenderPendingReviews = renderPendingReviews;
+renderPendingReviews = function () {
+  origRenderPendingReviews.apply(this, arguments);
+  setTimeout(setupLazyImages, 0);
+};
+
+init();
+setTimeout(() => { resumeRecheckIfPending(); }, 2500);
+// 老师 2026-12-02 12:49：定时兜底——有复核批次在判、但没有任何收结果 timer 时自动接上。
+// 防止 watch timer 被清/流程提前结束后，子代理判完了结果没人收。
+// recheckRunning 时也要收：那个标志只是"老师在复核流程里"，不代表有人在收结果。
+setInterval(() => { if (!recheckWatchTimer) resumeRecheckIfPending(); }, 30000);
+
+// 老师 2026-12-03 23:57：advisor 没被派的问题——主控结束回合后，wake 文件叫不醒它。
+// 开跑后每 30 秒检测：批改已开始但 offline/advisor/ 不存在 → 说明主控漏派了 advisor，
+// 写醒目的 flag + toast 提醒老师（让老师发一条消息给主控让它补派）。只提醒一次，不刷屏。
+let advisorWarned = false;
+setInterval(async () => {
+  if (advisorWarned || !running || !currentSession) return;
+  // F147：API 模式全程不需要 WB 主控/哨兵（内置 worker 自己 tick、不会静默停跳）——
+  // 不弹「派 advisor」的 WB 话术，也不算漏派。
+  if (apiModeNow()) { advisorWarned = true; return; }
+  try {
+    const st = await window.api.advisorState().catch(() => null);
+    if (st && st.exists) { advisorWarned = true; return; }   // 已派，停提醒
+    const started = gradingRunStartedAt && (Date.now() - gradingRunStartedAt > 120000);
+    if (!started) return;   // 开跑 2 分钟内不急
+    advisorWarned = true;
+    toast('兜底观察代理（advisor）还没被派——请在 WorkBuddy 会话发一句「派 advisor 读 _兜底观察代理.md 开始观察」，主控才会补派（文件叫不醒已结束回合的主控）', true, 12000);
+  } catch (e) {}
+}, 30000);
+// v378 硬闸提醒：会话已建、running 还没起来、主控没写 start.flag → 显性提示老师发一句。
+// 关掉了软件自救慢补（隐性空转），必须让老师/主控知道"卡在等flag"。
+// v389（2026-12-05）：哨兵断链检测——advisor 派过但报告 >6 分钟没更新（正常每5分钟一份）。
+// 会话断了没人续 wait_phase.sh、relay 堆积没人派→死锁。软件够不着 WB 会话，只能显性提醒老师发一句。
+let advisorStallWarnedAt = 0;
+// v399：停跳待命态——主进程 all-lanes-down 写了 pause-state，子代理还没恢复心跳时，
+// 主按钮显示「等待子代理接管（已收分保住进度）」，不是误导性的「批改中…」。
+let laneStandby = null;
+setInterval(async () => {
+  if (!running || !currentSession || (currentView && currentView.archived)) return;
+  if (Date.now() - advisorStallWarnedAt < 10 * 60000) return;
+  try {
+    const st = await window.api.advisorState().catch(() => null);
+    if (!st || !st.ok || !st.exists || !st.lastReportAt) return;
+    const ageMin = (Date.now() - st.lastReportAt) / 60000;
+    if (ageMin > 6) {
+      advisorStallWarnedAt = Date.now();
+      toast('兜底哨兵（advisor）报告已 ' + Math.round(ageMin) + ' 分钟没更新——哨兵会话可能断了，没人盯着补派。请在 WorkBuddy 会话发一句「新派一个 advisor 读 _兜底观察代理.md 继续哨兵，并按 relay-need 派活」', true, 20000);
+    }
+  } catch (e) {}
+}, 30000);
+// v399：停跳待命态检测（独立短定时器，每10秒）——读主进程写的 pause-state，
+// 子代理心跳恢复(任一 result.jsonl 在动/心跳新)就自动清掉待命、恢复普通文案。
+let lastStandbyUpdateAt = 0;
+setInterval(async () => {
+  if (!running || !currentSession || (currentView && currentView.archived)) return;
+  try {
+    const st = await window.api.advisorState().catch(() => null);
+    const ps = st && st.pauseState;
+    let lanesAlive = 0;
+    try {
+      const ls = await window.api.offlineStatus();
+      if (ls && ls.laneState) lanesAlive = ls.laneState.filter(x => x && x.ageSec != null && x.ageSec < 90).length;
+    } catch (e) {}
+    const shouldStandby = !!(ps && ps.reason === 'all-lanes-down' && lanesAlive < 2);
+    const changed = shouldStandby !== !!laneStandby;
+    if (changed) {
+      laneStandby = shouldStandby ? ps : null;
+      try { updateStartButton(); } catch (e) {}
+      if (shouldStandby) toast('子代理已全停，已判的分和进度都保住了；软件进入待命，等子代理接管后自动继续', true, 12000);
+      else toast('评分子代理已恢复，接着批改', false, 6000);
+    }
+    lastStandbyUpdateAt = Date.now();
+  } catch (e) {}
+}, 10000);
+
+// F190：自动对齐网站进度——换电脑/新会话/重开软件后，进度不再停在 0。
+// 原 syncSiteTaskList 只在批改循环里调（7561行），工作台不跑批改循环就永远不读网站。
+// 这里启动后强制读一次、之后每 2 分钟对齐（复用内部节流，失败静默退回本地）。
+setTimeout(() => { try { syncSiteTaskList(true); } catch (e) {} }, 5000);
+setInterval(() => {
+  try {
+    if (!currentSession || (currentView && currentView.archived)) return;
+    syncSiteTaskList();
+  } catch (e) {}
+}, 2 * 60 * 1000);
+
+let startFlagWarned = false;
+setInterval(async () => {
+  // F119：第三批 AI 接管状态持续刷新（和 start.flag 提醒共用同一定时器）
+  try { const q = await window.api.startFlagState().catch(() => null); window.__batch3AiOn = !!(q && q.exists); } catch (e) {}
+  // F139：API 模式没有 WB 主控、不写 start.flag——不弹「去 WorkBuddy 写 flag」误导老师。
+  if (cfg && cfg.aiMode && cfg.aiMode !== 'wbproxy') return;
+  if (startFlagWarned || !currentSession || running) return;
+  try {
+    const st = await window.api.startFlagState().catch(() => null);
+    if (st && st.exists) { startFlagWarned = true; return; }
+    toast('主控还没写 start.flag，软件停在「等待开始」不空转——请在 WorkBuddy 会话发一句「写 wbproxy/start.flag 开始批改」', true, 15000);
+    startFlagWarned = true;   // 只提醒一次，不刷屏
+  } catch (e) {}
+}, 30000);
