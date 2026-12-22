@@ -10379,6 +10379,9 @@ let wsInfoConfirmed = false;
 let wsOpenAttempt = 0;
 let wsOpenInFlight = false;
 let wsAuthEpoch = null;
+// 本次连接已经到过任务列表：老师随后点「阅卷」时，SPA 要过几秒才出现答题卡。
+// 这段过渡不能再点回任务列表，否则会把老师刚打开的阅卷页踢走。
+let wsLoginReachedTaskList = false;
 let wsAccountRows = [];
 let wsAccountLookup = 0;
 // 受控窗口自动恢复期间为真：禁止 finishWorkspaceLogin 弹接管确认框阻塞主进程
@@ -10659,12 +10662,13 @@ function renderWorkspace() {
   const total = Number(($('wsTotal') && $('wsTotal').value) || cfg.totalPapers || 0);
   const assigned = (cfg.assignment || []).length;
   const subject = String((cfg.subject || ($('wsSubject') && $('wsSubject').value) || '')).trim() || '本次阅卷';
+  const siteAuthed = wsLoggedIn || wsLoginReachedTaskList;
 
   if ($('wsBrandSub')) {
-    $('wsBrandSub').textContent = `${subject} · ${total > 0 ? '共 ' + total + ' 份' : '份数待识别'} · ${wsLoggedIn ? '已连接阅卷网站' : '未连接阅卷网站'}`;
+    $('wsBrandSub').textContent = `${subject} · ${total > 0 ? '共 ' + total + ' 份' : '份数待识别'} · ${siteAuthed ? '已连接阅卷网站' : '未连接阅卷网站'}`;
   }
 
-  wsMarkStep($('wsCard1'), $('wsLoginState'), wsLoggedIn, wsLoggedIn ? '已登录' : '未登录');
+  wsMarkStep($('wsCard1'), $('wsLoginState'), siteAuthed, wsLoggedIn ? '已登录' : (wsLoginReachedTaskList ? '已登录 · 待选卷' : '未登录'));
   wsMarkStep($('wsCard2'), $('wsInfoState'), wsInfoConfirmed, wsInfoConfirmed ? '已确认' : '待确认');
   const filesLabel = hasFiles ? '题目+评分标准已上传' : `题目${hasQuestion ? '✓' : '×'} 评分标准${hasRubric ? '✓' : '×'}`;
   wsMarkStep($('wsCard3'), $('wsFilesState'), hasFiles, filesLabel);
@@ -10947,6 +10951,7 @@ async function workspaceOpenSiteCore(mode = 'continue') {
   const openAttempt = ++wsOpenAttempt;
   wsLoginWatcher++; // 立即停旧登录轮询与填表/保存密码循环，避免它们在换账号期间回写。
   wsAuthEpoch = null;
+  wsLoginReachedTaskList = false;
   const startWord = currentSiteAdapter() ? '阅卷' : '开始改卷';
   siteHardSilent = !newTask;
   siteAutoTakeoverDone = false;
@@ -11181,6 +11186,7 @@ async function finishWorkspaceLogin(r, auto) {
   cfg.siteReadCount = Math.max(0, Math.floor(Number(useRead) || 0));
   await window.api.writeConfig(cfg);
   if (loginAttempt !== wsOpenAttempt) return;
+  wsLoginReachedTaskList = true;
   renderWorkspace();
   // 继续任务 / 工作台连接：接管后直接回工作台并启动 WorkBuddy 评分循环
   if (siteAutoConnect) {
@@ -11268,7 +11274,8 @@ async function finishWorkspaceLogin(r, auto) {
       const cr = await window.api.confirmGradingInfo({
         // F168b：科目用本次真站识别的 siteSubjectHint，不用 cfg.subject（旧缓存=生物）
         subject: String(siteSubjectHint || cfg.subject || ''),
-        total: Number(useTotal || cfg.totalPapers || 0),
+        // 智学网单题以刚读到的阅卷页任务量为准（例如 92），不能传任务列表整卷合计（460）。
+        total: Number(cfg.totalPapers || useTotal || 0),
         maxScore: confirmMax,
         items: confirmItems,
         auto: false
@@ -11327,7 +11334,7 @@ async function finishWorkspaceLogin(r, auto) {
       const r = await window.api.confirmGradingInfo({
         // F168b：科目用本次真站识别的 siteSubjectHint，不用 cfg.subject（旧缓存=生物）
         subject: String(siteSubjectHint || cfg.subject || ''),
-        total: Number(useTotal || cfg.totalPapers || 0),
+        total: Number(cfg.totalPapers || useTotal || 0),
         maxScore: Number(((assignment || []).find(a => a.fullScore != null) || {}).fullScore || cfg.maxScore || 0),
         items: (assignment || []).map(a => ({ no: a.no, fullScore: a.fullScore })),
         auto: false
@@ -11452,7 +11459,11 @@ async function watchSiteLogin() {
       }
       // 智学网登录后会先到教师首页；由站点适配器进入「考试阅卷」任务列表，后续再按现有流程接管。
       if (r && r.ok && !r.ready && !r.taskList && !r.loginPage && currentSiteAdapter()) {
-        if (Date.now() - landingTryAt > 2500) {
+        // 已经到过任务列表后，这里的过渡态是老师点「阅卷」后的 Wujie 微应用加载，
+        // 不是教师首页。只能等它进入答题卡，绝不能调用 goTaskList 把刚点开的阅卷页踢回列表。
+        if (wsLoginReachedTaskList) {
+          if ($('wsLoginHint')) $('wsLoginHint').textContent = '已登录，正在打开阅卷页面，请稍候…';
+        } else if (Date.now() - landingTryAt > 2500) {
           landingTryAt = Date.now();
           try { await window.api.siteEval(currentSiteAdapter().code('goTaskList')); } catch (e) {}
           if (openAttempt !== wsOpenAttempt || token !== wsLoginWatcher) return;
@@ -11465,6 +11476,8 @@ async function watchSiteLogin() {
       if (r && r.ok && r.taskList && !taskHinted) {
         if (siteAwaitTeacherStart) {
           taskHinted = true;
+          wsLoginReachedTaskList = true;
+          renderWorkspace();
           try { await window.api.siteSetSilent(false); } catch (e) {}
           if (openAttempt !== wsOpenAttempt || token !== wsLoginWatcher) return;
           try { await window.api.siteShowWindow(); } catch (e) {}
@@ -11476,6 +11489,8 @@ async function watchSiteLogin() {
           if (openAttempt !== wsOpenAttempt || token !== wsLoginWatcher) return;
           if (clicked && clicked.ok) {
             taskHinted = true;
+            wsLoginReachedTaskList = true;
+            renderWorkspace();
             // 继续任务：点完也立刻压回后台，避免网站窗口闪现
             if (siteHardSilent) {
               try { await window.api.siteSetSilent(true); } catch (e) {}
@@ -12428,6 +12443,7 @@ function bindAll() {
     wsSetCredHint('已清除旧登录态。本轮换新账号时请输入并保存账号密码；密码不会回显');
     if ($('assignmentConfirm')) $('assignmentConfirm').checked = false;
     wsLoggedIn = false;
+    wsLoginReachedTaskList = false;
     wsInfoConfirmed = false;
     siteTotalHint = 0;
     siteReadCountHint = -1;
