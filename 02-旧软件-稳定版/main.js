@@ -10424,9 +10424,14 @@ async function waitTailSubmitAccepted(rec, beforeStatus, timeoutMs) {
   const beforeWasAllDone = !!(beforeStatus && beforeStatus.ok && beforeStatus.allDone);
   const beforeRead = beforeStatus && beforeStatus.ok ? Number(beforeStatus.readCount) : NaN;
   while (Date.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, 500));
+    // 点击提交前已经读过 beforeStatus。submitScore 返回时网站通常已换卷/已阅量已涨；
+    // 旧版却先固定睡 500ms 再读，白白晚半秒才回本地确认。现在立刻回读，未落稳才短暂让出。
     const st = await readSiteStatusForTailProof();
-    if (!st || !st.ok) continue;
+    if (!st || !st.ok) {
+      last = st || last;
+      await new Promise(resolve => setTimeout(resolve, 100));
+      continue;
+    }
     last = st;
     const afterRead = Number(st.readCount);
     if (Number.isFinite(beforeRead) && Number.isFinite(afterRead) && afterRead > beforeRead) {
@@ -10441,6 +10446,7 @@ async function waitTailSubmitAccepted(rec, beforeStatus, timeoutMs) {
         return { ok: true, by: 'new-paper', current: cur, status: st };
       }
     }
+    await new Promise(resolve => setTimeout(resolve, 100));
   }
   return {
     ok: false,

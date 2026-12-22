@@ -3181,12 +3181,14 @@ async function tailDirectFetchAndShow() {
 
 // 提交成功后由 reviewDecide 调用。网站自己会换到下一份；只在这里原地等它换，再抓新卷。
 // F331：不能回任务列表→重新点「阅卷」再进来。旧做法会改变网站状态并触发旧看守/清卷，老师已填的分会丢。
-async function tailDirectAdvance(submittedNo) {
+async function tailDirectAdvance(submittedNo, submittedRec) {
   if (!tailDirectLoop) return false;
   const wasPaused = tailWatchPaused;
   tailWatchPaused = true;
   try {
-    const rec = ((currentSession && currentSession.records) || [])
+    // 提交成功后主进程已把权威记录（含站点身份）返回给调用方。
+    // 用这份记录马上开始观察换卷，不必先等一次整会话 IPC + 列表重绘，才能抓下一份。
+    const rec = submittedRec || ((currentSession && currentSession.records) || [])
       .find(r => r && String(r.no) === String(submittedNo));
     if (!rec) return false;
     // 1) 只观察网站当前试卷身份，等它从刚交的这份自动换到下一份；绝不点任务/回列表。
@@ -3197,7 +3199,7 @@ async function tailDirectAdvance(submittedNo) {
       let sp = null;
       try { sp = await window.api.siteReadPaper(); } catch (e) { sp = null; }
       if (sp && sp.ok && !tailSiteMatchesRecord(rec, sp)) { switched = true; break; }
-      await new Promise(r => setTimeout(r, 700));
+      await new Promise(r => setTimeout(r, 200));
     }
     if (!switched) {
       tailWatchMiss = 0;
@@ -4021,12 +4023,14 @@ async function reviewDecide(act) {
           toast(`已按老师分交网站。有 ${pendN} 份同类卷待按判例复核——请重开 WorkBuddy 会话进二评，由新子代理复核（软件不会自己改分）`, true, 8000);
         }
       } catch (e) {}
-      await refreshSession();
       // F185：连续模式——提交成功后等网站换卷、自动抓下一份（不重复点按钮）
-      const advanced = await tailDirectAdvance(item.no);
+      // 旧版在这里先等一次整会话刷新（实测 1.6~3.7 秒），再开始等换卷和抓新卷。
+      // 主进程已经保存了 dr.record；直接把它交给 advance 识别刚交的卷，成功后抓下一份时只刷新一次。
+      const advanced = await tailDirectAdvance(item.no, dr.record);
       if (!advanced) {
         // F250：删掉 F235 的"判完自动比对"（同 F229）——比对改主按钮触发建二评表单（F244/F247），
         // 自动比对会建残缺批次、和表单抢锁/抓图。advance 失败只重画核对列表，不再自动比对。
+        await refreshSession();
         renderReviewItem();
       }
       return;
