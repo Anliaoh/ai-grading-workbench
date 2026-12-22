@@ -8502,7 +8502,7 @@ async function waitScoreSubmitAccepted(rec, beforeStatus, timeoutMs) {
   while (Date.now() < deadline) {
     let st = null;
     try { st = await window.api.siteReadStatus(); } catch (e) {}
-    if (!st || !st.ok) { await sleep(160); continue; }
+    if (!st || !st.ok) { await sleep(50); continue; }
     last = st;
     const afterRead = Number(st.readCount);
     if (Number.isFinite(beforeRead) && Number.isFinite(afterRead) && afterRead > beforeRead) {
@@ -8516,8 +8516,8 @@ async function waitScoreSubmitAccepted(rec, beforeStatus, timeoutMs) {
         return { ok: true, by: 'new-paper', current: cur, status: st };
       }
     }
-    // 性能修复：提交点击本身已等700ms并做过提交后检查，先立即读一次；之后每160ms轻量轮询。
-    await sleep(160);
+    // 先立即读一次；未确认时每 50ms 轻量轮询，避免成功已经落定还固定多等 160ms。
+    await sleep(50);
   }
   return {
     ok: false,
@@ -8819,6 +8819,47 @@ async function offlineRescoreBatchImpl(limit) {
 // 否则 siteReadPaper 读到的不是网站刚换的新卷，就会出现「重复过同一份」和「等待换卷超时」。
 // 下载源卷 和 回评 用的是同一个受控窗口，只能一段一段来 —— 这就是「脉冲式」的那道闸。
 async function restoreMarkingView() {
+  // 智学有真正的“退出重阅”按钮（#RemarkBack）。回评完若浮层开着，先点它，
+  // 只有退不掉/页面确实不在答题卡时才重载。旧代码只认旧站的 Mark.closeReview，
+  // 对智学永远无效，于是每录完一批就无条件 reload + 固定睡 3 秒。
+  let zx = null;
+  try {
+    const zr = await window.api.siteReadStatus();
+    if (zr && zr.ok && zr.adapter === 'zhixue') zx = zr;
+  } catch (e) {}
+  if (zx) {
+    if (zx.ready && !zx.reviewOpen) return { ok: true, restored: false };
+    if (zx.reviewOpen) {
+      try {
+        await window.api.siteEval(`(() => {
+          let d = null;
+          for (const f of [...document.querySelectorAll('iframe')]) {
+            try { if (f.contentDocument && f.contentDocument.querySelector('#RemarkBack')) { d = f.contentDocument; break; } } catch (e) {}
+          }
+          const b = d && d.querySelector('#RemarkBack');
+          if (b) b.click();
+          return !!b;
+        })()`);
+      } catch (e) {}
+      for (let i = 0; i < 40; i++) {
+        await sleep(60);
+        try {
+          const now = await window.api.siteReadStatus();
+          if (now && now.ok && now.adapter === 'zhixue' && now.ready && !now.reviewOpen) return { ok: true, restored: true };
+        } catch (e) {}
+      }
+    }
+    // 仅当真实关闭没有生效（或已不在正常阅卷页）时才重载，并轮询就绪代替固定睡 3 秒。
+    try { await window.api.siteEval('location.reload()'); } catch (e) {}
+    for (let i = 0; i < 120; i++) {
+      await sleep(80);
+      try {
+        const now = await window.api.siteReadStatus();
+        if (now && now.ok && now.adapter === 'zhixue' && now.ready && !now.reviewOpen) return { ok: true, restored: true };
+      } catch (e) {}
+    }
+    return { ok: true, restored: true, ready: false };
+  }
   let v = null;
   try {
     const r = await window.api.siteEval('(()=>({url:location.href, hasEditor:!!document.querySelector("#submitMark"), hasImg:!!document.querySelector("img[data-stu]")}))()');
@@ -9492,7 +9533,7 @@ async function offlineStep(paper) {
     }
     if (st.stopped) toast('离线补分中断：' + st.stopped + '；剩下的下次继续', true);
     await restoreMarkingView();
-    await refreshSession();
+    // offlineRescoreBatch 已做完整刷新；不要再向主进程读一遍整份会话（含全部原图 manifest）。
     offlineStallSince = 0;
     // 注意：这里不能清 offlineDeadSince —— 子代理仍然全掉线，清了下一轮又会去喂新占位。
     return 'continue';

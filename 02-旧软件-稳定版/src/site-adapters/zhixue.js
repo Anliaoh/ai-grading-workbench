@@ -217,8 +217,8 @@
         q('a[href*="review"], a[href*="record"]');
       if (!link) return false;
       try { link.click(); } catch (e) { return false; }
-      for (let i = 0; i < 30; i++) {
-        await sleep(250);
+      for (let i = 0; i < 90; i++) {
+        await sleep(60);
         refresh();
         if (reviewRows().length) return true;
       }
@@ -230,7 +230,7 @@
         refresh();
         const li = reviewRows().find(el => reviewRowNo(el) === String(rowNo));
         if (li) return li;
-        await sleep(200);
+        await sleep(60);
       }
       return null;
     };
@@ -238,6 +238,7 @@
     if (op === 'status') {
       const card = readCard();
       const marking = isMarking();
+      const reviewOpen = reviewRows().length > 0;
       const taskList = !marking && isTaskList();
       const loginPage = !marking && !taskList && isLogin();
       const full = message => clean(message);
@@ -250,7 +251,11 @@
         loginPage,
         taskList,
         allDone: false,
-        ready: marking,
+        // “阅卷记录”浮层开着时底层答题卡仍在 DOM 里，旧判断只测元素存在会把回评页当成正常阅卷页。
+        // ready 只表示可以直接抓下一份答卷；reviewOpen 供回评结束后的恢复逻辑判断是否真的需要换页。
+        ready: marking && !reviewOpen,
+        reviewOpen,
+        adapter: 'zhixue',
         questions: questionTasks(),
         currentQuestionNo: currentQuestionNo(),
         examTitle: card.title || '',
@@ -371,11 +376,15 @@
         setter.call(inp, v);
       } catch (e) { inp.value = v; }
       for (const ev of ['input', 'change', 'blur']) { try { inp.dispatchEvent(new W.Event(ev, { bubbles: true })); } catch (e) {} }
-      await sleep(120);
+      await sleep(40);
       const btn = q('#bnt_save') || qa('button').find(b => txt(b).replace(/\s+/g, '') === '提交分数');
       if (!btn) return { ok: false, error: '未找到智学网「提交分数」按钮' };
+      const beforeSubmitKey = paperKey();
       try { btn.click(); } catch (e) { return { ok: false, error: '点击提交分数失败：' + (e && e.message) }; }
-      await sleep(700);
+      // 提交接口通常在几百毫秒内换卷。旧代码固定等 700ms，再固定复看 250ms，
+      // 每份都白等近 1 秒；改为短轮询：换新卷就立刻返回，只有最后一份的任务完成弹窗
+      // 需要多等一会并点「继续多阅」。
+      await sleep(180);
       refresh();
       // 最后一份交完，智学网会弹「您该题任务量已完成，请选择继续多阅或切换到下一题?」。
       // 这个弹窗会挡住已阅数的异步回写（85/86 停在 85），外层 waitTailSubmitAccepted 等不到
@@ -383,22 +392,24 @@
       // 点「继续多阅」而不是「切换下一题」，留在本页让站点完成收分并刷出 86/86。
       let continuedTaskDone = false;
       // 性能修复：普通一份卷提交后不会弹「任务量已完成」，旧代码却固定轮询8次×200ms，
-      // 每份白等1.6秒。先立刻查一次（提交点击后已经等过700ms）；只有真出现弹窗才继续尝试点它。
-      // 保留一次250ms的复看，兼容页面提示稍晚出现的最后一两份。
-      for (let i = 0; i < 8 && !continuedTaskDone; i++) {
+      // 每份白等1.6秒。提交点击后已让出180ms；只有真出现弹窗才继续尝试点它。
+      // 若已看到新卷就立刻返回，不再为不可能出现的弹窗固定等待。
+      for (let i = 0; i < 10 && !continuedTaskDone; i++) {
         if (!/任务量已完成|继续多阅|切换到下一题/.test(txt(D.body))) {
-          if (i === 0) { await sleep(250); continue; }
-          break;
+          // 网站已经把新卷画出来，就不可能再需要点「继续多阅」，不用再等固定尾延时。
+          if (i > 0 && paperKey() && paperKey() !== beforeSubmitKey) break;
+          await sleep(70);
+          continue;
         }
         const cont = qa('button, a, span, div').filter(n => visible(n) && txt(n) === '继续多阅')
           .sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length)[0];
         if (cont) {
           try { cont.click(); continuedTaskDone = true; } catch (e) {}
-          await sleep(900);
+          await sleep(350);
           refresh();
           break;
         }
-        await sleep(200);
+        await sleep(70);
       }
       const err = qa('.el-message, .el-message-box, .el-notification').map(txt).filter(Boolean).join(' | ');
       return { ok: true, done: true, questionNo: currentQuestionNo(), paperId: markingPaperId(), message: err, continuedTaskDone };
@@ -409,12 +420,14 @@
       const limit = Number(paid.timeout) > 0 ? Number(paid.timeout) : 15000;
       const t0 = Date.now();
       while (Date.now() - t0 < limit) {
-        await sleep(400);
+        // DOM 已经在页面里了，先查再短暂让出事件循环。旧代码先固定睡 400ms，
+        // 所以网站其实 100ms 内换好了也要假装“换卷要 0.5 秒”。
         refresh();
         const id = markingPaperId();
         const key = paperKey();
         if (isMarking() && key && key !== old) return { ok: true, no: key, paperId: id, questionNo: currentQuestionNo() };
         if (!isMarking() && isTaskList()) return { ok: true, allDone: false, no: '', page: 'task-list' };
+        await sleep(60);
       }
       return { ok: false, error: '等待智学网换卷超时', current: markingPaperId() };
     }
@@ -450,14 +463,15 @@
           refresh();
           if (!reviewLoading()) return true;
           if (Date.now() - started >= timeoutMs) return false;
-          await sleep(200);
+          await sleep(60);
         }
       };
       refresh();
       if (!isMarking()) return { ok: false, error: '智学网当前不在阅卷页，无法打开回评记录' };
       // 上一次提交可能停在确认框上。先清掉，再打开/定位记录。
-      continueRecheck();
-      await sleep(300);
+      // 只有真的点掉了「继续重阅」确认框，才需要让出一帧等列表恢复；
+      // 常态下每份都白睡100ms没有意义。
+      if (continueRecheck()) await sleep(100);
       refresh();
       if (!(await openReviewPanel())) return { ok: false, error: '打不开回评记录：未找到“阅卷记录”按钮或列表未加载' };
       if (!(await waitReviewIdle(15000))) return { ok: false, error: '回评记录加载超时：仍在“数据获取中”' };
@@ -475,8 +489,8 @@
         if (!btn) return { ok: false, error: '定位回评记录失败：缺少翻页按钮' };
         try { btn.click(); } catch (e) { return { ok: false, error: '翻页失败：' + (e && e.message) }; }
         let moved = false;
-        for (let i = 0; i < 100; i++) {
-          await sleep(200);
+        for (let i = 0; i < 300; i++) {
+          await sleep(60);
           refresh();
           if (reviewPageNo() !== page) { moved = true; break; }
         }
@@ -489,8 +503,8 @@
       if (!li) return { ok: false, error: '回评记录第' + targetPage + '页没有编号' + rowNo };
       const beforeScore = reviewRowScore(li);
       try { li.click(); } catch (e) { return { ok: false, error: '点击回评记录失败：' + (e && e.message) }; }
-      for (let i = 0; i < 100; i++) {
-        await sleep(200);
+      for (let i = 0; i < 250; i++) {
+        await sleep(60);
         refresh();
         const current = qa('li[name="reMarkTopic"]').find(el => el.classList && el.classList.contains('cur'));
         const input = qa('input[id^="txt_marking_"]').find(visible) || q('input[id^="txt_marking_"]');
@@ -508,18 +522,30 @@
       const want = Number(arg && arg.score);
       if (!Number.isFinite(rowNo) || !Number.isFinite(want)) return { ok: false, error: '智学网回评确认参数无效' };
       // 提交后网站有时先弹确认框；一旦出现就点“继续重阅”，然后再读回列表分数。
-      for (let i = 0; i < 80; i++) {
+      for (let i = 0; i < 220; i++) {
         refresh();
         continueRecheck();
         const li = reviewRows().find(el => reviewRowNo(el) === String(rowNo));
         const got = reviewRowScore(li);
         if (got != null && Math.abs(got - want) < 0.001) return { ok: true, row: rowNo, score: got };
-        await sleep(250);
+        await sleep(70);
       }
       refresh();
       const li = reviewRows().find(el => reviewRowNo(el) === String(rowNo));
       const got = reviewRowScore(li);
       return { ok: false, error: '回评后记录表没有回读到目标分数 ' + want + '，当前 ' + (got == null ? '未知' : got), row: rowNo, currentScore: got };
+    }
+    if (op === 'reviewClose') {
+      refresh();
+      const back = q('#RemarkBack');
+      if (!back || (!reviewRows().length && !visible(back))) return { ok: true, already: true };
+      try { back.click(); } catch (e) { return { ok: false, error: '退出回评记录失败：' + (e && e.message) }; }
+      for (let i = 0; i < 30; i++) {
+        await sleep(60);
+        refresh();
+        if (!reviewRows().length) return { ok: true, closed: true };
+      }
+      return { ok: false, error: '退出回评记录超时：仍停在阅卷记录面板' };
     }
     return { ok: false, error: '未知智学网页面操作：' + op };
   }
