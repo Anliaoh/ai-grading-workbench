@@ -19,6 +19,7 @@
  * 输出：每阶段诊断 + 最终是否进入任务列表。写 login-log.jsonl。
  */
 import fs from 'fs';
+import { connectSite, sleep } from '../_shared/cdp.mjs';
 
 const PORT_ARG = process.argv.indexOf('--port');
 const PORT = PORT_ARG >= 0 ? process.argv[PORT_ARG + 1] : '9222';
@@ -40,18 +41,9 @@ if (!ACCOUNT || !PASSWORD) {
 
 const LOG = 'login-log.jsonl';
 const log = o => { fs.appendFileSync(LOG, JSON.stringify(o) + '\n', 'utf8'); console.log(JSON.stringify(o)); };
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-// CDP 连接
-const list = await fetch(`http://127.0.0.1:${PORT}/json/list`).then(r => r.json());
-const target = list.find(t => t.url && t.url.includes('sipd.cn')) || list.find(t => t.type === 'page');
-if (!target) { console.error(`端口${PORT}没有可用页面`); process.exit(1); }
-const ws = new WebSocket(target.webSocketDebuggerUrl);
-await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; setTimeout(() => rej(new Error('ws超时')), 4000); });
-let id = 0; const pending = new Map();
-ws.onmessage = e => { const m = JSON.parse(e.data); if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } };
-const send = (method, params = {}) => new Promise(res => { const i = ++id; pending.set(i, res); ws.send(JSON.stringify({ id: i, method, params })); setTimeout(() => { if (pending.has(i)) { pending.delete(i); res({ timeout: true }); } }, 10000); });
-const ev = async expr => { const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }); if (r.timeout) throw new Error('eval超时'); return r.result?.result?.value; };
+// CDP 连接统一走 _shared/cdp.mjs（登录入口允许回退到任意 page）
+const cdp = await connectSite({ port: PORT, fallbackAnyPage: true, connectTimeoutMs: 4000, evalTimeoutMs: 10000 }).catch((e) => { console.error(e.message); process.exit(1); });
+const ev = cdp.ev;
 
 // 自动登录一步的脚本（照搬旧软件 AUTOFILL_LOGIN_CODE）
 const CODE = `(async () => {
@@ -133,5 +125,5 @@ const finalUrl = await ev('location.href');
 const finalBody = await ev('(document.body.innerText||"").slice(0,200)');
 success = /\/mark/.test(finalUrl || '') && !/登录失效|请重新登录|未登录/.test(finalBody || '');
 log({ ok: success, finalUrl, note: success ? '自动登录成功，已进入任务列表' : '未进入任务列表，检查login-log.jsonl诊断' });
-ws.close();
+cdp.close();
 process.exit(success ? 0 : 1);

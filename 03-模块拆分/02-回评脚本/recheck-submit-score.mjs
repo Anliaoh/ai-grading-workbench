@@ -20,6 +20,8 @@
  */
 import fs from 'fs';
 import path from 'path';
+import { connectSite, sleep } from '../_shared/cdp.mjs';
+import { ensureReviewTable, clickReviewRow, readDisplayedSecret, readRowScore, fillScoreAndSubmit } from '../_shared/review.mjs';
 
 const PORT = process.env.CDP_PORT || '9222';
 const args = process.argv.slice(2);
@@ -48,94 +50,41 @@ if (fs.existsSync(LOG)) {
 tasks = tasks.filter(t => !done.has(String(t.s))).slice(0, LIMIT);
 console.log(`本轮处理 ${tasks.length} 份（--check=${CHECK_ONLY}）`);
 
-// ---- CDP 连接 ----
-const list = await fetch(`http://127.0.0.1:${PORT}/json/list`).then(r => r.json());
-const site = list.find(t => t.url && t.url.includes('sipd.cn'));
-if (!site) { console.error(`未找到 sipd.cn 页面（端口${PORT}），确认浏览器已登录真站`); process.exit(1); }
-const ws = new WebSocket(site.webSocketDebuggerUrl);
-await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; setTimeout(() => rej(new Error('ws连接超时')), 3000); });
-let id = 0;
-const pending = new Map();
-ws.onmessage = e => {
-  const m = JSON.parse(e.data);
-  if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
-};
-const send = (method, params = {}) => new Promise(res => {
-  const i = ++id;
-  pending.set(i, res);
-  ws.send(JSON.stringify({ id: i, method, params }));
-  setTimeout(() => { if (pending.has(i)) { pending.delete(i); res({ timeout: true }); } }, 6000);
-});
-const ev = async expr => {
-  const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true });
-  if (r.timeout) throw new Error('eval超时');
-  if (r.result?.exceptionDetails) throw new Error(r.result.exceptionDetails.text || 'eval异常');
-  return r.result?.result?.value;
-};
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+// ---- CDP 连接（统一走 03-模块拆分/_shared/cdp.mjs）----
+const cdp = await connectSite({ port: PORT }).catch((e) => { console.error(e.message); process.exit(1); });
 const log = o => { fs.appendFileSync(LOG, JSON.stringify(o) + '\n'); console.log(JSON.stringify(o)); };
 
-// 确保回评表已展开、面板已开
-async function ensureReviewTable() {
-  const st = await ev(`(() => ({
-    rows: document.querySelectorAll('#reviewTab tbody tr').length,
-    panel: !!(document.getElementById('reviewPanel') && document.getElementById('reviewPanel').offsetParent !== null),
-    hasMark: typeof Mark !== 'undefined' && typeof Mark.showReview === 'function'
-  }))()`);
-  if (st.rows > 0) return;
-  // 点顶部"回 评"按钮（文字含空格，正则用 \s*）
-  await ev(`(() => {
-    const all = Array.from(document.querySelectorAll('a,button,span,div,li'));
-    const btn = all.find(n => n.offsetParent !== null && /回\\s*评/.test(n.innerText || '') && (n.innerText || '').trim().length <= 12);
-    if (btn) btn.click();
-  })()`);
-  await sleep(2000);
-  // 全展开 DataTable
-  await ev(`(() => { try { if (window.jQuery && jQuery('#reviewTab').DataTable) { const dt = jQuery('#reviewTab').DataTable(); dt.page.len(-1).draw(false); } } catch(e) {} })()`);
-  await sleep(1200);
-  const n = await ev(`document.querySelectorAll('#reviewTab tbody tr').length`);
-  console.log(`回评表已展开 ${n} 行`);
-}
-
-await ensureReviewTable();
+// 回评表展开、点行、读密号/分数、填分提交统一走 _shared/review.mjs
+const rowCount = await ensureReviewTable(cdp);
+console.log(`回评表已展开 ${rowCount} 行`);
 
 for (const p of tasks) {
   const SEC = String(p.s).trim();
   const TARGET = String(p.v).trim();
   try {
     if (CHECK_ONLY) {
-      const siteScore = await ev(`(() => { const tr = document.getElementById('row_${SEC}'); return tr && tr.cells[1] ? (tr.cells[1].innerText||'').trim() : null; })()`);
+      const siteScore = await readRowScore(cdp, SEC);
       log({ s: SEC, check: true, site: siteScore, target: TARGET, match: Number(siteScore) === Number(TARGET) });
       continue;
     }
     // 1. 点行
-    const clicked = await ev(`(() => { const tr = document.getElementById('row_${SEC}'); if(!tr) return {ok:false}; tr.scrollIntoView({block:'center'}); tr.click(); return {ok:true}; })()`);
+    const clicked = await clickReviewRow(cdp, SEC);
     if (!clicked || !clicked.ok) { log({ s: SEC, ok: false, err: '找不到行' }); continue; }
     await sleep(900);
     // 2. 确认页面密号（页面显示"密号：xxx"，与抓图模式一致——点开就认，不做额外 siteReadPaper 校验）
-    const cur = await ev(`(() => { const t=(document.body.innerText||''); const m=t.match(/密号[：:]\\s*([A-Za-z0-9]+)/); return m?m[1]:null; })()`);
+    const cur = await readDisplayedSecret(cdp);
     if (String(cur) !== SEC) { log({ s: SEC, ok: false, err: '密号不符:' + cur }); continue; }
     // 3. 填分 + 提交
-    const filled = await ev(`(() => {
-      const inp = document.querySelector('input.ipt_score');
-      if(!inp) return {ok:false};
-      inp.value = ${JSON.stringify(TARGET)};
-      inp.dispatchEvent(new Event('input',{bubbles:true}));
-      inp.dispatchEvent(new Event('change',{bubbles:true}));
-      const b = document.getElementById('submitMark');
-      if(!b) return {ok:false,err:'无提交按钮'};
-      b.click();
-      return {ok:true};
-    })()`);
+    const filled = await fillScoreAndSubmit(cdp, TARGET);
     if (!filled || !filled.ok) { log({ s: SEC, ok: false, err: '填分/提交失败:' + (filled && filled.err) }); continue; }
     await sleep(1800);
     // 4. 验证网站该行分值真的变了
-    const now = await ev(`(() => { const tr=document.getElementById('row_${SEC}'); return tr&&tr.cells[1]?(tr.cells[1].innerText||'').trim():null; })()`);
+    const now = await readRowScore(cdp, SEC);
     if (Number(now) === Number(TARGET)) log({ s: SEC, ok: true, v: TARGET, at: new Date().toISOString() });
     else log({ s: SEC, ok: false, err: `提交后分值=${now} 期望${TARGET}` });
   } catch (e) {
     log({ s: SEC, ok: false, err: String(e && e.message || e).slice(0, 100) });
   }
 }
-ws.close();
+cdp.close();
 console.log('完成');

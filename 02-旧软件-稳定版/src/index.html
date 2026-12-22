@@ -12,12 +12,6 @@
   <span class="live-dot"></span><span class="live-label">正式版进度</span>
   <span id="liveSyncText">正在读取…</span><span id="liveSyncTime"></span>
 </div>
-<!-- 内嵌阅卷网站时显示的顶部工具栏：网站视图是独立渲染层，DOM 盖不过它，
-     所以主进程把视图下移 SITE_TOOLBAR_H，这条工具栏占住顶部，老师随时能点「返回工作台」。 -->
-<div class="site-toolbar" id="siteToolbar" hidden>
-  <button class="btn tiny primary" id="btnSiteBackToWorkbench">← 返回工作台</button>
-  <span class="site-toolbar-hint" id="siteToolbarHint">正在查看阅卷网站</span>
-</div>
 <div class="app" id="appRoot">
   <main class="main">
     <!-- 开始改卷：老师工作区，打开软件默认就是这四步 -->
@@ -186,6 +180,7 @@
             </div>
           </details>
           <button class="btn ghost" id="btnHistory" title="查看历次批阅记录，切换会话">历史记录</button>
+          <button class="btn ghost" id="btnSwitchQuestion" title="切换同一场考试的其它题目：软件当前任务和智学网阅卷页会同步切到所选题目，不需要先二评">切换题目</button>
           <button class="btn review-all" id="btnReviewAllHeader" title="辅助批阅模式：载入本任务全部记录，逐份查看原卷、红框和评分理由">辅助批阅模式（全部记录）</button>
           <button class="btn ghost danger" id="btnArchiveHeader" title="归档本任务：成绩只读留存，不能再操作阅卷网站，剩余未核对待办一并清空">归档任务</button>
           <!-- F178：尾卷老师直判——绕开主控/AI预判/闸门，老师直接看原卷填分 -->
@@ -241,9 +236,10 @@
       <!-- 待办一屏：四个数字都在这一行，点哪个就跳到哪，不用去别的页面找 -->
       <div class="todo-bar" id="todoBar">
         <span class="todo-lead">待你处理</span>
-        <button class="todo-pill" type="button" data-todo="review" hidden title="抽到的卷攒在这儿，看一份销一份；不拦批改，看到判错的直接改分写意见，同类卷按这句话改">核对 <b id="todoReview">0</b> 份</button>
+        <button class="todo-pill" type="button" data-todo="review" hidden title="抽到的卷攒在这儿，看一份销一份；不拦批改，看到判错的直接改分写意见，同类卷按这句话改">抽检 <b id="todoReview">0</b> 份</button>
         <button class="todo-pill" type="button" data-todo="classify" hidden title="除你已经给过分的卷，其余按得分点分开归类；数字是同类卷的组数，点进去看每个得分点下有哪些写法，改分写意见后同一类的卷按这句话复核">同类卷 <b id="todoClassify">0</b> 组</button>
-        <button class="todo-pill" type="button" data-todo="judge" hidden title="AI 判不了的卷在这里由老师定分；点开逐份看原卷、填分数和理由">判 <b id="todoJudge">0</b> 份</button>
+        <button class="todo-pill" type="button" data-todo="judge" hidden title="AI 判不了的卷在这里由老师定分；点开逐份看原卷、填分数和理由">难卷 <b id="todoJudge">0</b> 份</button>
+        <button class="todo-pill" type="button" data-todo="tail" hidden title="尾卷：看原卷填教师分、按此分通过；提交后自动抓网站下一份">尾卷 <b id="todoTail">0</b> 份</button>
         <button class="todo-pill" type="button" data-todo="recheck" hidden>复核 <b id="todoRecheck">0</b> 份</button>
         <!-- 老师 2026-12-03 21:00：看改分入口已删（改在同类卷里看标注），保留节点仅为兼容旧脚本 -->
         <button class="todo-pill" type="button" data-todo="changed" hidden>看改分 <b id="todoChanged">0</b> 份</button>
@@ -476,6 +472,7 @@
       <header class="vhead">
         <div><h1>历史记录</h1><p class="sub">一次任务显示一条记录；先选中一条任务，下面才出现这份任务的答卷列表</p></div>
         <div class="head-actions">
+          <button class="btn ghost" id="btnImportRecord" title="导入其他老师分享的批阅记录（只读，进入历史记录）">导入批阅记录</button>
           <button class="btn ghost" id="btnHistorySimilar" title="对当前会话按教师意见看同类卷（归档会话只读）">查看同类卷</button>
           <button class="btn" id="btnHistoryBack">返回工作台</button>
         </div>
@@ -869,7 +866,29 @@
     </div>
   </div>
 </div>
+<div class="mini-modal" id="secondLocalConfirmView" hidden>
+  <div class="mini-box archive-confirm-box">
+    <div class="mini-head"><b>二评表单没建全</b><button class="btn tiny" id="secondLocalConfirmClose">取消</button></div>
+    <div class="mini-body">
+      <div class="archive-confirm-warn" id="secondLocalConfirmText"></div>
+      <div class="mini-note">选择“按本地记录继续二评”后，软件只用本机已保存的原图、成绩和记录重建二评表单，不会抓取网站缺图，也不会改网站成绩；如果本地也缺图，仍然进不了二评。</div>
+      <div class="archive-confirm-actions">
+        <button class="btn" id="secondLocalConfirmCancel">取消</button>
+        <button class="btn primary" id="secondLocalConfirmYes">按本地记录继续二评</button>
+      </div>
+    </div>
+  </div>
+</div>
+<!-- 右下角悬浮：随时查看被软件控制的阅卷网站窗口（后台静默批改时也可打开） -->
+<button class="site-float" id="btnSiteFloat" type="button" title="随时查看被软件控制的阅卷网站窗口" aria-label="查看被软件控制的阅卷网站窗口">
+  <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.6"/></svg>
+  <span>查看网站</span>
+</button>
 <div class="toast" id="toast"></div>
+<script src="site-control/review.js"></script>
+<script src="recheck/state.js"></script>
+<script src="site-adapters/zhixue.js"></script>
+<script src="site-adapters/index.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

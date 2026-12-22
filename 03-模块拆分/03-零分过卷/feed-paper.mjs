@@ -20,8 +20,9 @@
  */
 import fs from 'fs';
 import path from 'path';
-import http from 'http';
-import https from 'https';
+import { connectSite, sleep } from '../_shared/cdp.mjs';
+import { fetchImageBuffer, grabCurrentImage } from '../_shared/image.mjs';
+import { readDisplayedSecret, clearZeroConfirm, fillScoreAndSubmit } from '../_shared/review.mjs';
 
 const PORT = process.env.CDP_PORT || '9222';
 const args = process.argv.slice(2);
@@ -42,56 +43,17 @@ if (!['download', 'submit'].includes(mode) || !outDir) {
 fs.mkdirSync(outDir, { recursive: true });
 const LOG = path.join(outDir, 'feed-log.jsonl');
 const log = o => { fs.appendFileSync(LOG, JSON.stringify(o) + '\n'); console.log(JSON.stringify(o)); };
-const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-// Node侧下载原图（带Referer、跟重定向，绕开浏览器CORS）
-function fetchImageBuffer(src, depth = 0) {
-  return new Promise((resolve, reject) => {
-    if (depth > 4) return reject(new Error('重定向过多'));
-    try {
-      const u = new URL(String(src || ''));
-      if (!/^https?:$/i.test(u.protocol)) return reject(new Error('协议不支持'));
-      const mod = u.protocol === 'http:' ? http : https;
-      const req = mod.get(u.href, { headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://www.sipd.cn/' } }, res => {
-        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) { res.resume(); return fetchImageBuffer(new URL(res.headers.location, u.href).href, depth + 1).then(resolve, reject); }
-        if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
-        const chunks = []; res.on('data', c => chunks.push(Buffer.from(c)));
-        res.on('end', () => { const b = Buffer.concat(chunks); b.length ? resolve(b) : reject(new Error('图片为空')); });
-      });
-      req.on('error', reject); req.setTimeout(15000, () => req.destroy(new Error('下载超时')));
-    } catch (e) { reject(e); }
-  });
-}
+// CDP 连接统一走 _shared/cdp.mjs
+const cdp = await connectSite({ port: PORT }).catch((e) => { console.error(e.message); process.exit(1); });
+const ev = cdp.ev;
 
-const list = await fetch(`http://127.0.0.1:${PORT}/json/list`).then(r => r.json());
-const site = list.find(t => t.url && t.url.includes('sipd.cn'));
-if (!site) { console.error(`未找到sipd.cn页面，确认浏览器已登录（端口${PORT}）`); process.exit(1); }
-const ws = new WebSocket(site.webSocketDebuggerUrl);
-await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; setTimeout(() => rej(new Error('ws超时')), 3000); });
-let id = 0; const pending = new Map();
-ws.onmessage = e => { const m = JSON.parse(e.data); if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } };
-const send = (method, params = {}) => new Promise(res => { const i = ++id; pending.set(i, res); ws.send(JSON.stringify({ id: i, method, params })); setTimeout(() => { if (pending.has(i)) { pending.delete(i); res({ timeout: true }); } }, 8000); });
-const ev = async expr => { const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }); if (r.timeout) throw new Error('eval超时'); return r.result?.result?.value; };
-
-// 0分确认：取消勾选就不会弹确认框（真站实测）
-async function disableZeroConfirm() {
-  await ev(`(() => { const cb=document.getElementById('lbl0OK')||document.querySelector('input.zeroCheck'); if(cb&&cb.checked)cb.click(); return 1; })()`);
-}
-
-// 抓当前卷原图（SITE_IMAGE_CODE核心判据）
+// 抓当前卷原图 + 密号（页面链路统一走 _shared/image.mjs / _shared/review.mjs）
 async function grabCurrent() {
-  return await ev(`(async () => {
-    const box=document.querySelector('#imageFullScreen')||document.querySelector('img[data-stu]');
-    const el=box&&box.tagName==='IMG'?box:((box&&box.querySelector('img'))||document.querySelector('#imageFullScreen img'));
-    if(!el)return{ok:false,err:'无答题卡img'};
-    let src=el.currentSrc||el.src||''; try{src=new URL(src,location.href).href;}catch(e){}
-    if(!/markpic|\\/scan\\//i.test(src))return{ok:false,err:'src非markpic/scan'};
-    if(!(el.naturalWidth>0)||!el.complete)await new Promise(res=>{let d=false;const f=()=>{if(!d){d=true;res();}};el.addEventListener('load',f,{once:true});el.addEventListener('error',f,{once:true});const p=setInterval(()=>{if(el.naturalWidth>0&&el.complete){clearInterval(p);f();}},200);setTimeout(()=>{clearInterval(p);f();},5000);});
-    if(!(el.naturalWidth>0))return{ok:false,err:'图片未解码'};
-    if(el.naturalWidth<500||el.naturalHeight<150)return{ok:false,err:'非原图 '+el.naturalWidth+'x'+el.naturalHeight};
-    const m=(document.body.innerText||'').match(/密号[：:]\\s*([A-Za-z0-9]+)/);
-    return{ok:true,src,w:el.naturalWidth,h:el.naturalHeight,secret:m?m[1]:''};
-  })()`);
+  const img = await grabCurrentImage(cdp);
+  if (!img || !img.ok) return img;
+  const secret = (await readDisplayedSecret(cdp)) || '';
+  return { ...img, secret };
 }
 
 // 进任务：如果不在答题卡页、在 /mark/ 任务列表，就点"开始阅卷"
@@ -113,13 +75,10 @@ async function enterTaskIfNeeded() {
   return { ok: true, already: false };
 }
 
-// 提交当前分数
+// 提交当前分数（取消0分确认 + 填分提交统一走 _shared/review.mjs）
 async function submitCurrent(v) {
-  if (Number(v) === 0) await disableZeroConfirm();
-  else { // 非0分：确保0分确认勾选不影响（取消掉更保险）
-    await ev(`(() => { const cb=document.getElementById('lbl0OK')||document.querySelector('input.zeroCheck'); if(cb&&cb.checked)cb.click(); return 1; })()`);
-  }
-  await ev(`(() => { const inp=document.querySelector('input.ipt_score'); if(!inp)return 0; inp.value=${JSON.stringify(String(v))}; inp.dispatchEvent(new Event('input',{bubbles:true})); inp.dispatchEvent(new Event('change',{bubbles:true})); const b=document.getElementById('submitMark'); if(b)b.click(); return 1; })()`);
+  await clearZeroConfirm(cdp);
+  await fillScoreAndSubmit(cdp, v);
   await sleep(2000);
 }
 
@@ -147,5 +106,5 @@ for (let i = 0; i < COUNT; i++) {
     log({ i, ok: true, mode, secret: oldSecret, next: newSecret, score: v, file, at: new Date().toISOString() });
   } catch (e) { log({ i, ok: false, err: String(e && e.message || e).slice(0, 100) }); break; }
 }
-ws.close();
+cdp.close();
 console.log('完成');

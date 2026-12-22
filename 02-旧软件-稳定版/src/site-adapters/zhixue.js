@@ -1,0 +1,526 @@
+/*
+ * 智学网站点适配器。
+ *
+ * 所有“只在智学网成立”的事情都放这里：登录状态、任务列表、题号切换、答题卡、
+ * 得分框、提交/换卷。主流程只调用统一接口，不再把智学网的 selector 和路径判断散落到
+ * main.js / app.js。pageOp 会被 Function#toString 原样送进受控窗口执行，必须保持自包含。
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.SiteAdaptersZhixue = factory();
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
+
+  async function pageOp(op, arg) {
+    const clean = s => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const getFrame = () => {
+      try {
+        const fs = Array.from(document.querySelectorAll('iframe'));
+        for (const f of fs) {
+          try {
+            const d = f.contentDocument;
+            if (d && d.body) return f;
+          } catch (e) {}
+        }
+      } catch (e) {}
+      return null;
+    };
+    let frame = getFrame();
+    let D = frame && frame.contentDocument ? frame.contentDocument : document;
+    let W = (D.defaultView) || window;
+    const refresh = () => {
+      frame = getFrame();
+      D = frame && frame.contentDocument ? frame.contentDocument : document;
+      W = (D.defaultView) || window;
+    };
+    const q = s => { try { return D.querySelector(s); } catch (e) { return null; } };
+    const qa = s => { try { return Array.from(D.querySelectorAll(s)); } catch (e) { return []; } };
+    const txt = el => (el ? clean(el.innerText || el.textContent || '') : '');
+    const visible = el => {
+      if (!el) return false;
+      try {
+        const r = el.getBoundingClientRect();
+        const s = W.getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
+      } catch (e) { return false; }
+    };
+    const currentQuestionNo = () => {
+      const t = (q('#currentTopicIndex') && q('#currentTopicIndex').textContent) || '';
+      let m = String(t).match(/(\d+)/);
+      if (m) return m[1];
+      const inp = qa('input[id^="txt_marking_"]').find(visible) || q('input[id^="txt_marking_"]');
+      m = inp && String(inp.id || '').match(/txt_marking_(\d+)/);
+      return m ? m[1] : '';
+    };
+    const questionInput = () => {
+      const no = currentQuestionNo();
+      return (no && q('#txt_marking_' + no)) || qa('input.scores[type="text"]').find(visible) || q('input.scores[type="text"]');
+    };
+    const markingPaperId = () => {
+      const u = String((W && W.location && W.location.href) || location.href || '');
+      const m = u.match(/[?&#]markingPaperId=([^&#]+)/i);
+      return m ? decodeURIComponent(m[1]) : '';
+    };
+    const paperImageKey = () => {
+      const img = q('img.marking-answer-image');
+      if (!img) return '';
+      const src = String(img.currentSrc || img.src || '');
+      if (!src) return '';
+      let name = '';
+      try { name = decodeURIComponent(new URL(src, location.href).pathname.split('/').pop() || ''); }
+      catch (e) { name = String(src).split('?')[0].split('/').pop() || ''; }
+      name = name.replace(/\.[^.]+$/, '');
+      const qno = currentQuestionNo();
+      return name ? ((qno ? qno + '-' : '') + name) : '';
+    };
+    const paperKey = () => paperImageKey() || markingPaperId();
+    const isMarking = () => !!(q('img.marking-answer-image') || q('input[id^="txt_marking_"]'));
+    const isTaskList = () => !!(q('.item.masonry-item') && qa('button,a,.el-button').some(e => txt(e) === '阅卷' && visible(e)));
+    const isLogin = () => /\/login(?:\.html|[/?#]|$)/i.test(String(location.href || '')) || (/passport|signin/i.test(String(location.href || '')));
+    const readCard = () => {
+      const card = q('.item.masonry-item') || D;
+      const titleEl = card.querySelector ? card.querySelector('.titleText') : null;
+      const prog = card.querySelector ? card.querySelector('.progress') : null;
+      const ptxt = txt(prog) || txt(D.body).slice(0, 1800);
+      const pm = ptxt.match(/初评已阅(?:量)?(?:\s*\/\s*任务量)?\s*[:：]?\s*([0-9]+)\s*\/\s*([0-9]+)/);
+      const spans = card.querySelectorAll ? Array.from(card.querySelectorAll('.info > span')) : [];
+      const subject = spans.map(txt).find(t => /^(语文|数学|英语|物理|化学|生物|生物学|政治|历史|地理|科学|信息技术)/.test(t)) || '';
+      const infoText = spans.map(txt).join(' ');
+      const timeMatch = infoText.match(/考试时间\s*[:：]\s*([0-9-]+)/);
+      return {
+        title: txt(titleEl),
+        total: pm ? Number(pm[2]) : 0,
+        readCount: pm ? Number(pm[1]) : 0,
+        subjectText: subject,
+        teacherText: txt(q('#userName')),
+        examTime: timeMatch ? timeMatch[1] : ''
+      };
+    };
+    const questionTasks = () => {
+      const out = [], seen = new Set();
+      for (const a of qa('#topicList a')) {
+        const no = clean(a.textContent || a.innerText || a.getAttribute('data-no') || '');
+        if (!/^\d+$/.test(no) || seen.has(no)) continue;
+        seen.add(no);
+        out.push({ no, fullScore: null, total: 0, distributed: 0, readCount: 0, rowIdx: out.length, title: '' });
+      }
+      return out;
+    };
+    const assignment = () => {
+      if (isMarking()) {
+        const no = currentQuestionNo();
+        const inp = questionInput();
+        const ph = inp ? String(inp.getAttribute('placeholder') || '') : '';
+        const phm = ph.match(/(\d+(?:\.\d+)?)/);
+        const sc = inp ? Number(inp.getAttribute('score')) : NaN;
+        const fullScore = phm ? Number(phm[1]) : (Number.isFinite(sc) ? sc : null);
+        const card = readCard();
+        return {
+          ok: true,
+          items: no ? [{ no, title: '', fullScore }] : [],
+          questionTitle: no,
+          fullScore,
+          totalPapers: card.total,
+          readCount: card.readCount,
+          avgScore: 0,
+          taskList: false,
+          pageTitle: D.title || document.title,
+          subjectText: card.subjectText,
+          teacherText: card.teacherText,
+          examTitle: card.title || '',
+          questions: questionTasks()
+        };
+      }
+      if (isTaskList()) {
+        const c = readCard();
+        return { ok: true, items: [], questionTitle: '', fullScore: null, totalPapers: c.total, readCount: c.readCount, avgScore: 0, taskList: true, pageTitle: D.title || document.title, subjectText: c.subjectText, teacherText: c.teacherText, examTitle: c.title };
+      }
+      return { ok: false, items: [], totalPapers: 0, readCount: 0, taskList: false, pageTitle: D.title || document.title, error: '智学网当前不在任务列表或阅卷页' };
+    };
+    const waitMarking = async (ms) => {
+      const end = Date.now() + (ms || 5000);
+      while (Date.now() < end) {
+        refresh();
+        if (isMarking()) return true;
+        await sleep(300);
+      }
+      return false;
+    };
+    const selectQuestion = async (no) => {
+      const want = String(no || '').replace(/^第/, '').replace(/题$/, '').trim();
+      if (!want) return { ok: true, unchanged: true, questionNo: currentQuestionNo() };
+      if (currentQuestionNo() === want) return { ok: true, already: true, questionNo: want };
+      const a = qa('#topicList a').find(el => clean(el.textContent || el.innerText || '') === want);
+      if (!a) return { ok: false, error: '智学网题目列表中没有题号 ' + want };
+      // 题目列表经常折叠在“第N题 共X题”标题下，先点开再点题号。
+      const list = q('#topicList');
+      const listHidden = list ? W.getComputedStyle(list).display === 'none' || W.getComputedStyle(list).visibility === 'hidden' : false;
+      if (listHidden) {
+        const toggle = q('#currentTopic') || (q('#currentTopicIndex') && q('#currentTopicIndex').closest('div,button,a'));
+        if (toggle) { try { toggle.click(); } catch (e) {} await sleep(250); }
+      }
+      refresh();
+      const a2 = qa('#topicList a').find(el => clean(el.textContent || el.innerText || '') === want) || a;
+      try { a2.click(); } catch (e) { return { ok: false, error: '点击题号失败：' + (e && e.message) }; }
+      await sleep(900);
+      refresh();
+      return { ok: currentQuestionNo() === want, questionNo: currentQuestionNo(), want };
+    };
+
+    // 智学网“回评”是独立的阅卷记录面板，和阅卷页共用同一个受控窗口。
+    // 这里全部只按可见文字、题号输入框和列表编号定位，不依赖旧站的 #reviewList/#reviewRows。
+    const reviewRows = () => qa('li[name="reMarkTopic"]').filter(visible);
+    const reviewRowNo = li => {
+      if (!li) return '';
+      const d = li.querySelector('div');
+      return clean((d || li).innerText || (d || li).textContent || '');
+    };
+    const reviewRowScore = li => {
+      if (!li) return null;
+      const m = String(li.innerText || li.textContent || '').match(/(\d+(?:\.\d+)?)\s*分/);
+      return m ? Number(m[1]) : null;
+    };
+    const reviewPageNo = () => {
+      const el = q('#currentPageIndex');
+      const m = clean(txt(el) || (el && el.value) || '').match(/\d+/);
+      if (m) return Number(m[0]);
+      return reviewRows().length ? 1 : 0;
+    };
+    // 提交回评后，智学网偶尔弹出“本次批改成绩已提交，是否继续重阅”的确认框。
+    // 这个按钮文字是“继续重阅”，点它才能回到列表继续下一份。
+    const continueRecheck = () => {
+      const b = qa('button,.el-button,.el-message-box__btns a,.el-message-box__btns button').find(el =>
+        clean(txt(el)) === '继续重阅' && visible(el)
+      );
+      if (b) { try { b.click(); return true; } catch (e) {} }
+      return false;
+    };
+    const openReviewPanel = async () => {
+      refresh();
+      if (reviewRows().length) return true;
+      const link = q('.nvatool_li4 a') ||
+        qa('a,button,li,span').filter(el => visible(el) && clean(txt(el)) === '阅卷记录').map(el => el.closest('a,button,li') || el)[0] ||
+        q('a[href*="review"], a[href*="record"]');
+      if (!link) return false;
+      try { link.click(); } catch (e) { return false; }
+      for (let i = 0; i < 30; i++) {
+        await sleep(250);
+        refresh();
+        if (reviewRows().length) return true;
+      }
+      return false;
+    };
+    const waitReviewRow = async (rowNo, ms) => {
+      const end = Date.now() + (ms || 6000);
+      while (Date.now() < end) {
+        refresh();
+        const li = reviewRows().find(el => reviewRowNo(el) === String(rowNo));
+        if (li) return li;
+        await sleep(200);
+      }
+      return null;
+    };
+
+    if (op === 'status') {
+      const card = readCard();
+      const marking = isMarking();
+      const taskList = !marking && isTaskList();
+      const loginPage = !marking && !taskList && isLogin();
+      const full = message => clean(message);
+      const subjectText = marking ? (card.subjectText || '') : (card.subjectText || '');
+      return {
+        ok: true,
+        hasPaper: marking,
+        hasEditor: marking,
+        hasAssignment: marking,
+        loginPage,
+        taskList,
+        allDone: false,
+        ready: marking,
+        questions: questionTasks(),
+        currentQuestionNo: currentQuestionNo(),
+        examTitle: card.title || '',
+        pathname: String(location.pathname || ''),
+        url: String(location.href || ''),
+        title: document.title || '',
+        frameTitle: D.title || '',
+        questionTitle: currentQuestionNo() ? '第' + currentQuestionNo() + '题' : '',
+        maxScoreText: '',
+        totalPapers: card.total,
+        readCount: card.readCount,
+        avgScore: 0,
+        subjectText,
+        teacherText: card.teacherText,
+        dataKeys: [],
+        bodyText: clean(D.body ? D.body.innerText : '').slice(0, 2000)
+      };
+    }
+    if (op === 'assignment') return assignment();
+    if (op === 'tasks') {
+      refresh();
+      if (isMarking()) {
+        const c = readCard();
+        const tasks = questionTasks();
+        return { ok: tasks.length > 0, tasks, pathname: String(location.pathname || ''), count: tasks.length, subjectText: c.subjectText, teacherText: c.teacherText, examTitle: c.title, totalPapers: c.total, readCount: c.readCount };
+      }
+      // 任务列表只有一场考试，题号必须点阅卷后从阅卷页的题号列表读取。
+      const c = readCard();
+      return { ok: false, tasks: [], pathname: String(location.pathname || ''), count: 0, needMarking: true, totalPapers: c.total, readCount: c.readCount, subjectText: c.subjectText, teacherText: c.teacherText, examTitle: c.title };
+    }
+    if (op === 'clickTask') {
+      refresh();
+      const target = String(arg && typeof arg === 'object' ? (arg.targetNo || '') : (arg || ''));
+      if (isMarking()) {
+        if (target) { const sr = await selectQuestion(target); if (!sr.ok) return sr; }
+        return { ok: true, alreadyMarking: true, questionNo: currentQuestionNo(), paperId: markingPaperId() };
+      }
+      if (isTaskList()) {
+        const btn = qa('button,a,.el-button').find(e => txt(e) === '阅卷' && visible(e));
+        if (!btn) return { ok: false, error: '智学网任务列表没有可见的「阅卷」按钮' };
+        try { btn.click(); } catch (e) { return { ok: false, error: '点击阅卷失败：' + (e && e.message) }; }
+        const entered = await waitMarking(6000);
+        if (!entered) return { ok: false, error: '点击阅卷后未进入阅卷页' };
+        if (target) { const sr = await selectQuestion(target); if (!sr.ok) return sr; }
+        return { ok: true, clicked: true, questionNo: currentQuestionNo(), paperId: markingPaperId() };
+      }
+      return { ok: false, error: '智学网当前既不是任务列表也不是阅卷页' };
+    }
+    if (op === 'paper') {
+      refresh();
+      const img = q('img.marking-answer-image');
+      if (!img) return { ok: false, error: '智学网当前不是答题卡阅卷页' };
+      const inp = questionInput();
+      const ph = inp ? String(inp.getAttribute('placeholder') || '') : '';
+      const phm = ph.match(/(\d+(?:\.\d+)?)/);
+      const sc = inp ? Number(inp.getAttribute('score')) : NaN;
+      const fullScore = phm ? Number(phm[1]) : (Number.isFinite(sc) ? sc : null);
+      const src = String(img.currentSrc || img.src || '');
+      const id = markingPaperId();
+      const key = paperKey();
+      return {
+        ok: true,
+        no: key || id,
+        paperId: id,
+        url: src,
+        secret: '',
+        title: currentQuestionNo() ? '第' + currentQuestionNo() + '题' : '',
+        fullScore,
+        pageTitle: D.title || document.title,
+        pathname: String(location.pathname || ''),
+        questionNo: currentQuestionNo()
+      };
+    }
+    if (op === 'image') {
+      refresh();
+      const img = q('img.marking-answer-image');
+      if (!img) return { ok: false, error: '智学网当前不是答题卡阅卷页' };
+      const inp = questionInput();
+      const ph = inp ? String(inp.getAttribute('placeholder') || '') : '';
+      const phm = ph.match(/(\d+(?:\.\d+)?)/);
+      const sc = inp ? Number(inp.getAttribute('score')) : NaN;
+      const fullScore = phm ? Number(phm[1]) : (Number.isFinite(sc) ? sc : null);
+      const src = String(img.currentSrc || img.src || '');
+      const r = img.getBoundingClientRect();
+      const fr = (frame && frame.getBoundingClientRect) ? frame.getBoundingClientRect() : { left: 0, top: 0 };
+      return {
+        ok: false, needCapture: true, src, url: src,
+        no: paperKey() || markingPaperId(), paperId: markingPaperId(), secret: '',
+        title: currentQuestionNo() ? '第' + currentQuestionNo() + '题' : '',
+        fullScore, rect: { x: Math.max(0, Math.round(fr.left + r.left)), y: Math.max(0, Math.round(fr.top + r.top)), width: Math.max(1, Math.round(r.width)), height: Math.max(1, Math.round(r.height)) },
+        questionNo: currentQuestionNo()
+      };
+    }
+    if (op === 'fillScore') {
+      refresh();
+      const inp = questionInput();
+      if (!inp) return { ok: false, error: '未找到智学网得分输入框' };
+      const v = String(arg == null ? '' : arg);
+      try { inp.focus(); } catch (e) {}
+      try {
+        const setter = Object.getOwnPropertyDescriptor(W.HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, v);
+      } catch (e) { inp.value = v; }
+      try { inp.dispatchEvent(new W.Event('input', { bubbles: true })); } catch (e) {}
+      try { inp.dispatchEvent(new W.Event('change', { bubbles: true })); } catch (e) {}
+      try { inp.dispatchEvent(new W.Event('blur', { bubbles: true })); } catch (e) {}
+      return { ok: true, value: inp.value, questionNo: currentQuestionNo() };
+    }
+    if (op === 'submitScore') {
+      refresh();
+      const inp = questionInput();
+      if (!inp) return { ok: false, error: '未找到智学网得分输入框' };
+      const val = arg && typeof arg === 'object' ? arg.score : arg;
+      const v = String(val == null ? '' : val);
+      try {
+        const setter = Object.getOwnPropertyDescriptor(W.HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, v);
+      } catch (e) { inp.value = v; }
+      for (const ev of ['input', 'change', 'blur']) { try { inp.dispatchEvent(new W.Event(ev, { bubbles: true })); } catch (e) {} }
+      await sleep(120);
+      const btn = q('#bnt_save') || qa('button').find(b => txt(b).replace(/\s+/g, '') === '提交分数');
+      if (!btn) return { ok: false, error: '未找到智学网「提交分数」按钮' };
+      try { btn.click(); } catch (e) { return { ok: false, error: '点击提交分数失败：' + (e && e.message) }; }
+      await sleep(700);
+      refresh();
+      // 最后一份交完，智学网会弹「您该题任务量已完成，请选择继续多阅或切换到下一题?」。
+      // 这个弹窗会挡住已阅数的异步回写（85/86 停在 85），外层 waitTailSubmitAccepted 等不到
+      // readCount 增加（allDone 恒为 false），就会把已经收分的这份判成 unverified，本地卡在未提交。
+      // 点「继续多阅」而不是「切换下一题」，留在本页让站点完成收分并刷出 86/86。
+      let continuedTaskDone = false;
+      for (let i = 0; i < 8 && !continuedTaskDone; i++) {
+        if (!/任务量已完成|继续多阅|切换到下一题/.test(txt(D.body))) { await sleep(200); continue; }
+        const cont = qa('button, a, span, div').filter(n => visible(n) && txt(n) === '继续多阅')
+          .sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length)[0];
+        if (cont) {
+          try { cont.click(); continuedTaskDone = true; } catch (e) {}
+          await sleep(900);
+          refresh();
+          break;
+        }
+        await sleep(200);
+      }
+      const err = qa('.el-message, .el-message-box, .el-notification').map(txt).filter(Boolean).join(' | ');
+      return { ok: true, done: true, questionNo: currentQuestionNo(), paperId: markingPaperId(), message: err, continuedTaskDone };
+    }
+    if (op === 'waitNext') {
+      const paid = arg && typeof arg === 'object' ? arg : {};
+      const old = String(paid.oldNo || arg || '');
+      const limit = Number(paid.timeout) > 0 ? Number(paid.timeout) : 15000;
+      const t0 = Date.now();
+      while (Date.now() - t0 < limit) {
+        await sleep(400);
+        refresh();
+        const id = markingPaperId();
+        const key = paperKey();
+        if (isMarking() && key && key !== old) return { ok: true, no: key, paperId: id, questionNo: currentQuestionNo() };
+        if (!isMarking() && isTaskList()) return { ok: true, allDone: false, no: '', page: 'task-list' };
+      }
+      return { ok: false, error: '等待智学网换卷超时', current: markingPaperId() };
+    }
+    if (op === 'goTaskList') {
+      refresh();
+      if (isTaskList()) {
+        const c = readCard();
+        return { ok: true, taskList: true, already: true, totalPapers: c.total, readCount: c.readCount, subjectText: c.subjectText, teacherText: c.teacherText };
+      }
+      if (isMarking()) return { ok: true, taskList: false, already: true, marking: true };
+      if (isLogin()) return { ok: false, error: '智学网尚未登录', loginPage: true };
+      const topItems = Array.from(document.querySelectorAll('.sub-menu-item, .sub-menu-label, a, button'));
+      const target = topItems.find(el => {
+        if (clean(el.innerText || el.textContent || '') !== '考试阅卷') return false;
+        try { return el.getBoundingClientRect().width > 0 && window.getComputedStyle(el).display !== 'none'; } catch (e) { return false; }
+      });
+      if (!target) return { ok: false, error: '未找到智学网考试阅卷入口' };
+      const clickEl = target.closest('.sub-menu-item') || target;
+      try { clickEl.click(); } catch (e) { return { ok: false, error: '点击考试阅卷失败：' + (e && e.message) }; }
+      return { ok: true, clicked: true, taskList: false };
+    }
+    if (op === 'gotoPaper') return { ok: false, error: '智学网按卷号跳转暂未适配' };
+    if (op === 'reviewSelect') {
+      // arg: { row: 网站“阅卷记录”里的编号（1..total）, attempt?: 1 }
+      const rowNo = Number(arg && arg.row);
+      if (!Number.isFinite(rowNo) || rowNo < 1) return { ok: false, error: '智学网回评行号无效' };
+      // 智学网记录表翻页是异步的：页码先变，表格仍可能停在旧数据并显示
+      // “数据获取中，请稍后”。必须等加载提示真正消失，否则会点到旧行/旧分数。
+      const reviewLoading = () => qa('.change_content').some(el => visible(el) && /数据获取中/.test(String(el.textContent || '')));
+      const waitReviewIdle = async (timeoutMs) => {
+        const started = Date.now();
+        for (;;) {
+          refresh();
+          if (!reviewLoading()) return true;
+          if (Date.now() - started >= timeoutMs) return false;
+          await sleep(200);
+        }
+      };
+      refresh();
+      if (!isMarking()) return { ok: false, error: '智学网当前不在阅卷页，无法打开回评记录' };
+      // 上一次提交可能停在确认框上。先清掉，再打开/定位记录。
+      continueRecheck();
+      await sleep(300);
+      refresh();
+      if (!(await openReviewPanel())) return { ok: false, error: '打不开回评记录：未找到“阅卷记录”按钮或列表未加载' };
+      if (!(await waitReviewIdle(15000))) return { ok: false, error: '回评记录加载超时：仍在“数据获取中”' };
+      const targetPage = Math.ceil(rowNo / 10);
+      let page = reviewPageNo();
+      for (let tries = 0; page !== targetPage && tries < 40; tries++) {
+        refresh();
+        page = reviewPageNo();
+        if (!page) return { ok: false, error: '定位回评记录失败：读不到回评页码' };
+        // 翻页后在循环体内重新读取了页码；若刚好到达目标页，必须立即退出循环，
+        // 否则下一句会把目标页当成“超过目标页”再点一次上一页，形成来回振荡。
+        if (page === targetPage) break;
+        const next = page < targetPage;
+        const btn = q(next ? '#RemarkNext' : '#RemarkPrv');
+        if (!btn) return { ok: false, error: '定位回评记录失败：缺少翻页按钮' };
+        try { btn.click(); } catch (e) { return { ok: false, error: '翻页失败：' + (e && e.message) }; }
+        let moved = false;
+        for (let i = 0; i < 100; i++) {
+          await sleep(200);
+          refresh();
+          if (reviewPageNo() !== page) { moved = true; break; }
+        }
+        if (!moved) return { ok: false, error: '翻页失败：目标第' + targetPage + '页，仍停在第' + reviewPageNo() + '页' };
+        if (!(await waitReviewIdle(20000))) return { ok: false, error: '翻页后数据加载超时：目标第' + targetPage + '页仍在“数据获取中”' };
+      }
+      if (reviewPageNo() !== targetPage) return { ok: false, error: '翻页失败：没有到达第' + targetPage + '页' };
+      if (!(await waitReviewIdle(15000))) return { ok: false, error: '回评记录加载超时：目标第' + targetPage + '页仍在“数据获取中”' };
+      const li = await waitReviewRow(rowNo, 10000);
+      if (!li) return { ok: false, error: '回评记录第' + targetPage + '页没有编号' + rowNo };
+      const beforeScore = reviewRowScore(li);
+      try { li.click(); } catch (e) { return { ok: false, error: '点击回评记录失败：' + (e && e.message) }; }
+      for (let i = 0; i < 100; i++) {
+        await sleep(200);
+        refresh();
+        const current = qa('li[name="reMarkTopic"]').find(el => el.classList && el.classList.contains('cur'));
+        const input = qa('input[id^="txt_marking_"]').find(visible) || q('input[id^="txt_marking_"]');
+        if (current && reviewRowNo(current) === String(rowNo) && input) {
+          return { ok: true, row: rowNo, page: targetPage, questionNo: currentQuestionNo(),
+            beforeScore: beforeScore, currentScore: reviewRowScore(current),
+            inputId: String(input.id || '') };
+        }
+      }
+      return { ok: false, error: '定位回评记录失败：点击第' + rowNo + '行后没有切换到该卷' };
+    }
+    if (op === 'reviewConfirm') {
+      // arg: { row: 编号, score: 期望在列表回读到的分数 }
+      const rowNo = Number(arg && arg.row);
+      const want = Number(arg && arg.score);
+      if (!Number.isFinite(rowNo) || !Number.isFinite(want)) return { ok: false, error: '智学网回评确认参数无效' };
+      // 提交后网站有时先弹确认框；一旦出现就点“继续重阅”，然后再读回列表分数。
+      for (let i = 0; i < 80; i++) {
+        refresh();
+        continueRecheck();
+        const li = reviewRows().find(el => reviewRowNo(el) === String(rowNo));
+        const got = reviewRowScore(li);
+        if (got != null && Math.abs(got - want) < 0.001) return { ok: true, row: rowNo, score: got };
+        await sleep(250);
+      }
+      refresh();
+      const li = reviewRows().find(el => reviewRowNo(el) === String(rowNo));
+      const got = reviewRowScore(li);
+      return { ok: false, error: '回评后记录表没有回读到目标分数 ' + want + '，当前 ' + (got == null ? '未知' : got), row: rowNo, currentScore: got };
+    }
+    return { ok: false, error: '未知智学网页面操作：' + op };
+  }
+
+  function code(op, arg) {
+    return '(' + pageOp.toString() + ')(' + JSON.stringify(String(op)) + ', ' + JSON.stringify(arg === undefined ? null : arg) + ')';
+  }
+
+  return {
+    id: 'zhixue',
+    name: '智学网',
+    match(url) {
+      try { return /(^|\.)zhixue\.com$/i.test(new URL(String(url || '')).hostname); } catch (e) { return false; }
+    },
+    login: {
+      needsTeacherVerify: true,
+      userSelector: '#txtUserName',
+      passSelector: '#txtPassword',
+      submitSelector: '#signup_button'
+    },
+    code,
+    pageOp
+  };
+});

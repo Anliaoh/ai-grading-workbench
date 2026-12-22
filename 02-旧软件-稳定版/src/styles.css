@@ -529,12 +529,6 @@ h1 { font-size:25px; }
 .live-sync .live-label { flex:0 0 auto; font-weight:700; }
 .live-sync #liveSyncText { flex:1; min-width:0; }
 .live-sync #liveSyncTime { flex:0 0 auto; color:#64748b; }
-/* 内嵌阅卷网站时的顶部工具栏（占 height=SITE_TOOLBAR_H，视图从这条下面开始） */
-.site-toolbar { position:fixed; top:0; left:0; right:0; z-index:9999; height:46px; display:flex; align-items:center; gap:12px; padding:0 18px; background:#1f2937; color:#f9fafb; box-shadow:0 2px 8px rgba(0,0,0,.25); }
-.site-toolbar[hidden] { display:none; }
-.site-toolbar .site-toolbar-hint { font-size:13px; color:#d1d5db; }
-/* 视图展示时把软件内容整体下移，避免被工具栏压住 */
-body.site-view-on .app { padding-top:46px; }
 /* 待回评难卷面板 */
 .review-panel { border-color:#fcd34d; }
 .review-panel .panel-head h2 { color:#b45309; }
@@ -975,3 +969,12 @@ body { display:flex; flex-direction:column; height:100vh; overflow:hidden; }
 .api-control-bar.paused { border-color:#fcd34d; background:#fffbeb; color:#92400e; }
 .api-control-bar.paused .api-run-dot { background:#f59e0b; box-shadow:0 0 0 3px rgba(245,158,11,.16); }
 .api-control-bar .api-run-status { flex:1; min-width:140px; color:#4b5563; }
+
+/* 右下角悬浮：查看被软件控制的阅卷网站窗口（静默批改时也可打开，关闭网站窗口即回到工作台） */
+.site-float { position:fixed; right:24px; bottom:26px; z-index:90; display:inline-flex; align-items:center; gap:8px; padding:12px 18px; border:0; border-radius:999px; background:#185fa5; color:#fff; font-size:13px; font-weight:600; letter-spacing:.02em; cursor:pointer; box-shadow:0 10px 26px rgba(24,95,165,.32),0 2px 6px rgba(15,35,70,.18); transition:transform .15s ease, background .15s ease, box-shadow .15s ease; }
+.site-float:hover { background:#0f4c85; transform:translateY(-1px); box-shadow:0 12px 30px rgba(24,95,165,.38); }
+.site-float:active { transform:translateY(0); }
+.site-float:focus-visible { outline:3px solid #93c5fd; outline-offset:2px; }
+.site-float svg { width:18px; height:18px; flex:none; }
+.site-float[hidden] { display:none; }
+@media print { .site-float { display:none !important; } }

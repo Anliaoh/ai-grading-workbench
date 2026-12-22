@@ -2,8 +2,6 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('api', {
   onSiteReady: (cb) => { ipcRenderer.on('site-ready-for-takeover', () => cb()); },
-  // 内嵌网站视图挂载/卸载：用来显示/隐藏顶部的「返回工作台」工具栏
-  onSiteViewVisibility: (cb) => { ipcRenderer.on('site-view-visibility', (e, p) => cb(p)); },
   onWbStartRequested: (cb) => { ipcRenderer.on('wb-start-requested', () => cb()); },
   startFlagState: () => ipcRenderer.invoke('start-flag-state'),
   onFeedbackRecheckReady: (cb) => { ipcRenderer.on('feedback-recheck-ready', (e, p) => cb(p)); },
@@ -128,9 +126,9 @@ contextBridge.exposeInMainWorld('api', {
   sessionRejectUndo: (p) => ipcRenderer.invoke('session-reject-undo', p),
   sessionAuditLevel: (p) => ipcRenderer.invoke('session-audit-level', p),
   sessionMarkSubmitted: (p) => ipcRenderer.invoke('session-mark-submitted', p),
-  tailCleanUnscored: () => ipcRenderer.invoke('tail-clean-unscored'),
+  tailCleanUnscored: (p) => ipcRenderer.invoke('tail-clean-unscored', p || {}),
   sessionApprove: () => ipcRenderer.invoke('session-approve'),
-  sessionFinish: () => ipcRenderer.invoke('session-finish'),
+  sessionFinish: (p) => ipcRenderer.invoke('session-finish', p || {}),
   // 归档：冻结会话、断开网站、清空剩余待办（成绩与原卷原样保留）
   sessionArchive: () => ipcRenderer.invoke('session-archive'),
 
@@ -140,8 +138,8 @@ contextBridge.exposeInMainWorld('api', {
   clearCredential: (site) => ipcRenderer.invoke('cred-clear', site),
   siteAutofillLogin: () => ipcRenderer.invoke('site-autofill-login'),
   siteCaptureCredentials: () => ipcRenderer.invoke('site-capture-credentials'),
-  siteHideWindow: () => ipcRenderer.invoke('site-hide-window'),
-  siteShowWindow: () => ipcRenderer.invoke('site-show-window'),
+  siteHideWindow: (p) => ipcRenderer.invoke('site-hide-window', p),
+  siteShowWindow: (p) => ipcRenderer.invoke('site-show-window', p),
   // 短暂露一下受控窗口（不抢焦点、几秒自动收回），换卷卡顿时用，不会破坏静默
   sitePeek: (p) => ipcRenderer.invoke('site-peek', p),
   confirmGradingInfo: (payload) => ipcRenderer.invoke('confirm-grading-info', payload),
@@ -171,10 +169,13 @@ contextBridge.exposeInMainWorld('api', {
   siteCapture: () => ipcRenderer.invoke('site-capture'),
   siteFillScore: (score) => ipcRenderer.invoke('site-fill-score', score),
   siteSubmitScore: (score, opts) => ipcRenderer.invoke('site-submit-score', (opts && opts.review) ? { score, review: true } : score),
+  siteZhixueReview: (p) => ipcRenderer.invoke('site-zhixue-review', p),
   siteWaitNext: (no, timeout) => ipcRenderer.invoke('site-wait-next', no, timeout),
   paperRefetchImages: (p) => ipcRenderer.invoke('paper-refetch-images', p),
 
   exportCsv: (rows) => ipcRenderer.invoke('export-csv', rows),
+  exportRecordPackage: (sessionId) => ipcRenderer.invoke('export-record-package', sessionId),
+  importRecordPackage: () => ipcRenderer.invoke('import-record-package'),
   exportDiagnostics: () => ipcRenderer.invoke('export-diagnostics'),  // F188：一键导出诊断包到桌面
   tailDiagWrite: (step, detail) => ipcRenderer.invoke('tail-diag-write', step, detail)  // F189：连续判等待诊断
 });

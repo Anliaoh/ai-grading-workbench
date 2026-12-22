@@ -18,6 +18,9 @@ npm start
 | `main.js` | 主进程，全部业务逻辑（巨型文件）：开跑机制、8路派活、接力/wake/relay、回评提交、尾卷、二评三评、API 模式、各种诊断 |
 | `preload.js` | 安全桥接 |
 | `src/app.js` | 渲染进程（界面逻辑） |
+| `src/site-control/review.js` | 浏览器控制公共模块（回评表核对/回评填分/回读，详见 `src/site-control/README.md`） |
+| `src/recheck/state.js` | 二评批次归属/应用去重/二评待定统计规则（app.js 与 main.js 共用，UMD） |
+| `src/records/package.js` | 批阅记录分享包格式/记录清洗规则（main.js 使用，UMD） |
 | `src/index.html` / `styles.css` | 界面与样式 |
 | `assets/` | 图标 |
 | `package.json` | 依赖 + 打包配置（electron-builder） |
