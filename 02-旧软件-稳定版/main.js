@@ -3050,6 +3050,7 @@ function writeTaskState(p) {
     const s = currentSession();
     if (!s) return;
     const v = buildView(s);
+    const cv = v.canonical || {};
     const off = offlineCounts(s);
     const cfg = s.config || {};
     // v401：批完成检测——当前批过卷到上界、且该批 sent/wait 都消化完 → 写 batch-N-done.flag
@@ -3058,7 +3059,7 @@ function writeTaskState(p) {
     if (bi.enabled && !bi.isLast && Number(v.passed || 0) >= bi.upper && off.sent === 0 && off.wait === 0) {
       const flag = path.join(OFFLINE_ROOT, 'batch-' + bi.current + '-done.flag');
       if (!fs.existsSync(flag)) {
-        writeJson(flag, { at: new Date().toISOString(), batch: bi.current, upper: bi.upper, done: v.done });
+        writeJson(flag, { at: new Date().toISOString(), batch: bi.current, upper: bi.upper, done: cv.finalDone });
         writeBatchState(s);
       }
     }
@@ -3123,7 +3124,7 @@ function writeTaskState(p) {
     const nextAction = stage === 'recheck' ? '二评：重开新会话、复制复核指令派新代理做复核'
       : stage === 'tail' ? '尾卷：老师直接看原卷填分（点主按钮），AI 同步画框分类'
       : stage === 'done' ? '本任务已完成'
-      : `一评中期：**无条件给每路有活的路派新子代理**读 pK/instruction.md 接着判（按 dispatch pending + queue.json 兜底，写完 start.flag），网站已阅=${v.siteDone}/${v.total}、已批改(真分)=${v.done}/${v.total}；即使 sent/wait=0 也要派——暂停后子代理全退是正常的，不是二评。`
+      : `一评中期：**无条件给每路有活的路派新子代理**读 pK/instruction.md 接着判（按 dispatch pending + queue.json 兜底，写完 start.flag），网站已阅=${v.siteDone}/${v.total}、已批改(真分)=${cv.finalDone}/${v.total}；即使 sent/wait=0 也要派——暂停后子代理全退是正常的，不是二评。`
         + (Number(v.siteDone) >= Number(v.total) && Number(v.total) > 0 && Number(v.done) < Number(v.total)
           ? ` **注意：网站已阅已到顶(${v.siteDone}/${v.total})但已批改(${v.done})还差一截，差的是0分占位卷——老师在软件点「核对回评表」补分，你不要派一评活去重判它们**` : '');
     writeJson(path.join(OFFLINE_ROOT, 'task-state.json'), {
@@ -3132,9 +3133,10 @@ function writeTaskState(p) {
       stage,   // 唯一权威阶段：grading / tail / recheck / done
       phase, batch: batch && batch.current ? batch.current : 1,
       batchCount: batch && batch.totalBatches ? batch.totalBatches : 1,
-      done: v.done, total: v.total, siteDone: v.siteDone,
+      done: cv.finalDone, todo: cv.todo, total: v.total, siteDone: v.siteDone,
       sent: off.sent, wait: off.wait, graded: off.graded, rescored: off.rescored, undecided: off.undecided,
-      isTail, needAudit: Number(v.feedbackPending || 0), needHard: Number(v.hard || 0),
+      hardReview: off.hardReview, canonical: cv,
+      isTail, needAudit: Number(v.feedbackPending || 0), needHard: Number(v.hardTodo != null ? v.hardTodo : v.hard || 0),
       nextAction,
       wakeSeq: wake && wake.seq ? wake.seq : 0,
       ackSeq: ack && ack.seq ? ack.seq : 0,
@@ -4455,11 +4457,17 @@ ipcMain.handle('session-stats', () => {
     // 尾卷「一卷一阅」是老师逐份确认，不是并行批改进度，仍要排除。
     // F342（老师17:41「速度按回评录入算」）：直接用本地 rescored（真分回评写网站）数当速度基准，
     // 不用 v.done（含网站已阅/外部卷波动）。尾卷是老师逐份确认，排除。
-    speedDone: recs.filter(r => r && (r.offlineState ? r.offlineState === 'rescored' : r.score != null)
-      && !(r.tailPred || r.tailConfirm)).length,
+    // 速度只算软件/子代理真正写回的成绩；老师手动回评、人工确认的尾卷不混进 AI 吞吐。
+    speedDone: v.canonical.speedDone,
     todo: v.todo,
     total: v.total,
     hard: v.hard,
+    hardTodo: v.hardTodo,
+    localDone: v.localDone,
+    passed: v.passed,
+    offline: v.offline,
+    canonical: v.canonical,
+    statusLabel: v.canonical.statusLabel,
     testMode: !!v.testMode,
     avgScore: v.avgScore,
     siteDone: v.siteDone,
@@ -6109,13 +6117,27 @@ function offlineBatchSize(cfg) {
 }
 function offlineRecs(s) { return (s.records || []).filter(r => r && r.offlineState); }
 function offlineCounts(s) {
-  const out = { wait: 0, sent: 0, graded: 0, undecided: 0, rescored: 0, total: 0 };
+  // 显式列出每个终态，避免 hard-review 这类状态没有对应计数槽而被漏掉。
+  const out = { wait: 0, sent: 0, graded: 0, undecided: 0, hardReview: 0, rescored: 0, other: 0, total: 0 };
   for (const r of offlineRecs(s)) {
     const k = String(r.offlineState || '');
-    if (out[k] != null) out[k]++;
+    if (k === 'wait') out.wait++;
+    else if (k === 'sent') out.sent++;
+    else if (k === 'graded') out.graded++;
+    else if (k === 'undecided') out.undecided++;
+    else if (k === 'hard-review') out.hardReview++;
+    else if (k === 'rescored') out.rescored++;
+    else out.other++;
     out.total++;
   }
   return out;
+}
+
+// 只统计软件/子代理真正判出并写回的成绩：老师手动回评、尾卷逐份人工放行不计入 AI 吞吐。
+function machineSpeedRec(r) {
+  if (!r || r.score == null || isTeacherScored(r)) return false;
+  if (r.tailPred || r.tailConfirm || r.tailDirect) return false;
+  return r.offlineState ? r.offlineState === OFFLINE_RESCORED : true;
 }
 
 // 一路现在能不能接新活：只有「批次文件已经没了」才算这一路真的腾空了。
@@ -8908,6 +8930,7 @@ ipcMain.handle('offline-status', () => {
     lanes,
     batchSize: offlineBatchSize(cfg),
     counts,
+    speedDone: s.records.filter(machineSpeedRec).length,
     laneState,
     activeLanes: scoringPending > 0 ? laneState.filter(x => Number(x.pending) > 0).length : 0,
     onlineActive: scoringPending > 0 ? laneState.filter(x => Number(x.pending) > 0 && x.online).length : 0,
@@ -9454,6 +9477,50 @@ function buildView(s) {
   else if (avgFresh && Number.isFinite(siteAvg) && siteAvg > 0) avgScore = Math.round(siteAvg * 10) / 10;
   else if (localAvg != null) avgScore = localAvg;
   else if (Number.isFinite(siteAvg) && siteAvg > 0) avgScore = Math.round(siteAvg * 10) / 10;
+  // 显示用的唯一口径：按“卷实际处在哪个阶段”分桶，不再把占位、难卷、尾卷或别处已阅混成“已批改”。
+  // 旧 done/todo 继续留给动作阈值与兼容逻辑；界面/状态/速度只消费这里的 canonical。
+  const canonicalQueued = offlineAny ? (offline.wait + offline.sent) : 0;
+  const canonicalAwaitingRescore = offlineAny ? offline.graded : 0;
+  const canonicalAwaitingTeacher = s.archived ? 0 : (offlineAny ? hardTodo : pendingJudgement);
+  const canonicalFinalDone = offlineAny ? localDone : done;
+  const canonicalJudged = offlineAny ? Math.max(0, offline.total - offline.wait - offline.sent) : done;
+  const canonicalTodo = Math.max(0, total - canonicalFinalDone);
+  const canonicalTailPending = offlineAny
+    ? Math.max(0, canonicalTodo - canonicalQueued - canonicalAwaitingRescore - canonicalAwaitingTeacher) : 0;
+  const canonicalCollecting = !!(offlineAny && s.offlinePhase === 'collect');
+  const canonicalCollectTarget = Math.max(0, total - offlineKeepTail() - Math.max(0, Number((s.config && s.config.siteExternalRead) || 0)));
+  let canonicalStatus = s.archived ? '已归档' : ({
+    trial: '试阅批改中', running: '正式批改中', done: '已完成',
+    trial_gate: '试阅闸门', audit_gate: '抽检闸门', hard_gate: '难卷闸门', tail_gate: '尾卷核对'
+  })[s.phase] || s.phase || '';
+  if (!s.archived && total > 0) {
+    if (canonicalCollecting) canonicalStatus = passed >= canonicalCollectTarget ? '原卷已收齐' : '正在收集原卷';
+    else if (canonicalTodo === 0) canonicalStatus = '已批改完';
+    else if (canonicalQueued > 0) canonicalStatus = canonicalAwaitingRescore > 0 ? 'AI判分及回写中' : 'AI判分中';
+    else if (canonicalAwaitingRescore > 0) canonicalStatus = '正在回写真分';
+    else if (canonicalAwaitingTeacher > 0) canonicalStatus = '待老师定分';
+    else if (canonicalTailPending > 0) canonicalStatus = '待确认尾卷';
+    else canonicalStatus = '待继续AI批改';
+  }
+  const canonical = {
+    total,
+    passed,
+    judged: canonicalJudged,
+    finalDone: canonicalFinalDone,
+    todo: canonicalTodo,
+    queued: canonicalQueued,
+    awaitingRescore: canonicalAwaitingRescore,
+    awaitingTeacher: canonicalAwaitingTeacher,
+    tailPending: canonicalTailPending,
+    hardTodo,
+    collecting: canonicalCollecting,
+    collectTarget: canonicalCollectTarget,
+    classifyCovered: s.archived ? 0 : classifyCovered,
+    classifyTotal: s.archived ? 0 : classifyTotal,
+    speedDone: s.records.filter(machineSpeedRec).length,
+    progress: total > 0 ? Math.min(1, canonicalFinalDone / total) : 0,
+    statusLabel: canonicalStatus
+  };
   return {
     phase: s.phase,
     testMode: IS_TEST_MODE,
@@ -9518,8 +9585,9 @@ function buildView(s) {
       batchSize: offlineBatchSize(s.config || {}),
       lanes: offlineLanes(s.config || {})
     },
+    canonical,
     pending: gate ? gate.unresolved.length : 0,
-    progress: total > 0 ? Math.min(1, done / total) : 0,
+    progress: canonical.progress,
     gate
   };
 }

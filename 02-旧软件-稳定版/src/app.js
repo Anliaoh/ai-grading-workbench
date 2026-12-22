@@ -259,15 +259,15 @@ async function reportLiveProgress(patch = {}) {
     await window.api.reportLiveProgress({
       // 工作台不是「第 1 步登录账号」；给外部观察者明确标成工作台/批改阶段
       step: inDashboard ? 4 : wsStep,
-      stepLabel: inDashboard ? ((currentView && currentView.phaseLabel) || '阅卷工作台') : (WS_STEP_LABELS[wsStep] || ''),
+      stepLabel: inDashboard ? ((currentView && currentView.canonical && currentView.canonical.statusLabel) || (currentView && currentView.phaseLabel) || '阅卷工作台') : (WS_STEP_LABELS[wsStep] || ''),
       view: inDashboard ? 'dashboard' : 'workspace',
       subject: String(cfg.subject || ($('wsSubject') && $('wsSubject').value) || '').trim(),
       total: Number(($('wsTotal') && $('wsTotal').value) || cfg.totalPapers || 0),
-      done: Number((currentView && currentView.done) || 0),
-      todo: Number((currentView && currentView.todo) || 0),
+      done: Number((currentView && currentView.canonical && currentView.canonical.finalDone) || 0),
+      todo: Number((currentView && currentView.canonical && currentView.canonical.todo) || 0),
       pending: Number((currentView && currentView.pending) || 0),
       hard: hardTodoOf(currentView),
-      phase: String((currentView && currentView.phaseLabel) || ''),
+      phase: String((currentView && currentView.canonical && currentView.canonical.statusLabel) || (currentView && currentView.phaseLabel) || ''),
       // 关键：告诉主进程「现在是真在批改」还是「只是界面在刷新」。
       // 不带这个字段，主进程会把任意一次渲染当成在批改，disk 上残留的旧 task.json 就会被误报成「卡住」。
       running: !!running,
@@ -349,20 +349,39 @@ function sessionTaskLabel(s) {
   return [subject, task, teacher].filter(Boolean).join(' · ');
 }
 
+// 主进程 canonical 是显示口径唯一来源；保留一份只读兜底，避免热更新时旧快照短暂缺字段。
+function canonicalView(v) {
+  const o = v || currentView || {};
+  if (o.canonical) return o.canonical;
+  const total = Number(o.total) || 0;
+  const off = o.offline || {};
+  const offlineAny = !!off.enabled;
+  const queued = offlineAny ? Number(off.wait || 0) + Number(off.sent || 0) : 0;
+  const awaitingRescore = offlineAny ? Number(off.graded || 0) : 0;
+  const finalDone = offlineAny ? Number(o.localDone) || 0 : Number(o.done) || 0;
+  const awaitingTeacher = hardTodoOf(o);
+  const todo = Math.max(0, total - finalDone);
+  return {
+    total, passed: Number(o.passed) || 0,
+    judged: offlineAny ? Math.max(0, Number(off.total || 0) - queued) : Number(o.done) || 0,
+    finalDone, todo, queued, awaitingRescore, awaitingTeacher,
+    tailPending: offlineAny ? Math.max(0, todo - queued - awaitingRescore - awaitingTeacher) : 0,
+    hardTodo: awaitingTeacher,
+    collecting: !!(offlineAny && currentSession && currentSession.offlinePhase === 'collect'),
+    collectTarget: Math.max(0, total - offlineKeepTail() - Math.max(0, Number((cfg && cfg.siteExternalRead) || 0))),
+    classifyCovered: Number(o.classifyCovered) || 0, classifyTotal: Number(o.classifyTotal) || 0,
+    speedDone: Number(o.speedDone != null ? o.speedDone : (offlineAny ? Number(o.localDone) || 0 : finalDone)),
+    progress: total > 0 ? Math.min(1, finalDone / total) : 0,
+    statusLabel: o.statusLabel || o.phaseLabel || ''
+  };
+}
+
 function sessionCountText(v) {
   const view = v || currentView || {};
-  const local = Number(view.localDone);
-  const site = Number(view.siteDone);
-  const done = Number(view.done) || 0;
-  const total = Number(view.total) || 0;
-  if (!total) return '';
-  const shownDone = view.offlinePassedOnly ? PLACEHOLDER_MARK : done;
-  if (Number.isFinite(local) && Number.isFinite(site) && site > local) {
-    // F264（老师 23:50「已阅没把网站数据最优先吗」）：这里原来显示 shownDone（扣占位的已批改743），
-    // 却标成"网站已阅"——真实网站已阅是 site(826)。标签必须对上真值，否则老师看到假数字。
-    return `网站已阅 ${Number.isFinite(site) ? site : shownDone}/${total} · 本次记录 ${local}`;
-  }
-  return `已批 ${shownDone}/${total}`;
+  const c = canonicalView(view);
+  if (!c.total) return '';
+  if (c.collecting) return `原卷已收 ${c.passed}/${c.total}`;
+  return `已批改 ${c.finalDone}/${c.total} · 待批改 ${c.todo}`;
 }
 
 function switchView(name) {
@@ -1282,6 +1301,14 @@ async function refreshStats(force) {
     siteDone: st.siteDone,
     offlinePassedOnly: !!st.offlinePassedOnly
   };
+  if (st.canonical) {
+    Object.assign(currentView, {
+      canonical: st.canonical, statusLabel: st.statusLabel,
+      hardTodo: st.hardTodo, localDone: st.localDone, passed: st.passed,
+      offline: st.offline || currentView.offline, speedDone: st.speedDone
+    });
+  }
+  const cv = canonicalView(currentView);
   // 评分会话掉线 + 缓冲顶满时，主按钮不能再写「继续批改」，否则老师会一直空点。
   await checkGradeSessionDown(force);
   // 同类卷子代理顺手复核的矛盾结论：5 秒节流，只落本地状态，不回评网站。
@@ -1315,10 +1342,10 @@ async function refreshStats(force) {
   set('mTotal', st.total);
   // F313（老师「上下两个数字不统一」）：refreshStats 每轮覆盖数字，收集期必须也走收集口径，
   // 否则把 renderSession 写的"已收集142"覆盖回"已批改741"。与 renderSession 同一判据。
-  if (collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done') {
+  if (cv.collecting && currentView && !currentView.archived && currentView.phase !== 'done') {
     const extBase = Math.max(0, Number((cfg && cfg.siteExternalRead) || 0));
     const cap = Math.max(0, (Number(currentView.total) || 0) - offlineKeepTail() - extBase);
-    const passed = Number(currentView.passed) || 0;
+    const passed = Number(cv.passed) || 0;
     set('mDoneLabel', '已收集'); set('mDone', passed);
     set('mTodoLabel', '待收集'); set('mTodo', Math.max(0, cap - passed));
     set('mAvgLabel', '均分(未判)'); set('mAvg', '—');
@@ -1326,8 +1353,8 @@ async function refreshStats(force) {
     if ($('mDoneLabel')) $('mDoneLabel').textContent = '已批改';
     if ($('mTodoLabel')) $('mTodoLabel').textContent = '待批改';
     if ($('mAvgLabel')) $('mAvgLabel').textContent = '批改均分';
-    set('mDone', st.offlinePassedOnly ? '—' : st.done);   // 老师 13:04：和均分无数据符号统一为 —
-    set('mTodo', st.todo);
+    set('mDone', cv.finalDone);
+    set('mTodo', cv.todo);
     // 批改均分：网站阅卷界面给多少就显示多少，没有就退回本地真分均值，再没有就 —
     set('mAvg', st.avgScore != null && Number.isFinite(Number(st.avgScore))
       ? Number(st.avgScore).toFixed(1)
@@ -1346,70 +1373,53 @@ async function refreshStats(force) {
   // 老师 16:10 截图：顶部难卷必须和下方「判 N 份」/难卷列表同口径。
   // siteDone−done 把还在 sent/graded 排队的离线卷也算成难卷，列表里却只有 undecided，
   // 所以这里直接用主进程给的 hard（= 真正要老师定分的难卷）。
-  set('mHard', Math.max(0, hardTodoOf(st)));
-  const todoN = Number(st.todo || 0);
-  const totalN = Number(st.total || 0);
+  set('mHard', Math.max(0, cv.awaitingTeacher));
+  const todoN = Number(cv.todo || 0);
+  const totalN = Number(cv.total || 0);
   const siteDoneN = Number(st.siteDone || 0);
-  const doneN = Number(st.done || 0);
-  const hardNow = Math.max(0, hardTodoOf(st));   // 和列表一致的难卷数（只数还要老师定分的）
+  const doneN = Number(cv.finalDone || 0);
+  const hardNow = Math.max(0, cv.awaitingTeacher);   // 和列表一致的难卷数（只数还要老师定分的）
   // F208（老师「未批不是没有真分的卷吗？现在还剩十份没改分」）：未批 = 还没有真分的卷 = todo，
   // 不是「网站没过卷」(total−siteDone)。网站已阅含0分占位/别的老师批的，比真分多，
   // 用 total−siteDone 会少算（老师实际剩10份没改分，却显示9）。改用 todo（total−done，done=录入真分）。
   const ungraded = Math.max(0, todoN);
-  // 老师 2026-12-03 19:10：截图「尾卷 33」是这里 tailNow=todo-hard 算的，
-  // 但那是「待批改减难卷」，根本不是尾卷份数（留尾固定 12）。数字口径和主按钮/横幅打架。
-  // 改用 tailLeftTotal()——和主按钮「判 N 份尾卷」、横幅同源（踩坑表：同数字只留一个来源）。
-  const tailNow = tailLeftTotal();
+  const tailNow = Math.max(0, Number(cv.tailPending || 0));
   // 老师 2026-12-02 13:01：数据卡片不要悬停 tooltip，组成直接排版在数字旁边（可见）
 
   const partsEl = $('mTodoParts');
   if (partsEl) {
-    // F322（老师截图「待收集740下面显示未批212」显示错误）：收集期根本没有"未批"概念
-    // （那212是v.todo=total-done的判分口径，收集期不判分）。收集期小字只显示留尾数。
-    const inCollect = collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done';
+    const inCollect = !!cv.collecting && currentView && !currentView.archived && currentView.phase !== 'done';
     if (inCollect) {
       partsEl.textContent = `留尾 ${offlineKeepTail()}`;
       partsEl.hidden = false;
     } else {
-    // 到没到尾卷用同一个判据（tailPointReached），不再各自算一遍 —— 两处来源必然打架
-    const atTail = tailPointReached({ total: totalN, siteDone: siteDoneN, passed: Number(st.passed || 0) });
-    // 12 小时保护（老师 02:25）：进尾卷后长时间不处理，网站上可能已经被别人批完、回评入口会关，
-    // 尾卷那几份就再也写不回去。只提醒一次，不打断任何流程。
-    try {
-      const since = Date.parse((currentView || {}).tailSince || '');
-      if (atTail && Number.isFinite(since) && Date.now() - since > 12 * 3600 * 1000 && !window.__jyTailLongWarned) {
-        window.__jyTailLongWarned = true;
-        toast(`距进入尾卷已 ${Math.round((Date.now() - since) / 3600000)} 小时，网站上可能已经批完、回评入口会关；请先确认回评入口还在`, true);
+      // 待批改的每一份只属于一个阶段；小字各项必须相加等于大数字 todo。
+      const atTail = tailPointReached({ total: totalN, siteDone: siteDoneN, passed: Number(cv.passed || 0) });
+      try {
+        const since = Date.parse((currentView || {}).tailSince || '');
+        if (atTail && Number.isFinite(since) && Date.now() - since > 12 * 3600 * 1000 && !window.__jyTailLongWarned) {
+          window.__jyTailLongWarned = true;
+          toast(`距进入尾卷已 ${Math.round((Date.now() - since) / 3600000)} 小时，网站上可能已经批完、回评入口会关；请先确认回评入口还在`, true);
+        }
+      } catch (e) {}
+      const secondNow = !!(currentView && currentView.secondRecheck && !currentView.archived);
+      if (secondNow) {
+        const n = Number(window.__secondDone || 0), m = Number(window.__secondTotal || 100);
+        partsEl.textContent = window.__secondComplete ? '二评复核已完成' : `二评复核 ${n}/${m}`;
+        partsEl.hidden = false;
+      } else {
+        const jobs = [];
+        if (cv.queued > 0) jobs.push(`待AI判 ${cv.queued}`);
+        if (cv.awaitingRescore > 0) jobs.push(`待回写 ${cv.awaitingRescore}`);
+        if (hardNow > 0) jobs.push(`难卷 ${hardNow}`);
+        if (tailNow > 0) jobs.push(`尾卷 ${tailNow}`);
+        const rest = Math.max(0, todoN - (Number(cv.queued || 0) + Number(cv.awaitingRescore || 0) + hardNow + tailNow));
+        if (rest > 0) jobs.push(`未批 ${rest}`);
+        if (todoN > 0 && jobs.length === 0) jobs.push(`未批 ${todoN}`);
+        partsEl.textContent = jobs.join(' + ');
+        partsEl.hidden = !jobs.length;
       }
-    } catch (e) {}
-    // 2026-12-05 F018：二评阶段（secondRecheck=true）不显示一评的尾卷/未批——二评没有尾卷设计，
-    // 是全量100份复核。小字改显示「二评 N/M」（N=已出结果数，纯读缓存不额外请求）。
-    const secondNow = !!(currentView && currentView.secondRecheck && !currentView.archived);
-    if (secondNow) {
-      const n = Number(window.__secondDone || 0), m = Number(window.__secondTotal || 100);
-      partsEl.textContent = window.__secondComplete ? '二评复核已完成' : `二评复核 ${n}/${m}`;
-      partsEl.hidden = false;
-    } else if (atTail && hardNow === 0) {
-      // 老师 2026-12-03 19:10 截图「尾卷 33」：改成显示真实剩余尾卷数（和主按钮同源），
-      // 不再用 todo-hard 那个错误口径。全交完显示「尾卷」不带数，避免「尾卷 0」误导。
-      partsEl.textContent = tailNow > 0 ? `尾卷 ${tailNow}` : '尾卷';
-      partsEl.hidden = false;
-    } else if (hardNow > 0) {
-      // F118（2026-12-07 21:37，老师定）：未批数正好等于留尾数时，那部分就是尾卷，文案要写"尾卷 N"而不是"未批 N"。
-      // 原来只看 atTail（done到987才算尾卷期），导致过卷已到988、剩12份明显是留尾时还显示"未批12"误导。
-      const ungradedIsTail = ungraded > 0 && ungraded === offlineKeepTail();
-      partsEl.textContent = atTail
-        ? `难卷 ${hardNow} + 尾卷 ${tailNow}`
-        : (ungradedIsTail ? `尾卷 ${ungraded} + 难卷 ${hardNow}` : `未批 ${ungraded} + 难卷 ${hardNow}`);
-      partsEl.hidden = false;
-    } else if (ungraded > 0 && !atTail) {
-      partsEl.textContent = `未批 ${ungraded}`;
-      partsEl.hidden = false;
-    } else {
-      partsEl.textContent = '';
-      partsEl.hidden = true;
     }
-    }  // F322: inCollect else 结束
   }
   updateStartButton();
   // 老师 2026-12-04 01:51：删掉「先复核同类卷，再继续」横幅——复核是后台活，
@@ -1553,9 +1563,10 @@ async function openClassifyView() {
 function renderClassifyView() {
   const r = classifyData || {};
   const sections = r.sections || [];
+  const cv = canonicalView(currentView || {});
   // 老师 2026-12-02：弹窗头部数字改成和顶部「已批改」完全一致（不再显示未给分数——
   // 那个数含未回评占位卷，会大于已批改，老师看着困惑）。分类内容仍按未给分卷分组，不变。
-  if ($('classifyCount')) $('classifyCount').textContent = String((currentView && currentView.done) || 0);
+  if ($('classifyCount')) $('classifyCount').textContent = String(cv.finalDone || 0);
   if ($('classifyGroups')) $('classifyGroups').textContent = String(r.groupCount || 0);
   // 老师 23:54：子代理漏掉的卷显式提示，不让卷悄悄消失（不放错误粗分）
   if ($('classifyUncovered')) {
@@ -4612,12 +4623,10 @@ function fmtPerPaper(ms) {
   return s ? `${m} 分 ${s} 秒/份` : `${m} 分/份`;
 }
 
-// ---------- 已批改数字的变化速度 ----------
-// 老师说「批改速度与已批改的数字变化速度要有关联」：界面上「已批改」这个数现在严格等于
-// 网站已阅，所以速度就该是这个数涨得多快，而不是我们内部记的耗时（那个数在别人也一起批、
-// 或者回评脉冲的时候会和数字对不上，看着像瞎报）。
-// 采 session-stats 回来的 speedDone（网站已阅扣除尾卷逐份确认），滑动窗口 3 分钟算斜率（份/分钟）。
-// 尾卷「一卷一阅」由老师逐份放行，不计入批阅速度；窗口里没有非尾卷完成时直接不报速率。
+// ---------- AI 真分写回速度 ----------
+// 只数子代理判完后真正写回网站的分；教师回评/定分、尾卷逐份人工确认和网站已阅占位都不算机器产能。
+// speedDone 与主进程 canonical.speedDone 同源（session-stats），滑动窗口 3 分钟算斜率（份/分钟）。
+// 已批改写回数字包含教师确认的最终分，所以这里的速度明确叫“AI 出分速度”，不去冒充网站已阅增量。
 let doneSamples = [];
 function noteDoneSample(done) {
   const n = Number(done);
@@ -4643,12 +4652,16 @@ function fmtRate(r) {
   return r >= 10 ? String(Math.round(r)) : r.toFixed(1);
 }
 
-// 速度按「真正完成」的卷算：
+// 与主进程 machineSpeedRec 同口径；只用于统计，不能参与任何业务计数。
+function isMachineSpeedRecord(r) {
+  if (!r || r.score == null || /教师/.test(String(r.source || ''))) return false;
+  if (r.tailPred || r.tailConfirm || r.tailDirect) return false;
+  return r.offlineState ? r.offlineState === 'rescored' : true;
+}
+// 速度按「机器真正完成」的卷算：
 // - 普通批改：task.json 写入 → result.json 写入（evalMs）；
-// - 离线批改：真分写回完成（offlineRescoredAt）才算「录入」。
-//   录入速度按相邻两次写回完成时间的平均间隔算；不要用
-//   offlineQueuedAt → offlineRescoredAt——那里面包含等 8 路子代理判分的整段排队时间，
-//   会被误读成「一份卷要写回 18 分钟」（老师 2026-12-22 纠正：网站早就换好卷了）。
+// - 离线批改：AI 真分写回完成（offlineRescoredAt），且排除教师回评/尾卷人工。
+//   写回间隔是相邻两次 AI 真分写回完成时间的平均间隔；不是 offlineQueuedAt → offlineRescoredAt 的排队时长。
 function rescorePaceMs(recs) {
   const ts = (recs || [])
     .map(r => new Date(r.offlineRescoredAt || '').getTime())
@@ -4665,29 +4678,27 @@ function gradingSpeedText() {
   // 只取本轮（本次点开始/继续之后）过卷的：中断再开始就是一张白纸，不背上一轮的账。
   const thisRun = all.filter(r => inThisRun(r.offlineQueuedAt, r.createdAt));
   const off = thisRun
-    .filter(r => r.offlineState === 'rescored' && r.offlineQueuedAt && r.offlineRescoredAt && Number.isFinite(new Date(r.offlineRescoredAt).getTime()))
+    .filter(r => isMachineSpeedRecord(r) && r.offlineQueuedAt && r.offlineRescoredAt && Number.isFinite(new Date(r.offlineRescoredAt).getTime()))
     .sort((a, b) => new Date(a.offlineRescoredAt).getTime() - new Date(b.offlineRescoredAt).getTime());
   const avg = arr => arr.reduce((a, b) => a + b, 0) / arr.length;
   if (off.length) {
     const near = off.slice(-20);
     const parts = [];
     if (rateTxt) parts.push(rateTxt);
-    // 判分耗时仍按子代理自报的 judgeMs（看图→写结论）单列，
-    // 与录入写回间隔分开，避免把等子代理的排队时间算进网站写入速度。
-    const judged = thisRun.filter(r => Number(r.offlineJudgeMs) > 0 && r.offlineRescoredAt)
-      .map(r => Number(r.offlineJudgeMs));
+    // 判分耗时按子代理自报的 judgeMs（看图→写结论）单列，样本与上面的已写回真分同集合。
+    const judged = off.map(r => Number(r.offlineJudgeMs)).filter(n => n > 0);
     if (judged.length >= 3) {
       const jAvg = avg(judged.slice(-20));
       window.__jyLastJudgeMs = Number(jAvg) || 0;   // 换卷耗时对比判分速度时要用
-      parts.push(`判分 ${fmtPerPaper(jAvg)}`);
+      parts.push(`判分均耗 ${fmtPerPaper(jAvg)}（近 ${Math.min(20, judged.length)} 份）`);
     }
     const nearPace = rescorePaceMs(near);
     const allPace = rescorePaceMs(off);
-    if (nearPace > 0) parts.push(`录入 ${fmtPerPaper(nearPace)}（近 ${near.length} 份）`);
-    if (allPace > 0 && off.length > near.length) parts.push(`整轮平均 ${fmtPerPaper(allPace)}（${off.length} 份）`);
+    if (nearPace > 0) parts.push(`写回间隔 ${fmtPerPaper(nearPace)}（近 ${near.length} 份）`);
+    if (allPace > 0 && off.length > near.length) parts.push(`本轮均值 ${fmtPerPaper(allPace)}（${off.length} 份）`);
     return parts.join(' · ');
   }
-  const recs = thisRun.filter(r => Number(r.evalMs) > 0);
+  const recs = thisRun.filter(r => isMachineSpeedRecord(r) && Number(r.evalMs) > 0);
   if (!recs.length) return rateTxt || (gradingRunStartedAt ? '本轮统计中…' : '—');
   const near = recs.slice(-20);
   const parts = rateTxt ? [rateTxt] : [];
@@ -4700,14 +4711,17 @@ function gradingSpeedText() {
 function gradingSpeedTitle() {
   const rate = doneRatePerMin();
   const rateTxt = rate > 0
-    ? `近 3 分钟涨 ${fmtRate(rate)} 份/分钟（网站已阅扣掉尾卷逐份确认，只算并行批改进度）`
-    : '最近 3 分钟没有非尾卷录入（或刚开始跑），暂时没有批阅增速；尾卷「一卷一阅」不计速度';
+    ? `近 3 分钟 AI 真分写回净增 ${fmtRate(rate)} 份/分钟`
+    : '最近 3 分钟没有新增 AI 写回真分（或刚开始跑），暂时没有机器出分速度';
   const all = (currentSession && currentSession.records) || [];
   const thisRun = all.filter(r => inThisRun(r.offlineQueuedAt, r.createdAt));
-  const off = thisRun.filter(r => r.offlineState === 'rescored' && r.offlineQueuedAt && r.offlineRescoredAt && Number.isFinite(new Date(r.offlineRescoredAt).getTime())).length;
-  const judged = thisRun.filter(r => Number(r.offlineJudgeMs) > 0 && r.offlineRescoredAt).length;
-  if (!off) return `${rateTxt}；单份耗时只统计本次开始后的 evalMs，中断后重新开始会清零`;
-  return `${rateTxt}；判分=子代理看图到出结论（近 ${Math.min(20, judged)} 份实测）；录入=相邻两次真分写回完成时间的平均间隔（近 ${Math.min(20, off)} 份），不含等子代理判分的排队时间；整轮平均=本次开始后全部已写回份的平均间隔（${off} 份）；换卷耗时单独看“换卷”`;
+  const offList = thisRun.filter(r => isMachineSpeedRecord(r) && r.offlineQueuedAt && r.offlineRescoredAt
+    && Number.isFinite(new Date(r.offlineRescoredAt).getTime()));
+  const off = offList.length;
+  const judged = offList.filter(r => Number(r.offlineJudgeMs) > 0).length;
+  const scope = '只统计本次开始后由 AI 判完并写回的真分；教师回评/定分、尾卷人工确认、已过卷占位均不计入';
+  if (!off) return `${rateTxt}；${scope}；单份耗时只统计本次开始后的 evalMs，中断后重新开始会清零`;
+  return `${rateTxt}；${scope}；判分均耗=子代理自报从看图到得出结论（有 ${judged} 份样本，取近 20 份平均）；写回间隔=相邻两次 AI 真分写完的时间间隔（近 ${Math.min(20, off)} 份），不是单次数据库写入延时，也不含排队等待；本轮均值=本次全部 AI 已写回份的平均写回间隔（${off} 份）；换卷耗时另看“换卷”`;
 }
 
 // ---------- 预计完成时间 ----------
@@ -4727,9 +4741,8 @@ function inThisRun(iso, fallback) {
 }
 function etaObservedRate(status) {
   const c = (status && status.counts) || {};
-  // F342（老师17:41）：速度按**回评录入**算——只认 rescored（真分写回网站）的增量，
-  // 不再把 graded(判完待录)/undecided(判不了)算进吞吐。难卷交老师直判、不算机器速度。
-  const finished = Number(c.rescored) || 0;
+  // 与顶栏阅卷速度同一分子：AI 判完并写回的真分；教师回评/尾卷人工不算机器吞吐。
+  const finished = Number(status && status.speedDone != null ? status.speedDone : c.rescored) || 0;
   const now = Date.now();
   etaSamples.push({ t: now, finished });
   while (etaSamples.length > 60) etaSamples.shift();               // 3 秒一采，最多留 3 分钟
@@ -4750,25 +4763,18 @@ function fmtEtaDur(sec) {
   return m ? `${h} 小时 ${m} 分` : `${h} 小时`;
 }
 function offlineEtaInfo(status) {
-  const c = (status && status.counts) || {};
-  const v = currentView || {};
-  const poolJudge = (Number(c.wait) || 0) + (Number(c.sent) || 0);
-  const rescoring = Number(c.graded) || 0;
-  const undecided = Number(c.undecided) || 0;
+  const cv = canonicalView(currentView || {});
+  // ETA 只估机器还要做完的部分：待AI判 + 已判待写回。老师定分、尾卷核对是人工环节，不给假时间。
+  const poolJudge = Math.max(0, Number(cv.queued) || 0);
+  const rescoring = Math.max(0, Number(cv.awaitingRescore) || 0);
+  const undecided = Math.max(0, Number(cv.awaitingTeacher) || 0);
+  const tailN = Math.max(0, Number(cv.tailPending) || 0);
   const lanesTotal = Number(status && status.lanes) || offlineLanesN() || 1;
-  // 老师 2026-11-30 定的口径：预计结束时间算「所有待批改 - 尾卷」，
-  // 也就是整轮离线阶段还剩多少份，不是只看已经过卷、进池子的那几份。
-  // 旧代码只看 counts.wait/sent/graded，所以还有十几份没过卷时会说「约 2 秒写完」。
-  // 尾卷走「一卷一阅」（另一套 onlineEtaInfo），难卷要老师定分，都不算机器时间。
-  const todo = Math.max(0, Number(v.todo) || 0);
-  const tailN = offlineKeepTail();
-  const etaPages = Math.max(0, todo - tailN);
-  // 池子里的几种状态都还没写回真分，算在 etaPages 里；差额就是还没过卷的。
-  const inPool = poolJudge + rescoring + undecided;
-  const notFed = Math.max(0, etaPages - inPool);
-  const judging = poolJudge + notFed;
+  const etaPages = poolJudge + rescoring;
+  const judging = poolJudge;
   const pending = judging + rescoring;
-  if (!pending) return { done: true, pending: 0, undecided, etaPages, tailN };
+  const todo = Math.max(0, Number(cv.todo) || 0);
+  if (!pending) return { done: true, pending: 0, undecided, awaitingTeacher: undecided, etaPages, tailN, todo };
   // 在线路数只用来「打折」：刚派活时子代理还没写心跳，这时候按总路数算才不会吓人；
   // 已经判起来以后（有路在线）就按真在线的算，掉了的路不该被算进产能。
   const laneStates = (status && status.laneState) || [];
@@ -4780,6 +4786,7 @@ function offlineEtaInfo(status) {
   const effLanes = Math.max(1, onlineActive || activeLanes.length || onlineN || lanesTotal);
   const all = (currentSession && currentSession.records) || [];
   const jm = all.filter(r => inThisRun(r.offlineQueuedAt, r.createdAt) && Number(r.offlineJudgeMs) > 0
+    && !/教师/.test(String(r.source || '')) && !(r.tailPred || r.tailConfirm || r.tailDirect)
     && (r.offlineState === 'graded' || r.offlineState === 'rescored'))
     .map(r => Number(r.offlineJudgeMs)).slice(-30);
   const avgJudge = jm.length >= 3 ? jm.reduce((a, b) => a + b, 0) / jm.length / 1000 : 0;
@@ -4796,18 +4803,18 @@ function offlineEtaInfo(status) {
   const judgingSec = Math.max(0, judging * perPaper);
   // 回评是一轮脉冲：几十份连着写，比单份开页面快，按每份 1.5 秒估
   const rescoreSec = Math.max(0, rescoring * 1.5);
-  return { done: false, pending, judging, rescoring, undecided, etaPages, tailN, notFed,
+  return { done: false, pending, judging, rescoring, undecided, awaitingTeacher: undecided, etaPages, tailN, todo,
     judgingSec, rescoreSec, confident,
     sec: judgingSec + rescoreSec, basis, onlineN, lanesTotal,
     activeLanes: activeLanes.length, onlineActive };
 }
 // 普通（单路 AI）批改也照样给预计：待批份数 × 近 20 份的实测单份评分耗时
 function onlineEtaInfo() {
-  const v = currentView || {};
-  const todo = Number(v.todo) || 0;
+  const cv = canonicalView(currentView || {});
+  const todo = Number(cv.todo) || 0;
   if (!todo) return { done: true, pending: 0 };
   const recs = ((currentSession && currentSession.records) || [])
-    .filter(r => inThisRun(r.createdAt) && Number(r.evalMs) > 0).map(r => Number(r.evalMs)).slice(-20);
+    .filter(r => inThisRun(r.createdAt) && isMachineSpeedRecord(r) && Number(r.evalMs) > 0).map(r => Number(r.evalMs)).slice(-20);
   const avg = recs.length >= 3 ? recs.reduce((a, b) => a + b, 0) / recs.length / 1000 : 0;
   const sec = todo * (avg || 30);
   return { done: false, pending: todo, sec, basis: avg ? `单份评分 ${fmtEtaDur(avg)}` : '还没有实测速度，暂按每份 30 秒估' };
@@ -4818,17 +4825,17 @@ function renderEta(status) {
   // 离线池还有活就按「多路并行」算；切到尾卷模式（最后十几份用软件自己判）就按单路算
   // F324（老师截图「还剩201份」是判分todo、收集期不对）：收集期整段用收集口径——
   // 待收集=cap-passed(与"待收集"卡片同源)，不复用判分ETA(onlineEtaInfo的v.todo)。
-  if (collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done') {
-    const extBase = Math.max(0, Number((cfg && cfg.siteExternalRead) || 0));
-    const cap = Math.max(0, (Number(currentView.total) || 0) - offlineKeepTail() - extBase);
-    const passed = Number(currentView.passed) || 0;
+  const cvNow = canonicalView(currentView || {});
+  if (cvNow.collecting && currentView && !currentView.archived && currentView.phase !== 'done') {
+    const cap = Math.max(0, Number(cvNow.collectTarget) || 0);
+    const passed = Math.max(0, Number(cvNow.passed) || 0);
     const left = Math.max(0, cap - passed);
     const txt = left > 0 ? `正在收集原卷 · 待收集 ${left} 份（只下载不判分，收集完成再分8路判分）` : '收集完成 · 待分8路判分';
     if (chip) { chip.textContent = txt; chip.hidden = false; }
     if (line) { line.textContent = txt; line.hidden = false; }
     return;
   }
-  const info = (offlineOn() && !offlineTailMode) ? offlineEtaInfo(status) : onlineEtaInfo();
+  const info = offlineOn() ? offlineEtaInfo(status) : onlineEtaInfo();
   // 老师 2026-12-02 13:17：即使已完成也显示状态说明（不要整行消失）。
   const show = !!info && (offlineOn() || running);
   if (chip) chip.hidden = !show;
@@ -4836,9 +4843,16 @@ function renderEta(status) {
   if (!show) return;
   if (info.done) {
     // 没活可做时给一行贴合现状的说明，不再空白
-    const v0 = currentView || {};
-    const tailLeft = Math.max(0, Number(v0.todo || 0));
-    const txt = tailLeft > 0 ? `离线批改已完成 · 待确认 ${tailLeft} 份尾卷` : '本轮批改已完成';
+    const c0 = canonicalView(currentView || {});
+    const teacherLeft = Math.max(0, Number(c0.awaitingTeacher) || 0);
+    const tailLeft = Math.max(0, Number(c0.tailPending) || 0);
+    let txt = '本轮批改已完成';
+    if (Number(c0.todo) > 0) {
+      const waits = [];
+      if (teacherLeft > 0) waits.push(`待老师定分 ${teacherLeft} 份`);
+      if (tailLeft > 0) waits.push(`待确认尾卷 ${tailLeft} 份`);
+      txt = `AI 批改已结束${waits.length ? ' · ' + waits.join('、') : ` · 待批改 ${c0.todo} 份`}`;
+    }
     if (chip) { chip.textContent = txt; chip.hidden = false; }
     if (line) { line.textContent = txt; line.hidden = false; }
     return;
@@ -4846,7 +4860,7 @@ function renderEta(status) {
   // 一份都还没判完：不给假时间，直说在估算（否则第一次会甩出「约 5 分」这种差好几倍的数）
   if (info.confident === false) {
     // F323：收集期还没派子代理、不判分——别写"等子代理判分耗时"
-    const collecting = collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done';
+    const collecting = !!cvNow.collecting && currentView && !currentView.archived && currentView.phase !== 'done';
     const html = collecting
       ? `正在收集原卷 · 还剩 ${info.pending} 份（收集期只下载不判分，不估算判分时间）`
       : `正在估算完成时间 · 还剩 ${info.pending} 份（等子代理报第一份判分耗时）`;
@@ -4864,19 +4878,22 @@ function renderEta(status) {
   const hh = String(atEnd.getHours()).padStart(2, '0');
   const mm = String(atEnd.getMinutes()).padStart(2, '0');
   if (Number(info.judging) > 0) {
-    bits.push(`预计 <b>${hh}:${mm}</b> 离线改完`);
-    bits.push(`整轮还剩 ${etaPages} 份（不含 ${Number(info.tailN) || 0} 份尾卷）`);
-    if (Number(info.notFed) > 0) bits.push(`${info.notFed} 份还没过卷`);
-    if (Number(info.rescoring) > 0) bits.push(`${info.rescoring} 份待录入`);
+    bits.push(`预计 <b>${hh}:${mm}</b> AI 批改完成`);
+    bits.push(`AI 队列还剩 ${etaPages} 份`);
+    if (Number(info.rescoring) > 0) bits.push(`${info.rescoring} 份待回写`);
   } else {
     // 老师 2026-12-02 13:06：贴近现状——离线批改已判完，但要看是真还在录入、还是已进尾卷等老师确认。
     const rescoring = Number(info.rescoring) || 0;
     const tailN = Number(info.tailN) || 0;
     if (rescoring > 0) {
-      bits.push(`离线已判完，正在录入 <b>${rescoring}</b> 份`);
+      bits.push(`AI 已判完，正在回写真分 <b>${rescoring}</b> 份`);
       bits.push(`约 ${fmtEtaDur(info.rescoreSec)} 写完`);
-    } else if (tailN > 0 && (offlineOn() && offlineTailMode)) {
-      bits.push(`离线批改已完成，正在等老师确认 <b>${tailN}</b> 份尾卷`);
+    } else if (tailN > 0 && Number(info.awaitingTeacher) > 0) {
+      bits.push(`AI 批改已结束，待老师定分 ${info.awaitingTeacher} 份、确认尾卷 <b>${tailN}</b> 份`);
+    } else if (tailN > 0) {
+      bits.push(`AI 批改已结束，正在等老师确认 <b>${tailN}</b> 份尾卷`);
+    } else if (Number(info.awaitingTeacher) > 0) {
+      bits.push(`AI 批改已结束，待老师定分 <b>${info.awaitingTeacher}</b> 份`);
     } else {
       bits.push('离线批改已完成');
     }
@@ -4890,10 +4907,11 @@ function renderEta(status) {
   if (chip) chip.innerHTML = html;
   if (line) line.innerHTML = html;
   const title = [
-    `口径：整轮待批改 ${Number(info.etaPages) || info.pending} 份（已扣掉 ${Number(info.tailN) || 0} 份尾卷，尾卷走「一卷一阅」另算）`,
+    `口径：AI 还要处理 ${Number(info.etaPages) || info.pending} 份（待AI判 ${Number(info.judging) || 0} + 待回写 ${Number(info.rescoring) || 0}）`,
     info.basis,
-    info.undecided ? `另有 ${info.undecided} 份判不了要老师定分，不计入预计` : '',
-    '按当前判分速度推算，路数或速度一变会跟着更新'
+    info.undecided ? `另有 ${info.undecided} 份待老师定分，不计入预计` : '',
+    Number(info.tailN) > 0 ? `另有 ${Number(info.tailN)} 份尾卷待老师确认，不计入预计` : '',
+    '按当前 AI 真分写回速度推算，路数或速度一变会跟着更新'
   ].filter(Boolean).join('；');
   if (chip) chip.title = title;
   if (line) line.title = title;
@@ -4922,12 +4940,10 @@ function syncMenuVisibility() {
 function updateReviewAllProgress(v) {
   const btn = $('btnReviewAllHeader');
   if (!btn) return;
+  const cv = canonicalView(v);
   const recs = ((currentSession && currentSession.records) || []);
-  // 2026-12-05 老师定：分母 = 过卷数（不是全部记录），难卷分子/红框都算已处理——否则进度到不了100%。
-  // 过卷数 = 网站已收份数（take from currentView.done+tail 或 recs 里非占位）；用 recs 里有分或有标记的数。
-  const passed = recs.filter(r => r && (r.score != null || r.offlineState === 'rescored'
-    || r.tailPred || r.tailConfirm || r.hard || r.wasHard || r.offlineDoubt)).length;
-  const base = passed || recs.length;
+  // 红框和判分都以“实际已过卷份数”为分母；未过卷的留尾不能算进分母。
+  const base = Math.max(0, Number(cv.passed) || 0);
   if (!base) {
     btn.style.removeProperty('background'); btn.style.removeProperty('--ra-box'); btn.style.removeProperty('--ra-score');
     btn.classList.remove('ra-blue', 'ra-green');
@@ -4950,15 +4966,12 @@ function updateReviewAllProgress(v) {
   //   "判分就是 AI 已经判断过的，和已批改应该是一样的。"
   // 即 AI 判断过(score!=null+rescored)算判分进度；难卷算已判(否则卡99/100)。F122 曾错改、F123 回退。
   // 注意：这是"判分进度"口径，和"颜色显示"是两回事——颜色要真实反映百分比(F123 已修不互相拉满)。
-  const scored = recs.filter(r => {
-    if (!r) return false;
-    if (r.hard || r.wasHard || r.offlineDoubt) return true;
-    if (r.score == null) return false;
-    if (r.offlineState && r.offlineState !== 'rescored') return false;
-    return true;
-  }).length;
-  const boxPct = Math.round(boxed / base * 100);
-  const scorePct = Math.round(scored / base * 100);
+  // “判分”是 AI/流程已经判过（含判不了、待回写），不是已过卷的占位零分。
+  const scored = Math.min(base, Math.max(0, Number(cv.judged) || 0));
+  const boxedShown = Math.min(base, boxed);
+  const percentText = n => n >= base ? 100 : Math.min(99, Math.round(n / base * 100));
+  const boxPct = percentText(boxedShown);
+  const scorePct = percentText(scored);
   // 老师 23:30：没判分时**无色**（只过卷不算进度）——透明背景、淡边框；
   // 有进度时用 CSS 变量设两个半透明渐变层的宽度（红框/判分），透明感、边框柔和、不硬切。
   btn.classList.remove('ra-blue', 'ra-green');
@@ -4969,10 +4982,10 @@ function updateReviewAllProgress(v) {
   if (scorePct > 0 || boxPct > 0) {
     btn.style.setProperty('--ra-box', boxPct + '%');
     btn.style.setProperty('--ra-score', scorePct + '%');
-    const allDone = scorePct >= 100 && boxPct >= 100;
+    const allDone = scored >= base && boxedShown >= base;
     if (allDone) btn.classList.add('ra-green');
     else if (boxPct >= 100) btn.classList.add('ra-blue');
-    btn.title = `辅助批阅：判分 ${scored}/${base}、红框 ${boxed}/${base}` + (allDone ? '（全部判完）' : '');
+    btn.title = `辅助批阅：判分 ${scored}/${base}、红框 ${boxedShown}/${base}` + (allDone ? '（全部判完）' : '');
   } else {
     // 只过卷没判分：无色（清掉变量，透明背景）
     btn.style.removeProperty('--ra-box');
@@ -5026,8 +5039,9 @@ async function paintSecondProgress() {
           $('progressTxt').textContent = `二评完成 ${done}/${total} · ${secondPendingLabel()}`;
           $('progressTxt').title = `二评四路已判满 ${done}/${total}；待老师定 ${info.n} 份（难卷${info.hardN}+分歧${info.disputeN}），点主按钮逐份定分`;
         } else {
-          $('progressTxt').textContent = `二评 已判 ${done}/${total} · 一评 ${Number(v.done) || 0}/${Number(v.total) || 0}`;
-          $('progressTxt').title = `二评（复核）进度 ${done}/${total} 份，4路子代理并行判；一评已完成 ${Number(v.done) || 0}/${Number(v.total) || 0}`;
+          const firstDone = canonicalView(v).finalDone || 0;
+          $('progressTxt').textContent = `二评 已判 ${done}/${total} · 一评 ${Number(firstDone) || 0}/${Number(v.total) || 0}`;
+          $('progressTxt').title = `二评（复核）进度 ${done}/${total} 份，4路子代理并行判；一评已完成 ${Number(firstDone) || 0}/${Number(v.total) || 0}`;
         }
       }
       // F277b/F278：主按钮文字——判满切成「判 N 份」（点开逐份定那17份）；未判满显示「二评中 X/Y」。
@@ -5073,14 +5087,14 @@ function renderSession() {
     reportLiveProgress();
     return;
   }
+  const cv = canonicalView(v);
   $('mTotal').textContent = v.total;
   // F312/F313（老师「上下数字不统一」）：收集期顶部三个卡也走"收集"口径，与下方进度条一致——
   // 已收集=passed、待收集=cap-passed、均分=—（还没判分），label 同步改成"已收集/待收集"。
-  const inCollect = collectFirstOn() && !v.archived && v.phase !== 'done';
+  const inCollect = !!cv.collecting && !v.archived && v.phase !== 'done';
   if (inCollect) {
-    const extBase = Math.max(0, Number((cfg && cfg.siteExternalRead) || 0));
-    const cap = Math.max(0, (Number(v.total) || 0) - offlineKeepTail() - extBase);
-    const passed = Number(v.passed) || 0;
+    const cap = Number(cv.collectTarget) || 0;
+    const passed = Number(cv.passed) || 0;
     $('mDoneLabel') && ($('mDoneLabel').textContent = '已收集');
     $('mDone').textContent = passed;
     $('mTodoLabel') && ($('mTodoLabel').textContent = '待收集');
@@ -5092,15 +5106,15 @@ function renderSession() {
     $('mDoneLabel') && ($('mDoneLabel').textContent = '已批改');
     $('mTodoLabel') && ($('mTodoLabel').textContent = '待批改');
     $('mAvgLabel') && ($('mAvgLabel').textContent = '批改均分');
-    $('mDone').textContent = v.offlinePassedOnly ? '—' : v.done;
-    $('mTodo').textContent = v.todo;
+    $('mDone').textContent = cv.finalDone;
+    $('mTodo').textContent = cv.todo;
   }
   // 口径统一：顶部待核对=下方「核对」(pending)；顶部难卷=下方「判」(pendingJudgement)
   $('mCheck').textContent = Number(v.auditSampled || 0) > 0 ? Number(v.auditSampled) : Number(v.pending || 0);  // F124
   // 难卷口径：和「判 N 份」/难卷列表同源（v.hardTodo），不要用 siteDone−done（含排队占位卷）。
   // 这里数的是「还要老师定分」的份数；老师定完分的卷 hard 标记不清，用 v.hard 会一直挂着旧数字
   // （2026-12-03 08:52：难卷格显示 4，可那 4 份老师早定完分、也交到网站了）。
-  $('mHard').textContent = Math.max(0, hardTodoOf(v));
+  $('mHard').textContent = Math.max(0, Number(cv.awaitingTeacher || 0));
   // F325：这句通用赋值在收集期会把上面写的"—"覆盖成0.1→和refreshStats反复打架、卡片闪烁
   if (!inCollect) {
     $('mAvg').textContent = (v.avgScore != null && Number.isFinite(Number(v.avgScore)))
@@ -5112,7 +5126,7 @@ function renderSession() {
   const secondReady = !!(v.secondRecheck && !v.archived && v.phase !== 'done');
   $('dashSub').textContent = secondReady
     ? '【二评已就绪】请重开一个 WorkBuddy 会话 → 点主按钮复制复核指令 → 粘贴派新代理复核（不连 WB 也能点主按钮看提示）'
-    : [sessionTaskLabel(currentSession), v.phaseLabel, progressText].filter(Boolean).join(' · ');
+    : [sessionTaskLabel(currentSession), cv.statusLabel || v.phaseLabel, progressText].filter(Boolean).join(' · ');
   // 归档横幅：明确告诉老师成绩只读、网站已断开、待办已清空
   if ($('archiveBanner')) {
     $('archiveBanner').hidden = !v.archived;
@@ -5144,30 +5158,27 @@ function renderSession() {
   // 红框进度 + 判分进度，基准 = 已过卷数（= 辅助批阅全部记录数，不是 total）。
   // 全标红框→变蓝；全判分→淡绿；现在是都标好红框的淡蓝。
   updateReviewAllProgress(v);
-  $('progressBar').style.width = Math.round(v.progress * 100) + '%';
+  $('progressBar').style.width = Math.round((Number(cv.progress) || 0) * 100) + '%';
   // 进度文字固定单行：右侧面板较窄，用短标签保留关键信息，避免“份”被挤到第二行
   // F204（老师截图「已评451/待批12/难卷3，是不是改过的尾卷进了难卷？」）：
   // 旧口径 siteDone−done 把「网站已交、本地未录入的同步滞后差」当难卷——那3份其实是
   // 已提交的尾卷/占位卷，不是难卷，误导老师。改用真实待定分难卷数（和顶部卡片/难卷列表同源）。
-  const hardForText = hardTodoOf(v);
-  $('progressTxt').textContent = `已评 ${v.done}/${v.total} · 待批 ${v.todo} · 难卷 ${hardForText}`;
+  const hardForText = Math.max(0, Number(cv.awaitingTeacher || 0));
+  $('progressTxt').textContent = `已批改 ${cv.finalDone}/${cv.total} · 待批改 ${cv.todo} · 难卷 ${hardForText}`;
   // F283（1期 collectFirst）：收集模式显示"已收集N/上限"，进度条按收集数走（过卷到留尾点）
-  if (collectFirstOn()) {
-    const collected = ((currentSession && currentSession.records) || []).filter(r => r && r.paperSecret && (r.image || r.imageFile)).length;
-    // F309：显示上限也扣外部卷基线，与实际收集停点一致
-    const cap = Math.max(0, (Number(v.total) || 0) - offlineKeepTail() - Math.max(0, Number((cfg && cfg.siteExternalRead) || 0)));
-    $('progressTxt').textContent = `收集中 ${collected}/${cap} · 只下载不判分 · 到留尾点分8路判分`;
+  if (inCollect) {
+    const collected = Number(cv.passed) || 0;
+    const cap = Number(cv.collectTarget) || 0;
+    $('progressTxt').textContent = `${collected >= cap && cap > 0 ? '已收集' : '收集中'} ${collected}/${cap} · 只下载不判分 · 到留尾点分8路判分`;
     $('progressTxt').title = `一评重构1期：过卷下载原图+攒本地收集表，只收集不判分；到 ${cap} 份（留尾 ${offlineKeepTail()}）后分8路判分`;
     $('progressBar').style.width = (cap > 0 ? Math.round(Math.min(1, collected / cap) * 100) : 0) + '%';
   } else if (collectDispatched()) {
     // F284（2期）：已派8路、正在判分——进度跟随一评正常口径（done随录入涨），标题点明阶段
     // F309：判满目标扣外部基线（与2期nextAction一致）
     const cap = Math.max(0, (Number(v.total) || 0) - offlineKeepTail() - Math.max(0, Number((cfg && cfg.siteExternalRead) || 0)));
-    $('progressTxt').title = `一评重构2期：8路评分+红框+分类判分中，已判 ${Number(v.done) || 0}/${cap}；判满后点主按钮切尾卷`;
-  }
-  const localDone = Number(v.localDone);
-  if (Number.isFinite(localDone) && $('progressTxt')) {
-    $('progressTxt').title = `网站已阅 ${v.done} 份；本次会话有原卷记录 ${localDone} 份。差额 ${Math.max(0, v.done - localDone)} 份不是这台电脑批的：可能是任务开始前就改好的，也可能是批改过程中别的老师改的。`;
+    $('progressTxt').title = `一评重构2期：8路评分+红框+分类判分中，已批改 ${cv.finalDone}/${v.total}；判满后点主按钮切尾卷`;
+  } else if ($('progressTxt')) {
+    $('progressTxt').title = `已批改 ${cv.finalDone}/${v.total}（本机已写回真分） · 待批改 ${cv.todo}：待AI判 ${cv.queued}、待回写 ${cv.awaitingRescore}、待老师定分 ${cv.awaitingTeacher}、待确认尾卷 ${cv.tailPending}。网站已阅 ${v.siteDone}/${v.total} 只作换卷/流程参考，不等同于真分进度。`;
   }
   if ($('speedChip')) {
     $('speedChip').textContent = `阅卷速度 ${gradingSpeedText()}`;
@@ -7833,6 +7844,7 @@ function renderTodoBar() {
   const v = currentView;
   bar.hidden = !v;
   if (!v) return;
+  const cv = canonicalView(v);
   // F129：抽检只数真正待核对的抽检卷，不再混入尾卷闸门——尾卷有了自己的独立入口。
   const auditAction = tailQueueAction();
   const reviewTodoN = (auditAction && auditAction.audit) ? (Number(auditAction.n) || 0) : 0;
@@ -7866,9 +7878,9 @@ function renderTodoBar() {
     // 同类卷=子代理分组涉及份数/已批改份数（子代理活）；核对、判=老师已处理份数/对应总数（老师的活）。
     let progDone = null, progTotal = 0, progTip = '';
     if (it.kind === 'classify') {
-      progDone = Number(v.classifyCovered || 0);
-      progTotal = Number(v.done || 0);
-      progTip = `同类卷：子代理已分组涉及 ${progDone}/${progTotal} 份已批改；数字是组数，点进去看每个得分点下的写法`;
+      progDone = Number(cv.classifyCovered || 0);
+      progTotal = Number(cv.classifyTotal || 0);
+      progTip = `同类卷：已归类覆盖 ${progDone}/${progTotal} 份已判待归类卷（分子分母同一集合；不含教师已定分卷，也不拿已过卷或已批改总数当分母）；数字是组数，点进去看每个得分点下的写法`;
     } else if (it.kind === 'review') {
       progDone = Number(v.auditResolved || 0); progTotal = Number(v.auditTotal || 0);
       progTip = `核对：你已核对 ${progDone}/${progTotal} 份`;
@@ -7904,23 +7916,21 @@ function renderTodoBar() {
   // 开关关掉也照常显示：队列没结的卷还在网站上挂着 0 分，不能因为关了开关就看不见。
   if ($('todoOffline')) {
     const o = v.offline || {};
-    const left = (Number(o.wait) || 0) + (Number(o.sent) || 0) + (Number(o.graded) || 0) + (Number(o.undecided) || 0);
-    if (o.enabled || left > 0) {
+    if (o.enabled || cv.queued || cv.awaitingRescore || cv.awaitingTeacher) {
       // F323：收集期没派子代理、不判分——别显示"判分中/等判"，显示收集进度
-      if (collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done') {
-        $('todoOffline').innerHTML = `过卷收集 · 已下载 ${Number(currentView.passed) || 0} 份（未派子代理）`;
+      if (cv.collecting && !v.archived && v.phase !== 'done') {
+        $('todoOffline').innerHTML = `过卷收集 · 已下载 ${Number(cv.passed) || 0} 份（未派子代理）`;
         $('todoOffline').hidden = false;
       } else {
       const bits = [];
-      if (o.wait) bits.push(`等判 ${o.wait}`);
-      if (o.sent) bits.push(`判分中 ${o.sent}`);
-      if (o.graded) bits.push(`待录入 ${o.graded}`);
-      if (o.undecided) bits.push(`判不了 ${o.undecided}`);
-      $('todoOffline').innerHTML = `离线 ${o.lanes || 8} 路 · ` + (bits.length ? bits.join(' · ') : '空队列');
+      if (cv.queued) bits.push(`待AI判 ${cv.queued}`);
+      if (cv.awaitingRescore) bits.push(`待回写 ${cv.awaitingRescore}`);
+      if (cv.awaitingTeacher) bits.push(`待老师定分 ${cv.awaitingTeacher}`);
+      $('todoOffline').innerHTML = `离线 ${o.lanes || 8} 路 · ` + (bits.length ? bits.join(' · ') : 'AI 队列空');
       $('todoOffline').hidden = false;
       }
       $('todoOffline').title = o.enabled
-        ? `判好一批就立刻录一批（边判边录，判分不停）；最后 ${offlineKeepTail()} 份不提前交 0 分，改用软件自己判，免得网站判「批改完成」后回评窗口关掉。已录入 ${o.rescored || 0} 份`
+        ? `队列口径：待AI判 ${cv.queued}、待回写 ${cv.awaitingRescore}、待老师定分 ${cv.awaitingTeacher}。只表示机器当前欠账；已由AI写回真分 ${cv.speedDone} 份，网站已阅 ${cv.passed} 份仅作换取下一卷的流程参考。`
         : '离线并行批改已关，但这些卷还没结（网站上仍是 0 分）；点「判 N 份」定分写回去';
     } else {
       $('todoOffline').hidden = true;
@@ -12070,24 +12080,47 @@ function bindAll() {
     if ($('wsApiStartHint')) $('wsApiStartHint').textContent = '已启动：8 路并发 AI 判分已接管；抽检/难卷/尾卷仍由你确认。';
   }
   let apiStatusTimer = null;
-  // running 表示主循环还在守候，不等于子代理还在判分。offlinePhase=ready 且评分队列
-  // wait/sent/graded 都清空时，79 份真分已回评、1 份待老师定分，下一步等老师切尾卷。
+  let apiOfflineSnapshot = null;
+  // running 只表示循环还在守候，不等于子代理还在判分。机器队列清空后，剩下的
+  // 老师定分、尾卷确认是人工环节；界面必须分开说，不能叫“子代理判分中”。
   function offlineAwaitingTeacher() {
-    const off = currentView && currentView.offline;
-    if (!offlineOn() || !running || !currentSession || currentSession.archived
-      || !collectReady() || !off) return false;
-    return Number(off.wait || 0) + Number(off.sent || 0) + Number(off.graded || 0) === 0;
+    if (!offlineOn() || !running || !currentSession || currentSession.archived || !currentView) return false;
+    const cv = canonicalView(currentView);
+    return !cv.collecting && Number(cv.queued) === 0 && Number(cv.awaitingRescore) === 0
+      && Number(cv.todo) > 0 && (Number(cv.awaitingTeacher) > 0 || Number(cv.tailPending) > 0);
+  }
+  function machineActivityText(cv, onlineActiveN) {
+    const queued = Math.max(0, Number(cv && cv.queued) || 0);
+    const rescoring = Math.max(0, Number(cv && cv.awaitingRescore) || 0);
+    if (queued > 0) {
+      const online = Math.max(0, Number(onlineActiveN) || 0);
+      return (online > 0 ? `AI 判分中 · ${online} 路在线` : '等待子代理判分')
+        + (rescoring > 0 ? ` · 另有 ${rescoring} 份待回写` : '');
+    }
+    return rescoring > 0 ? `AI 已判完 · 正在回写真分 · 待回写 ${rescoring} 份` : '';
   }
   function apiSyncControlButtons() {
     const pause = $('btnWsApiPause');
     const stop = $('btnWsApiStop');
+    const cv = canonicalView(currentView || {});
+    const laneInfo = apiOfflineSnapshot || {};
+    const activeLanesN = Number(laneInfo.activeLanes) || 0;
+    const onlineActiveN = Number(laneInfo.onlineActive) || 0;
+    const offlineMachineLeft = !!offlineOn() && (Number(cv.queued) > 0 || Number(cv.awaitingRescore) > 0);
     // F156：暂停/结束两种模式共用——批改中（running）就可用，不限 API 模式
     const active = !!running;
     // F313：收集期只过卷下载、没派子代理判分——暂停/结束"批改"按钮无意义，隐藏掉
     const feeding = collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done';
     const teacherTurn = offlineAwaitingTeacher() && !apiAutoPaused;
-    const head = $('apiRunHead'); if (head) head.textContent = feeding ? '过卷收集运行中'
-      : (teacherTurn ? '本轮评分已收齐 · 等你核对下一步' : 'API 批改运行中');
+    let headText = 'API 批改运行中';
+    if (feeding) headText = '过卷收集运行中';
+    else if (apiAutoPaused) headText = '批改已暂停';
+    else if (teacherTurn) headText = '机器批改已结束 · 等你核对下一步';
+    else if (cv.todo === 0) headText = '本轮批改已完成';
+    else if (offlineMachineLeft) headText = machineActivityText(cv, onlineActiveN);
+    else if (apiAutoMode && cv.todo > 0) headText = 'API 批改运行中';
+    else if (offlineOn() && cv.todo > 0) headText = '机器批改已结束 · 待人工处理';
+    const head = $('apiRunHead'); if (head) head.textContent = headText;
     const dPause = $('btnDashApiPause'), dStop = $('btnDashApiStop');
     if (dPause) dPause.hidden = !!feeding || teacherTurn;
     if (dStop) dStop.hidden = !!feeding;
@@ -12113,8 +12146,11 @@ function bindAll() {
       if (st) st.textContent = !active ? '已停止'
         : (feeding ? '收集过卷中 · 只下载原卷不判分 · 还没派子代理'
           : (apiAutoPaused ? '已暂停（不再判新卷、不再过卷）'
-            : (teacherTurn ? '本轮评分已收齐 · 等你核对下一步'
-              : (apiAutoMode ? `API 批改中 · 内置 AI 已判 ${apiJudgeJudged} 份` : 'WB 批改中 · WorkBuddy 子代理判分中'))));
+            : (teacherTurn ? `机器批改已结束 · 待老师定分 ${Number(cv.awaitingTeacher) || 0} 份、待确认尾卷 ${Number(cv.tailPending) || 0} 份`
+              : (cv.todo === 0 ? `本轮批改已完成 · AI 写回真分 ${cv.speedDone}/${cv.total} 份`
+                : (offlineMachineLeft ? machineActivityText(cv, onlineActiveN)
+                  : (apiAutoMode ? `API 批改中 · 内置 AI 已判 ${apiJudgeJudged} 份`
+                    : (offlineOn() ? `机器批改已结束 · 待人工处理 ${cv.todo} 份` : 'WB 批改中 · WorkBuddy 子代理判分中')))))));
     }
   }
   async function apiRefreshStatus() {
@@ -12125,9 +12161,21 @@ function bindAll() {
     try {
       const st = await window.api.offlineStatus();
       const ls = (st && st.laneState) || [];
-      const online = ls.filter(x => x && x.online).length;
-      const working = ls.reduce((n, x) => n + (Number(x && x.pending) || 0), 0);
-      laneLine = `8 路：${online}/${ls.length} 在线　待判 ${working} 份　内置 AI 已判 ${apiJudgeJudged} 份`;
+      apiOfflineSnapshot = (st && st.ok) ? st : null;
+      apiSyncControlButtons();
+      const cv = canonicalView(currentView || {});
+      const active = st && st.ok ? Number(st.activeLanes) || 0 : 0;
+      const online = st && st.ok ? Number(st.onlineActive) || 0 : 0;
+      if (Number(cv.queued) > 0) {
+        laneLine = active > 0
+          ? `离线 ${active} 路有AI活 · ${online}/${active} 路在线 · 待AI判 ${cv.queued} 份`
+          : `离线 ${Number(st && st.lanes) || 8} 路 · 当前无子代理在线 · 待AI判 ${cv.queued} 份`;
+      } else if (Number(cv.awaitingRescore) > 0) {
+        laneLine = `AI 已判完 · 待回写 ${cv.awaitingRescore} 份`;
+      } else {
+        laneLine = `离线 ${Number(st && st.lanes) || 8} 路 · AI 队列空`;
+      }
+      if (apiAutoMode && apiJudgeJudged > 0) laneLine += ` · 内置 AI 已判 ${apiJudgeJudged} 份`;
     } catch (e) {}
     try {
       const port = Number((cfg && cfg.apiPort) || 8901);
@@ -12137,12 +12185,23 @@ function bindAll() {
       const j = await r.json();
       const p = (j && j.progress) || {};
       const t = (j && j.taskState) || {};
+      const cv = t.canonical || canonicalView(currentView || {});
+      const laneNow = apiOfflineSnapshot || {};
+      const onlineNow = Number(laneNow.onlineActive) || 0;
+      const machineNow = !!offlineOn() && (Number(cv.queued) > 0 || Number(cv.awaitingRescore) > 0);
+      let statusNow = 'API 批改运行中';
+      if (!running) statusNow = '已停止';
+      else if (apiAutoPaused) statusNow = '已暂停';
+      else if (offlineAwaitingTeacher()) statusNow = '机器批改已结束 · 待人工核对';
+      else if (cv.todo === 0) statusNow = '本轮批改已完成';
+      else if (machineNow) statusNow = machineActivityText(cv, onlineNow);
+      else if (offlineOn() && cv.todo > 0) statusNow = '机器批改已结束 · 待人工处理';
       const head = [
-        '状态：' + (!running ? '已停止' : (apiAutoPaused ? '已暂停'
-          : (offlineAwaitingTeacher() ? '本轮评分已收齐，等待老师核对下一步' : '批改中（8 路并发 AI 全自动）'))),
-        `进度：${p.done || 0} / ${p.todo || 0}　阶段：${p.phase || '-'}`,
-        `已交卷：${t.siteDone || 0}　已派判：${t.sent || 0}　已判分：${t.graded || 0}`,
-        `评分结果：已回评真分 ${t.rescored || 0} 份　待老师定分 ${t.undecided || 0} 份`,
+        '状态：' + statusNow,
+        `进度：已批改 ${cv.finalDone || 0}/${cv.total || 0} 份 · 待批改 ${cv.todo || 0} 份 · 阶段：${cv.statusLabel || p.phase || '-'}`,
+        `机器队列：待AI判 ${cv.queued || 0} 份 · 待回写 ${cv.awaitingRescore || 0} 份 · AI 已写回真分 ${cv.speedDone || 0} 份`,
+        `人工待办：待老师定分 ${cv.awaitingTeacher || 0} 份 · 待确认尾卷 ${cv.tailPending || 0} 份`,
+        `过卷参考：网站已阅 ${cv.passed || 0}/${cv.total || 0} 份（不等于最终已批改分数）`,
         laneLine,
         apiJudgeLastError ? `判分异常：${apiJudgeLastError}（网络/密钥问题，恢复后自动重试）` : ''
       ].filter(Boolean).join('\n');
@@ -12150,16 +12209,8 @@ function bindAll() {
       // F142/F156：工作台状态条也更新进度（WB 模式没有内置 AI 判分计数，只显示已交）
       const dashSt = $('apiRunStatus');
       if (dashSt && !apiAutoPaused && running) {
-        // F312：收集期文案不被判分期覆盖
-        if (offlineAwaitingTeacher()) {
-          dashSt.textContent = '本轮评分已收齐 · 等你核对下一步';
-        } else if (collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done') {
-          dashSt.textContent = `收集过卷中 · 只下载不判分 · 已收 ${Number(currentView.passed) || 0} 份`;
-        } else {
-          dashSt.textContent = apiAutoMode
-            ? `API 批改中 · 已交 ${t.siteDone || 0} · 已判 ${apiJudgeJudged} 份`
-            : `WB 批改中 · 已交 ${t.siteDone || 0} · 网站已阅 ${p.done || 0}/${p.todo || 0}`;
-        }
+        // 与 offlineStatus 共用同一份 canonical 文案；旧 p.done/p.todo 仅留在下方原始 JSON。
+        apiSyncControlButtons();
       }
     } catch (e) {
       if (box) box.textContent = '读取状态失败：' + (e && e.message ? e.message : String(e));
@@ -13557,7 +13608,7 @@ setInterval(async () => {
     let sig = '';
     try { sig = JSON.stringify(r); } catch (e) { sig = ''; }
     if (sig && sig === classifyLastJson) {
-      if ($('classifyCount')) $('classifyCount').textContent = String((currentView && currentView.done) || 0);
+      if ($('classifyCount')) $('classifyCount').textContent = String(canonicalView(currentView || {}).finalDone || 0);
       return;
     }
     if (sig) classifyLastJson = sig;
