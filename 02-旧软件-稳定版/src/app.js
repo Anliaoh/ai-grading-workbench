@@ -8819,33 +8819,28 @@ async function offlineRescoreBatchImpl(limit) {
 // 否则 siteReadPaper 读到的不是网站刚换的新卷，就会出现「重复过同一份」和「等待换卷超时」。
 // 下载源卷 和 回评 用的是同一个受控窗口，只能一段一段来 —— 这就是「脉冲式」的那道闸。
 async function restoreMarkingView() {
-  // 智学有真正的“退出重阅”按钮（#RemarkBack）。回评完若浮层开着，先点它，
-  // 只有退不掉/页面确实不在答题卡时才重载。旧代码只认旧站的 Mark.closeReview，
-  // 对智学永远无效，于是每录完一批就无条件 reload + 固定睡 3 秒。
-  let zx = null;
+  // 新站点通过适配器上报 ready/reviewOpen，并用自己的 reviewClose 退出回评。
+  // 共享控制器不认站点名或 DOM 选择器；只有适配器关不掉/不在阅卷页时才重载。
+  let managed = null;
   try {
-    const zr = await window.api.siteReadStatus();
-    if (zr && zr.ok && zr.adapter === 'zhixue') zx = zr;
+    const cur = await window.api.siteReadStatus();
+    if (cur && cur.ok && cur.adapter) managed = cur;
   } catch (e) {}
-  if (zx) {
-    if (zx.ready && !zx.reviewOpen) return { ok: true, restored: false };
-    if (zx.reviewOpen) {
+  if (managed) {
+    const restored = now => !!(now && now.ok && now.adapter === managed.adapter && now.ready && !now.reviewOpen);
+    if (restored(managed)) return { ok: true, restored: false };
+    if (managed.reviewOpen) {
       try {
-        await window.api.siteEval(`(() => {
-          let d = null;
-          for (const f of [...document.querySelectorAll('iframe')]) {
-            try { if (f.contentDocument && f.contentDocument.querySelector('#RemarkBack')) { d = f.contentDocument; break; } } catch (e) {}
-          }
-          const b = d && d.querySelector('#RemarkBack');
-          if (b) b.click();
-          return !!b;
-        })()`);
+        const adapter = currentSiteAdapter();
+        if (adapter && adapter.id === managed.adapter && typeof adapter.code === 'function') {
+          await window.api.siteEval(adapter.code('reviewClose'));
+        }
       } catch (e) {}
       for (let i = 0; i < 40; i++) {
         await sleep(60);
         try {
           const now = await window.api.siteReadStatus();
-          if (now && now.ok && now.adapter === 'zhixue' && now.ready && !now.reviewOpen) return { ok: true, restored: true };
+          if (restored(now)) return { ok: true, restored: true };
         } catch (e) {}
       }
     }
@@ -8855,7 +8850,7 @@ async function restoreMarkingView() {
       await sleep(80);
       try {
         const now = await window.api.siteReadStatus();
-        if (now && now.ok && now.adapter === 'zhixue' && now.ready && !now.reviewOpen) return { ok: true, restored: true };
+        if (restored(now)) return { ok: true, restored: true };
       } catch (e) {}
     }
     return { ok: true, restored: true, ready: false };
