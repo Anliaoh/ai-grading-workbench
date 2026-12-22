@@ -2420,12 +2420,17 @@ async function siteReviewRescore(no, score, rec, skipOpen) {
       if (window.api.siteZhixueReview) {
         const arr = (currentSession && currentSession.records) || [];
         let idx = arr.findIndex(r => r === rec || String(r.no || '') === String(no));
-        // 智学网“阅卷记录”只列出已阅的卷：Q17 是已阅 74 / 任务 86，记录表只有 74 行。
-        // 行号按已阅数倒序（本地第 0 份对应记录表最后一行），不能拿任务总数 86 来算。
-        // 行号基准必须固定在开始回评时的已读数，不能取会变化的 currentView.siteDone。
-        // 否则每补录一份，后续所有“本地序号→记录表行号”的映射都会整体前移，写到错的卷上。
-        // offline.total 是本次一评实际完成的份数，正好等于当时记录表的行数（Q17: 74）。
-        const readRows = Number(currentSession && currentSession.offline && currentSession.offline.total)
+        // 智学网“阅卷记录”只列出网站已阅的卷；行号 = 网站已阅数 - 本地序号。
+        // 不能用 currentView.siteDone：回评开始后 refreshStats 会把它改成本次已批改数，
+        // 于是下一份的 row 变成负数，row>0 不成立 → 掉进旧站 ensureReviewPanel 空转。
+        // 也不能只信 currentSession.offline.total：这个字段是离线统计值，不等同于网站行数。
+        // 直接取当前站点表头“初评已阅量/任务量”的已读数（回评过程中这个基准不变）。
+        let readRows = 0;
+        try {
+          const sr = await window.api.siteReadStatus();
+          if (sr && sr.ok && Number(sr.readCount) > 0) readRows = Number(sr.readCount);
+        } catch (e) {}
+        if (!(readRows > 0)) readRows = Number(currentSession && currentSession.offline && currentSession.offline.total)
           || Number(currentView && currentView.siteDone) || Number(currentView && currentView.total) || arr.length;
         const row = idx >= 0 && readRows > 0 ? readRows - idx : 0;
         if (row > 0) {
