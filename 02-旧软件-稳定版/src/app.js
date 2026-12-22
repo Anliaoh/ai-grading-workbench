@@ -4593,8 +4593,18 @@ function fmtRate(r) {
 
 // 速度按「真正完成」的卷算：
 // - 普通批改：task.json 写入 → result.json 写入（evalMs）；
-// - 离线批改：过卷占位 → 回评把真分写回（offlineQueuedAt → offlineRescoredAt）即「录入」，
-//   0 分占位不算完成，也不把等待回评的时间藏起来。
+// - 离线批改：真分写回完成（offlineRescoredAt）才算「录入」。
+//   录入速度按相邻两次写回完成时间的平均间隔算；不要用
+//   offlineQueuedAt → offlineRescoredAt——那里面包含等 8 路子代理判分的整段排队时间，
+//   会被误读成「一份卷要写回 18 分钟」（老师 2026-12-22 纠正：网站早就换好卷了）。
+function rescorePaceMs(recs) {
+  const ts = (recs || [])
+    .map(r => new Date(r.offlineRescoredAt || '').getTime())
+    .filter(Number.isFinite)
+    .sort((a, b) => a - b);
+  if (ts.length < 2) return 0;
+  return (ts[ts.length - 1] - ts[0]) / (ts.length - 1);
+}
 function gradingSpeedText() {
   const rate = doneRatePerMin();
   const swapTxt = siteSwap.n >= 3 ? `（换卷 ${(siteSwap.avgMs / 1000).toFixed(1)} 秒/份）` : '';
@@ -4602,16 +4612,16 @@ function gradingSpeedText() {
   const all = (currentSession && currentSession.records) || [];
   // 只取本轮（本次点开始/继续之后）过卷的：中断再开始就是一张白纸，不背上一轮的账。
   const thisRun = all.filter(r => inThisRun(r.offlineQueuedAt, r.createdAt));
-  const off = thisRun.filter(r => r.offlineState === 'rescored' && r.offlineQueuedAt && r.offlineRescoredAt)
-    .map(r => Math.max(0, new Date(r.offlineRescoredAt).getTime() - new Date(r.offlineQueuedAt).getTime()))
-    .filter(ms => Number.isFinite(ms) && ms > 0);
+  const off = thisRun
+    .filter(r => r.offlineState === 'rescored' && r.offlineQueuedAt && r.offlineRescoredAt && Number.isFinite(new Date(r.offlineRescoredAt).getTime()))
+    .sort((a, b) => new Date(a.offlineRescoredAt).getTime() - new Date(b.offlineRescoredAt).getTime());
   const avg = arr => arr.reduce((a, b) => a + b, 0) / arr.length;
   if (off.length) {
     const near = off.slice(-20);
     const parts = [];
     if (rateTxt) parts.push(rateTxt);
-    // 录入耗时包含「等子代理接活、等凑批回评」的时间，老师说慢的时候要看得出慢在哪，
-    // 所以能拿到子代理自报的判分耗时就把它单列出来（judgeMs，看图→写结论）。
+    // 判分耗时仍按子代理自报的 judgeMs（看图→写结论）单列，
+    // 与录入写回间隔分开，避免把等子代理的排队时间算进网站写入速度。
     const judged = thisRun.filter(r => Number(r.offlineJudgeMs) > 0 && r.offlineRescoredAt)
       .map(r => Number(r.offlineJudgeMs));
     if (judged.length >= 3) {
@@ -4619,9 +4629,10 @@ function gradingSpeedText() {
       window.__jyLastJudgeMs = Number(jAvg) || 0;   // 换卷耗时对比判分速度时要用
       parts.push(`判分 ${fmtPerPaper(jAvg)}`);
     }
-    // 老师 2026-11-30：不要叫「端到端」，直接叫「录入」——它说的就是 0 分占位被真分替换掉的速度。
-    parts.push(`录入 ${fmtPerPaper(avg(near))}（近 ${near.length} 份）`);
-    if (off.length > near.length) parts.push(`整轮平均 ${fmtPerPaper(avg(off))}（${off.length} 份）`);
+    const nearPace = rescorePaceMs(near);
+    const allPace = rescorePaceMs(off);
+    if (nearPace > 0) parts.push(`录入 ${fmtPerPaper(nearPace)}（近 ${near.length} 份）`);
+    if (allPace > 0 && off.length > near.length) parts.push(`整轮平均 ${fmtPerPaper(allPace)}（${off.length} 份）`);
     return parts.join(' · ');
   }
   const recs = thisRun.filter(r => Number(r.evalMs) > 0);
@@ -4641,10 +4652,10 @@ function gradingSpeedTitle() {
     : '最近 3 分钟没有非尾卷录入（或刚开始跑），暂时没有批阅增速；尾卷「一卷一阅」不计速度';
   const all = (currentSession && currentSession.records) || [];
   const thisRun = all.filter(r => inThisRun(r.offlineQueuedAt, r.createdAt));
-  const off = thisRun.filter(r => r.offlineState === 'rescored' && r.offlineQueuedAt && r.offlineRescoredAt).length;
+  const off = thisRun.filter(r => r.offlineState === 'rescored' && r.offlineQueuedAt && r.offlineRescoredAt && Number.isFinite(new Date(r.offlineRescoredAt).getTime())).length;
   const judged = thisRun.filter(r => Number(r.offlineJudgeMs) > 0 && r.offlineRescoredAt).length;
   if (!off) return `${rateTxt}；单份耗时只统计本次开始后的 evalMs，中断后重新开始会清零`;
-  return `${rateTxt}；判分=子代理看图到出结论（近 ${Math.min(20, judged)} 份实测）；录入=0分占位写回真分（近 ${Math.min(20, off)} 份）；整轮平均=本次开始后全部已录入份（${off} 份），和「近 20 份」对比能看出最近变快还是变慢`;
+  return `${rateTxt}；判分=子代理看图到出结论（近 ${Math.min(20, judged)} 份实测）；录入=相邻两次真分写回完成时间的平均间隔（近 ${Math.min(20, off)} 份），不含等子代理判分的排队时间；整轮平均=本次开始后全部已写回份的平均间隔（${off} 份）；换卷耗时单独看“换卷”`;
 }
 
 // ---------- 预计完成时间 ----------
