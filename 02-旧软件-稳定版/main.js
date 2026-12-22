@@ -6585,6 +6585,10 @@ function applyOfflineResult(s, byNo, x, max) {
   const same = r.offlineState === OFFLINE_GRADED && Number(r.offlineScore) === score;
   r.offlineState = OFFLINE_GRADED;
   r.offlineScore = score;
+  // 回查 old result.jsonl 时，这条结论不一定来自原先派活的 offlineLane。
+  // 记住实际来源路，之后同路改判才能按“最后一条为准”，不会误判成两路冲突。
+  const resultLane = Number(x && x.__lane);
+  if (Number.isFinite(resultLane) && resultLane > 0) r.offlineLane = resultLane;
   r.offlineDoubt = '';
   r.offlineRawPoints = normPoints(x && x.points);
   // 记住这份用了哪张口径卡：老师后面改口径时只重判受影响的卷。
@@ -7428,6 +7432,12 @@ function runOfflinePoll() {
     // 带上来源路号：同一路后来改口要按「最后一条为准」静默归一，不能再当成两路冲突塞复核
     for (const x of reasonRows) { x.__lane = k; applied += applyOfflineResult(s, byNo, x, max); }
     for (const x of scoreByNo.values()) { x.__lane = k; applied += applyOfflineResult(s, byNo, x, max); }
+    // 本轮已经有结论的卷不再算“未决”。否则下一路的旧结果回查仍带着循环开始时的快照，
+    // 会把刚应用的同卷历史行再当一次新结论；两路旧分不同时甚至会触发冲突降级。
+    for (const no of scoreByNo.keys()) {
+      const rec = byNo.get(no);
+      if (rec && rec.offlineState !== OFFLINE_WAIT && rec.offlineState !== OFFLINE_SENT) unresolvedNos.delete(no);
+    }
     // 只有本路这一批真正处理完，才推进游标；异常时下次会重试，不会把未应用的行跳过去。
     _laneAppliedRows.set(k, rows.length);
   }
