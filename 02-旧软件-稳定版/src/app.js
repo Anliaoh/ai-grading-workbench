@@ -3851,7 +3851,7 @@ function renderReviewItem() {
     const siteDone = Number((currentView && currentView.siteDone) || 0);
     const localDone = Number((currentView && currentView.localDone) || 0);
     const gap = Math.max(0, siteDone - localDone);
-    $('reviewScope').textContent = `本次记录 ${localDone} · 网站已阅 ${siteDone}/${Number((currentView && currentView.total) || 0)}${gap ? `（差 ${gap} 份是别的老师/任务开始前已改的）` : ''}${item.needsRecheck ? ' · 需按新意见复核' : ''}`;
+    $('reviewScope').textContent = `本次记录 ${localDone} · 网站已阅 ${siteDone}/${Number((currentView && currentView.total) || 0)}${gap ? `（差 ${gap} 份，网站已阅含外部或历史占位记录）` : ''}${item.needsRecheck ? ' · 需按新意见复核' : ''}`;
   }
   $('reviewNo').textContent = String(item.no);
   $('reviewAi').textContent = item.aiScore == null ? '—（难卷）' : String(item.aiScore);
