@@ -10375,6 +10375,12 @@ async function importRecordPackage() {
 // ---------- 开始改卷工作区 ----------
 let wsLoggedIn = false;
 let wsInfoConfirmed = false;
+// 每次打开/换账号递增；已发出的登录填表、自动登录轮询发现代数变化就自行退出。
+let wsOpenAttempt = 0;
+let wsOpenInFlight = false;
+let wsAuthEpoch = null;
+let wsAccountRows = [];
+let wsAccountLookup = 0;
 // 受控窗口自动恢复期间为真：禁止 finishWorkspaceLogin 弹接管确认框阻塞主进程
 let siteRecovering = false;
 // 后台自动连接（工作台按钮/第一步）：接管成功后正常进入第 2 步，区别于回评恢复
@@ -10430,8 +10436,9 @@ function renderSiteHistory() {
       b.type = 'button';
       b.textContent = (s.subject ? s.subject + ' · ' : '') + u;
       b.title = u;
-      b.onclick = () => {
+      b.onclick = async () => {
         if ($('wsSiteUrl')) { $('wsSiteUrl').value = u; $('wsSiteUrl').focus(); }
+        await wsOnSiteUrlChanged();
         toast('已填入最近使用的阅卷网址');
       };
       chips.appendChild(b);
@@ -10843,8 +10850,103 @@ async function confirmWorkspaceInfo() {
   } catch (e) {}
 }
 
+function wsSiteInputValue() {
+  return String((($('wsSiteUrl') || {}).value) || '').trim();
+}
+
+function wsSetCredHint(text) {
+  if ($('wsCredState')) $('wsCredState').textContent = text;
+}
+
+function wsRenderAccountOptions(rows) {
+  wsAccountRows = (Array.isArray(rows) ? rows : [])
+    .map(r => String((r && r.account) || (typeof r === 'string' ? r : '')).trim())
+    .filter((v, i, a) => v && a.indexOf(v) === i);
+  const list = $('wsAccountHistory');
+  if (!list) return;
+  list.innerHTML = '';
+  wsAccountRows.forEach(account => {
+    const opt = document.createElement('option');
+    opt.value = account;
+    list.appendChild(opt);
+  });
+}
+
+async function wsLoadCredentialAccounts(site) {
+  const u = String(site || '').trim();
+  const seq = ++wsAccountLookup;
+  if (!u) { wsRenderAccountOptions([]); return []; }
+  let rows = [];
+  try {
+    const r = await window.api.loadCredentialAccounts(u);
+    if (r && r.ok && Array.isArray(r.accounts)) rows = r.accounts;
+  } catch (e) {}
+  if (seq !== wsAccountLookup || wsSiteInputValue() !== u) return [];
+  wsRenderAccountOptions(rows);
+  return wsAccountRows.slice();
+}
+
+// 只读取账号名和“有没有可解密密码”，主进程不会把密码交给界面回显。
+async function wsRefreshCredentialAccounts(site, opts = {}) {
+  const u = String(site || '').trim();
+  const rows = await wsLoadCredentialAccounts(u);
+  if (!u || wsSiteInputValue() !== u) return { ok: false, stale: true };
+  const seq = wsAccountLookup;
+  let cred = null;
+  try { cred = await window.api.loadCredential(u); } catch (e) {}
+  if (seq !== wsAccountLookup || wsSiteInputValue() !== u) return { ok: false, stale: true };
+  if (cred && cred.ok) {
+    if (opts.fillAccount !== false && $('wsAccount')) $('wsAccount').value = cred.account || '';
+    if (opts.hint !== false) wsSetCredHint(`已选择本机保存的账号：${cred.account || '（未记录账号名）'}。密码不会在界面回显；换账号可从历史中选择，或输入新账号和密码`);
+    return { ok: true, cred, accounts: rows };
+  }
+  if (opts.fillAccount !== false && $('wsAccount')) $('wsAccount').value = '';
+  if (opts.hint !== false) wsSetCredHint(rows.length
+    ? '该网址有历史账号：请在下拉中选择。首次使用新账号或修改密码时，请填写密码'
+    : '密码只保存在本机且不会回显。输入过一次就会记住；之后选中历史账号即可使用');
+  return { ok: false, cred, accounts: rows };
+}
+
+async function wsOnSiteUrlChanged() {
+  wsAccountLookup++;
+  if ($('wsAccount')) $('wsAccount').value = '';
+  if ($('wsPassword')) $('wsPassword').value = '';
+  const u = wsSiteInputValue();
+  if (!u) { wsRenderAccountOptions([]); wsSetCredHint('输入阅卷网址后，可选择该网址保存过的历史账号'); return; }
+  await wsRefreshCredentialAccounts(u);
+}
+
+// 输入/选中了一个历史账号：只切换主进程的当前凭据，密码框始终保持为空。
+async function wsUseHistoryAccount() {
+  const u = wsSiteInputValue();
+  const acct = String((($('wsAccount') || {}).value) || '').trim();
+  if (!u || !acct) return { ok: false };
+  const rows = await wsLoadCredentialAccounts(u);
+  if ((!$('wsAccount') || $('wsAccount').value.trim() !== acct || wsSiteInputValue() !== u)) return { ok: false };
+  if (!rows.some(r => String((r && r.account) || r) === acct)) return { ok: false, notHistory: true };
+  let r = null;
+  try { r = await window.api.selectCredential(u, acct); } catch (e) {}
+  if (!$('wsAccount') || $('wsAccount').value.trim() !== acct || wsSiteInputValue() !== u) return { ok: false, stale: true };
+  if (r && r.ok) {
+    if ($('wsPassword')) $('wsPassword').value = '';
+    wsSetCredHint(`已选择历史账号：${acct}。将使用本机保存的密码，不在界面回显；如需改密码可直接输入新密码`);
+    return { ok: true };
+  }
+  return { ok: false, error: (r && r.error) || '读取本机保存的账号失败' };
+}
+
 async function workspaceOpenSite(mode = 'continue') {
+  if (wsOpenInFlight) { toast('正在打开阅卷网站，请稍候', true); return; }
+  wsOpenInFlight = true;
+  try { return await workspaceOpenSiteCore(mode); }
+  finally { wsOpenInFlight = false; }
+}
+
+async function workspaceOpenSiteCore(mode = 'continue') {
   const newTask = mode === 'new';
+  const openAttempt = ++wsOpenAttempt;
+  wsLoginWatcher++; // 立即停旧登录轮询与填表/保存密码循环，避免它们在换账号期间回写。
+  wsAuthEpoch = null;
   const startWord = currentSiteAdapter() ? '阅卷' : '开始改卷';
   siteHardSilent = !newTask;
   siteAutoTakeoverDone = false;
@@ -10857,6 +10959,10 @@ async function workspaceOpenSite(mode = 'continue') {
   // 只在老师确实填了账号和密码时保存；没填就用上次记住的（输入过一次就不用再输）。
   const typedAccount = ($('wsAccount') && $('wsAccount').value.trim()) || '';
   const typedPassword = ($('wsPassword') && $('wsPassword').value) || '';
+  if (typedPassword && !typedAccount) {
+    toast('请输入账号，或从历史账号中选择；只填密码无法保存', true);
+    return;
+  }
   if (typedAccount && typedPassword) {
     try {
       const saved = await window.api.saveCredential(typedAccount, typedPassword, cfg.siteUrl);
@@ -10865,6 +10971,19 @@ async function workspaceOpenSite(mode = 'continue') {
         return;
       }
     } catch (e) { toast('账号密码保存失败：' + (e && e.message), true); return; }
+    if (openAttempt !== wsOpenAttempt) return;
+    if ($('wsPassword')) $('wsPassword').value = '';
+    await wsLoadCredentialAccounts(cfg.siteUrl);
+    if (openAttempt !== wsOpenAttempt) return;
+  } else if (typedAccount) {
+    // 可能刚在下拉中选了历史账号（change 尚在处理），这里再确认一次主进程的当前选择。
+    let selected = null;
+    try { selected = await window.api.selectCredential(cfg.siteUrl, typedAccount); } catch (e) {}
+    if (openAttempt !== wsOpenAttempt) return;
+    if (!selected || !selected.ok) {
+      toast((selected && selected.error) || '未找到这个历史账号的本机密码，请重新输入密码', true);
+      return;
+    }
   }
   // 重新连接=新一轮接管：重置标志；siteRecovering 期间不弹原生确认框
   wsLoggedIn = false;
@@ -10875,27 +10994,42 @@ async function workspaceOpenSite(mode = 'continue') {
   siteAwaitTeacherStart = newTask;
   siteAutoStart = !newTask;
   await window.api.writeConfig(cfg);
-  const r = await window.api.openGradingSite(cfg.siteUrl);
+  if (openAttempt !== wsOpenAttempt) return;
+  let r = null;
+  try {
+    r = newTask
+      ? await window.api.openGradingSite(cfg.siteUrl, { freshLogin: true, reason: 'workspace-new' })
+      : await window.api.openGradingSite(cfg.siteUrl);
+  } catch (e) { r = { ok: false, error: (e && e.message) || String(e) }; }
+  if (openAttempt !== wsOpenAttempt) return;
   if (!r.ok) {
     siteRecovering = false; siteAutoConnect = false; siteAwaitTeacherStart = false; siteAutoStart = false; siteHardSilent = false; siteAutoTakeoverDone = false;
     toast('连接失败：' + r.error, true); return;
   }
+  wsAuthEpoch = r.epoch != null ? r.epoch : null;
   try {
     await window.api.rememberSite(cfg.siteUrl, cfg.subject);
     await loadSiteHistory();
   } catch (e) {}
+  if (openAttempt !== wsOpenAttempt) return;
   try { await window.api.siteHideWindow(); } catch (e) {}
   if ($('wsLoginHint')) $('wsLoginHint').textContent = newTask
     ? `正在后台登录到任务列表，完成后会显示网站让你点「${startWord}」`
     : '正在后台自动登录并读取，不用操作网站';
   toast(newTask ? '正在后台登录到阅卷网站任务列表，不会先弹窗口' : '正在后台连接并接管阅卷网站，不会弹出窗口');
   const hasCred = await window.api.loadCredential(cfg.siteUrl);
+  if (openAttempt !== wsOpenAttempt) return;
   if (!hasCred.ok) {
     siteRecovering = false; siteAutoConnect = false; siteAwaitTeacherStart = false; siteAutoStart = false; siteHardSilent = false; siteAutoTakeoverDone = false;
     // 存坏了（比如被网站登录脚本写成 "false"）要明说是密码无效，别说成"没保存过"
     const bad = hasCred.error && /密码无效|密码为空|占位值|加密串/.test(hasCred.error);
-    toast(bad ? (hasCred.error + '，请在第 1 步重新保存') : '未找到本机保存的账号密码，请在第 1 步保存；窗口保持后台不会弹出', true);
-    if ($('wsLoginHint')) $('wsLoginHint').textContent = bad ? '本机保存的密码无效，请在第 1 步重新输入密码' : '未找到本机账号，请在第 1 步保存后重试';
+    if (newTask) {
+      try { await window.api.siteShowWindow({ manual: true }); } catch (e) {}
+      if (openAttempt !== wsOpenAttempt) return;
+    }
+    toast(bad ? (hasCred.error + '，请重新输入密码') : newTask ? '已打开全新的登录页面，请在网站窗口登录' : '未找到本机保存的账号密码，请先保存凭据后再连接', true);
+    if ($('wsLoginHint')) $('wsLoginHint').textContent = bad ? '本机保存的密码无效，请重新输入密码' : newTask ? '这是全新登录页面，请输入账号和密码（或先返回保存凭据）' : '未找到本机账号，请先保存凭据后重试';
+    if (!newTask) wsSetCredHint('未找到可用的本机凭据，请在第 1 步保存账号和密码后重试');
     watchSiteLogin();
     return;
   }
@@ -10905,15 +11039,19 @@ async function workspaceOpenSite(mode = 'continue') {
     (async () => {
       for (let i = 0; i < 15; i++) {
         await new Promise(r => setTimeout(r, 1000));
+        if (openAttempt !== wsOpenAttempt) return;
         try {
           const a = await window.api.siteAutofillLogin();
+          if (openAttempt !== wsOpenAttempt) return;
           if (a && a.ok && a.phase === 'teacher-verify') {
             try { await window.api.siteShowWindow({ manual: true }); } catch (e) {}
+            if (openAttempt !== wsOpenAttempt) return;
             if ($('wsLoginHint')) $('wsLoginHint').textContent = '已填好账号密码，请在网站窗口完成验证后继续';
             toast('请在网站窗口完成验证码');
             return;
           }
           const st = await siteStatusLite();
+          if (openAttempt !== wsOpenAttempt) return;
           if (st && st.ok && (st.taskList || st.ready)) return;
         } catch (e) {}
       }
@@ -10924,12 +11062,15 @@ async function workspaceOpenSite(mode = 'continue') {
   (async () => {
     for (let i = 0; i < 15; i++) {
       await new Promise(r => setTimeout(r, 1000));
+      if (openAttempt !== wsOpenAttempt) return;
       try {
         const a = await window.api.siteAutofillLogin();
+        if (openAttempt !== wsOpenAttempt) return;
         if (a && a.ok) {
           if (a.submitted || a.phase === 'filled') {
             toast(newTask ? '已自动登录，正在进入任务列表' : '已自动登录，正在后台接管任务');
             await new Promise(r => setTimeout(r, 1200));
+            if (openAttempt !== wsOpenAttempt) return;
             // F316：登录成功后绝不能再顶层 `location.href=origin+'/mark/'`。
             // 智学网是 SPA + Wujie，顶层硬跳会拿到空白容器，接着被误判成“仍在登录页”。
             // 让网站自己完成跳转；继续任务时才通过适配器点题目进入。
@@ -10943,7 +11084,7 @@ async function workspaceOpenSite(mode = 'continue') {
       } catch (e) {}
     }
     // 兜底：继续任务才自动点任务；新建任务必须等老师自己点「开始改卷」
-    if (!newTask) { try { await siteClickTaskForCurrent(); } catch (e) {} }
+    if (openAttempt === wsOpenAttempt && !newTask) { try { await siteClickTaskForCurrent(); } catch (e) {} }
   })();
   watchSiteLogin();
 }
@@ -10955,11 +11096,18 @@ async function finishWorkspaceLogin(r, auto) {
   // new Error().stack 直接给出调用者（watchSiteLogin / onSiteReady / workspaceCheckLogin / 启动恢复），
   // 一次复现就能定位真凶，不再猜。
   try { window.api.tailDiagWrite('F301-finish-stack', { auto, wsLoggedIn, siteAwaitTeacherStart, newTaskWizard, siteAutoTakeoverDone, siteRecovering, ready: !!(r && r.ready), stack: String(new Error().stack || '').split('\n').slice(1, 7).join(' | ') }); } catch (e) {}
+  const loginAttempt = wsOpenAttempt;
   if (wsLoggedIn) return;
   wsLoggedIn = true;
   wsLoginWatcher++;
   // 记住「已经成功登录过」：以后恢复窗口走静默，不再弹首页/登录页
-  try { if (window.api.siteRememberLogged) await window.api.siteRememberLogged(); } catch (e) {}
+  try {
+    if (window.api.siteRememberLogged) {
+      const remembered = await window.api.siteRememberLogged(wsAuthEpoch);
+      if (remembered && remembered.ok === false && (remembered.stale || remembered.resetting)) return;
+    }
+  } catch (e) {}
+  if (loginAttempt !== wsOpenAttempt) return;
   // 前端 watchSiteLogin 没跑时，从主进程存的任务页信息文件补 hint
   try {
     const ti = await window.api.readTaskInfo();
@@ -10970,12 +11118,14 @@ async function finishWorkspaceLogin(r, auto) {
       if (!siteTeacherHint && ti.teacherText) siteTeacherHint = String(ti.teacherText);
     }
   } catch (e) {}
+  if (loginAttempt !== wsOpenAttempt) return;
   // 科目兜底（老师反馈假站科目没识别）：接管时主动读一次网站状态拿科目。
   // 不能只靠 watchSiteLogin 的时序——老师点「开始改卷」快时，那条还没轮到读就被接管了。
   // siteReadStatus 在任务页走「已阅量 <科目>」、在阅卷页走标题兜底，两条都能给出科目。
   try {
     if (!siteSubjectHint) {
       const sr = await window.api.siteReadStatus();
+      if (loginAttempt !== wsOpenAttempt) return;
       if (sr && sr.ok && sr.subjectText) siteSubjectHint = String(sr.subjectText);
     }
   } catch (e) {}
@@ -11016,8 +11166,10 @@ async function finishWorkspaceLogin(r, auto) {
   }
   cfg.siteReadCount = Math.max(0, Math.floor(Number(useRead) || 0));
   await window.api.writeConfig(cfg);
+  if (loginAttempt !== wsOpenAttempt) return;
   // 先只读当前页（不重新打开网站），拿到题目和份数后请老师确认
   await workspaceReread();
+  if (loginAttempt !== wsOpenAttempt) return;
   const adapterReadTotal = !!currentSiteAdapter();
   // workspaceReread 内部 readSiteAssignment 可能从阅卷页读回计划量覆盖掉分发量，这里再钉一次
   // 智学网单题以阅卷页读到的当前题量（89）为准，不能让列表合计（445）把它盖回去。
@@ -11028,6 +11180,7 @@ async function finishWorkspaceLogin(r, auto) {
   }
   cfg.siteReadCount = Math.max(0, Math.floor(Number(useRead) || 0));
   await window.api.writeConfig(cfg);
+  if (loginAttempt !== wsOpenAttempt) return;
   renderWorkspace();
   // 继续任务 / 工作台连接：接管后直接回工作台并启动 WorkBuddy 评分循环
   if (siteAutoConnect) {
@@ -11195,9 +11348,11 @@ async function finishWorkspaceLogin(r, auto) {
 // 单独高频盯着登录页：老师一输完密码就抓住，避免登录跳转后密码框消失
 async function captureCredentialsLoop(token) {
   let tries = 0;
-  while (!wsLoggedIn && token === wsLoginWatcher && tries < 1200) {
+  const openAttempt = wsOpenAttempt;
+  while (!wsLoggedIn && token === wsLoginWatcher && openAttempt === wsOpenAttempt && tries < 1200) {
     try {
       const c = await window.api.siteCaptureCredentials();
+      if (token !== wsLoginWatcher || openAttempt !== wsOpenAttempt) return;
       if (c && c.ok) { toast('已记住本次输入的账号密码，下次自动填入'); return; }
     } catch (e) {}
     tries++;
@@ -11248,16 +11403,18 @@ let siteTeacherHint = ''; // 任务列表页读到的老师姓名
 
 async function watchSiteLogin() {
   const token = ++wsLoginWatcher;
+  const openAttempt = wsOpenAttempt;
   let taskHinted = false;
   let landingTryAt = 0;
   const taskStartWord = currentSiteAdapter() ? '阅卷' : '开始改卷';
   captureCredentialsLoop(token);
   // 老师登录、找任务、点开任务可能很久：不设超时，接管成功或老师手动继续才停
-  while (!wsLoggedIn && token === wsLoginWatcher) {
+  while (!wsLoggedIn && token === wsLoginWatcher && openAttempt === wsOpenAttempt) {
     try {
       let r = await siteStatusLite();
       // lite 通道失败才回落原 IPC：它在 sipd.cn 任务页会抛 Script failed to execute
       if (!r) { try { const old = await window.api.siteReadStatus(); if (old && old.ok) r = old; } catch (e) {} }
+      if (openAttempt !== wsOpenAttempt || token !== wsLoginWatcher) return;
       // 任务列表页的「分发阅卷量」才权威；阅卷页只有计划量，绝不覆盖已读到的值
       if (r && r.ok && !r.ready) {
         // 同上：这一轮已经开始批了，份数以老师定的为准，别被整站计划量顶掉
@@ -11272,6 +11429,7 @@ async function watchSiteLogin() {
           let authoritative = 0;
           try {
             const ti = await window.api.readTaskInfo();
+            if (openAttempt !== wsOpenAttempt || token !== wsLoginWatcher) return;
             if (ti && ti.ok && Number(ti.totalPapers) > 0) authoritative = Number(ti.totalPapers);
           } catch (e) {}
           siteTotalHint = authoritative || Number(r.totalPapers);
@@ -11297,6 +11455,7 @@ async function watchSiteLogin() {
         if (Date.now() - landingTryAt > 2500) {
           landingTryAt = Date.now();
           try { await window.api.siteEval(currentSiteAdapter().code('goTaskList')); } catch (e) {}
+          if (openAttempt !== wsOpenAttempt || token !== wsLoginWatcher) return;
           if ($('wsLoginHint')) $('wsLoginHint').textContent = '已登录，正在进入考试阅卷任务列表…';
         }
         await sleep(500);
@@ -11307,19 +11466,24 @@ async function watchSiteLogin() {
         if (siteAwaitTeacherStart) {
           taskHinted = true;
           try { await window.api.siteSetSilent(false); } catch (e) {}
+          if (openAttempt !== wsOpenAttempt || token !== wsLoginWatcher) return;
           try { await window.api.siteShowWindow(); } catch (e) {}
+          if (openAttempt !== wsOpenAttempt || token !== wsLoginWatcher) return;
           if ($('wsLoginHint')) $('wsLoginHint').textContent = `已到任务列表，请在网站点「${taskStartWord}」，软件会先弹确认框再接管`;
           toast(`已到任务列表，请在网站点「${taskStartWord}」，接管前会请你核对信息`);
         } else {
           const clicked = await siteClickTaskForCurrent().catch(() => null);
+          if (openAttempt !== wsOpenAttempt || token !== wsLoginWatcher) return;
           if (clicked && clicked.ok) {
             taskHinted = true;
             // 继续任务：点完也立刻压回后台，避免网站窗口闪现
             if (siteHardSilent) {
               try { await window.api.siteSetSilent(true); } catch (e) {}
+              if (openAttempt !== wsOpenAttempt || token !== wsLoginWatcher) return;
               try { await window.api.siteHideWindow(); } catch (e) {}
             }
             await dismissSiteTips();
+            if (openAttempt !== wsOpenAttempt || token !== wsLoginWatcher) return;
             if ($('wsLoginHint')) $('wsLoginHint').textContent = '已自动登录，正在后台接管阅卷任务…';
           }
         }
@@ -12146,18 +12310,9 @@ function bindAll() {
     });
   } catch (e) {}
   if ($('btnSiteFloat')) $('btnSiteFloat').onclick = () => openSiteForTeacherView();
-  // 网址变化时带出该网址上次记住的账号密码（输入过一次就不用再输）
-  if ($('wsSiteUrl')) $('wsSiteUrl').addEventListener('change', async () => {
-    const u = $('wsSiteUrl').value.trim();
-    if (!u) return;
-    try {
-      const c = await window.api.loadCredential(u);
-      if (c && c.ok) {
-        if ($('wsAccount')) $('wsAccount').value = c.account || '';
-        if ($('wsCredState')) $('wsCredState').textContent = '已带出本机保存的账号密码；如需更换直接改，登录时自动记住';
-      }
-    } catch (e) {}
-  });
+  // 换网址：清空上一个网址的密码和账号名，只加载新网址的历史账号名与“是否已保存凭据”。
+  if ($('wsSiteUrl')) $('wsSiteUrl').addEventListener('change', () => { wsOnSiteUrlChanged(); });
+  if ($('wsAccount')) $('wsAccount').addEventListener('change', () => { wsUseHistoryAccount(); });
   // 两个上传框：题目(original) / 评分标准(rubric)
   [['wsDropQuestion', 'wsFileInputQuestion', 'original'], ['wsDropRubric', 'wsFileInputRubric', 'rubric']].forEach(([dropId, inputId, kind]) => {
     const drop = $(dropId);
@@ -12217,15 +12372,43 @@ function bindAll() {
     // ②无条件把网站送回任务列表 /mark/（清掉旧任务残留答题卡）；
     // ③绝不设 siteAutoTakeoverDone——那会连老师后面点「开始阅卷」进阅卷页的接管也一起挡掉。
     // 老师点某题开始阅卷 → onSiteReady → 弹确认框 → 确认 → 到第二步，全靠这个标志为 false。
-    wsLoginWatcher++;                 // 停旧轮询（不用 siteAutoTakeoverDone 一标志两用）
+    // 新建任务首先是一次真实的“换号”：作废所有旧登录/填表循环，清界面密码，
+    // 让主进程销毁旧页面并清空整块登录存储（Cookie/localStorage/IndexedDB/缓存）。
+    wsOpenAttempt++;
+    wsLoginWatcher++;                 // 停旧轮询与密码捕获（不用 siteAutoTakeoverDone 一标志两用）
+    wsAuthEpoch = null;
+    if ($('wsAccount')) $('wsAccount').value = '';
+    if ($('wsPassword')) $('wsPassword').value = '';
+    wsRenderAccountOptions([]);
+    wsSetCredHint('新建任务正在清除旧账号的登录状态…');
+    if (examResumeTimer) { try { clearInterval(examResumeTimer); } catch (e) {} examResumeTimer = null; }
     siteAwaitTeacherStart = true;     // 老师点开始阅卷后走确认框分支的判据
     try {
       // F316：不要顶层直跳 /mark/（白屏）；重开入口页退出旧答题卡即可。
-      if ((cfg.siteUrl || '').trim()) {
-        await window.api.openGradingSite(cfg.siteUrl);
-        await sleep(1800);
+      const oldUrl = String((cfg.siteUrl || '')).trim();
+      if (oldUrl) {
+        const reset = await window.api.openGradingSite(oldUrl, { freshLogin: true, reason: 'new-task' });
+        if (!reset || !reset.ok) {
+          wsSetCredHint('未能清除旧登录状态，请重试或返回检查阅卷网站');
+          toast('清除旧账号登录状态失败：' + ((reset && reset.error) || '未知原因'), true);
+          return;
+        }
+        wsAuthEpoch = reset.epoch != null ? reset.epoch : null;
+        try { await window.api.siteSetSilent(false); await window.api.siteShowWindow({ manual: true }); } catch (e) {}
       }
-    } catch (e) {}
+    } catch (e) {
+      wsSetCredHint('未能清除旧登录状态，请重试');
+      toast('清除旧账号登录状态失败：' + ((e && e.message) || e), true);
+      return;
+    }
+    wsLoggedIn = false;
+    wsInfoConfirmed = false;
+    siteRecovering = false;
+    siteAutoConnect = false;
+    siteAutoStart = false;
+    siteHardSilent = false;
+    siteAutoTakeoverDone = false;
+    siteConfirmCanceled = false;
     // F255：标记进入新建任务向导——期间读网站题目不采纳网站累计已阅量
     newTaskWizard = true;
     // 每次改卷任务都不同：清空上次的科目/网址/份数/题目/材料，只留长期设置
@@ -12239,6 +12422,10 @@ function bindAll() {
     if ($('wsTeacher')) $('wsTeacher').value = '';
     if ($('wsTotal')) $('wsTotal').value = 0;
     if ($('wsSiteUrl')) $('wsSiteUrl').value = '';
+    if ($('wsAccount')) $('wsAccount').value = '';
+    if ($('wsPassword')) $('wsPassword').value = '';
+    wsRenderAccountOptions([]);
+    wsSetCredHint('已清除旧登录态。本轮换新账号时请输入并保存账号密码；密码不会回显');
     if ($('assignmentConfirm')) $('assignmentConfirm').checked = false;
     wsLoggedIn = false;
     wsInfoConfirmed = false;
@@ -12751,12 +12938,12 @@ async function init() {
   fillConfigForm();
   fillWorkspaceForm();
   try {
-    const cred = await window.api.loadCredential(cfg.siteUrl);
-    if (cred.ok) {
-      if ($('wsAccount')) $('wsAccount').value = cred.account;
-      if ($('wsCredState')) $('wsCredState').textContent = '已带出本机保存的账号密码；如需更换直接改，登录时自动记住';
-      if ($('wsCredBox')) $('wsCredBox').open = false;
+    if (String((cfg && cfg.siteUrl) || '').trim()) await wsRefreshCredentialAccounts(cfg.siteUrl);
+    else {
+      wsRenderAccountOptions([]);
+      wsSetCredHint('输入阅卷网址后，可选择该网址保存过的历史账号；密码不会回显');
     }
+    if ($('wsCredBox')) $('wsCredBox').open = false;
   } catch (e) {}
   switchAiMode();
   if (window.api.onFeedbackRecheckReady) {

@@ -67,14 +67,21 @@
       if (!img) return '';
       const src = String(img.currentSrc || img.getAttribute('src') || '').trim();
       if (!src) return '';
-      // 智学网很多答题卡是 data:image/png;base64,… 或 blob:；这些不是卷号。
+      // 智学网很多答题卡是 data:image/png;base64,… 或 blob:；这些不是 URL 卷号。
       // 以前直接取 URL pathname 最后一个 / 后的 base64 尾巴，短图/空图会撞出
       // 同一个“20-AAAAAElFTkSuQmCC”，导致把不同学生当成同一份、重复过卷和孤儿等判。
+      // 也不能拿 markingPaperId：它是阅卷页标识，不是每份学生卷的身份。
+      // 对 data:/blob: 用整串图片源的稳定指纹，保证区分每一张、重启后仍可复算。
       let name = '';
       try {
         const u = new URL(src, location.href);
-        if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
-        name = decodeURIComponent(u.pathname.split('/').pop() || '');
+        if (u.protocol === 'http:' || u.protocol === 'https:') {
+          name = decodeURIComponent(u.pathname.split('/').pop() || '');
+        } else if (u.protocol === 'data:' || u.protocol === 'blob:') {
+          let h = 2166136261;
+          for (let i = 0; i < src.length; i++) { h ^= src.charCodeAt(i); h = Math.imul(h, 16777619); }
+          name = 'img-' + src.length.toString(36) + '-' + (h >>> 0).toString(36);
+        } else return '';
       } catch (e) { return ''; }
       name = name.replace(/\.[^.]+$/, '');
       const qno = currentQuestionNo();
@@ -307,7 +314,7 @@
       if (!id && !key) return { ok: false, error: '智学网答题卡还没给出稳定卷号，请稍候再抓卷' };
       return {
         ok: true,
-        no: id || key,
+        no: key || id,
         paperId: id,
         url: src,
         secret: '',

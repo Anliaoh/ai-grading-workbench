@@ -45,9 +45,9 @@
               <div class="ws-cred-body">
                 <div class="row"><label>阅卷网址</label><input id="wsSiteUrl" list="wsSiteHistory" placeholder=""><datalist id="wsSiteHistory"></datalist></div>
                 <div class="ws-site-history" id="wsSiteHistoryBox" hidden><span>常用网址</span><div id="wsSiteHistoryChips"></div></div>
-                <div class="row"><label>账号</label><input id="wsAccount" autocomplete="username" placeholder="阅卷网站账号"></div>
-                <div class="row"><label>密码</label><input id="wsPassword" type="password" autocomplete="current-password" placeholder="阅卷网站密码"></div>
-                <div class="ws-actions"><span class="hint-inline" id="wsCredState">网址、账号、密码由你填写，软件据此自动登录；输入过一次就会记住</span></div>
+                <div class="row"><label>账号</label><input id="wsAccount" list="wsAccountHistory" autocomplete="off" placeholder="输入账号，或从历史账号中选择"><datalist id="wsAccountHistory"></datalist></div>
+                <div class="row"><label>密码</label><input id="wsPassword" type="password" autocomplete="new-password" placeholder="新账号或改密码时填写；已保存可留空"></div>
+                <div class="ws-actions"><span class="hint-inline" id="wsCredState">密码仅保存在本机且不回显。输入过一次就会记住；下次选中历史账号即可使用</span></div>
               </div>
             </div>
             <div class="ws-actions"><button class="btn primary" id="btnWsOpenSite">自动登录到任务列表</button><span class="hint-inline" id="wsLoginHint">登录后会显示网站，请点「开始改卷」再接管</span></div>

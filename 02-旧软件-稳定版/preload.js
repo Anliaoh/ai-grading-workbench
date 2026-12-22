@@ -132,8 +132,10 @@ contextBridge.exposeInMainWorld('api', {
   // 归档：冻结会话、断开网站、清空剩余待办（成绩与原卷原样保留）
   sessionArchive: () => ipcRenderer.invoke('session-archive'),
 
-  openGradingSite: (url) => ipcRenderer.invoke('open-grading-site', url),
-  loadCredential: (site) => ipcRenderer.invoke('cred-load', site),
+  openGradingSite: (url, opts) => ipcRenderer.invoke('open-grading-site', url, opts),
+  loadCredential: (site, account) => ipcRenderer.invoke('cred-load', site, account),
+  loadCredentialAccounts: (site) => ipcRenderer.invoke('cred-accounts', site),
+  selectCredential: (site, account) => ipcRenderer.invoke('cred-select', site, account),
   saveCredential: (account, password, site, opts) => ipcRenderer.invoke('cred-save', account, password, site, opts),
   clearCredential: (site) => ipcRenderer.invoke('cred-clear', site),
   siteAutofillLogin: () => ipcRenderer.invoke('site-autofill-login'),
@@ -164,7 +166,7 @@ contextBridge.exposeInMainWorld('api', {
   tailDirectSubmit: (p) => ipcRenderer.invoke('tail-direct-submit', p), // F178：尾卷老师直判-交分
   siteWindowStatus: () => ipcRenderer.invoke('site-window-status'),
   siteSetSilent: (on) => ipcRenderer.invoke('site-set-silent', on),
-  siteRememberLogged: () => ipcRenderer.invoke('site-remember-logged'),
+  siteRememberLogged: (epoch) => ipcRenderer.invoke('site-remember-logged', epoch),
   siteEval: (code) => ipcRenderer.invoke('site-eval', code),
   siteCapture: () => ipcRenderer.invoke('site-capture'),
   siteFillScore: (score) => ipcRenderer.invoke('site-fill-score', score),

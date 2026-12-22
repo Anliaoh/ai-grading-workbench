@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Tray, Menu, nativeImage, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Tray, Menu, nativeImage, screen, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -24,6 +24,9 @@ let quitting = false;
 const TRAY_ICON = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAJ0lEQVR4nGNgYGD4TyFm+C8Rv5QsTH0DiAW0c8GoF0a9MLBeoAQDAE/JI7dAa4nTAAAAAElFTkSuQmCC';
 
 const IS_TEST_MODE = process.argv.includes('--test') || process.env.JY_TEST === '1';
+// 阅卷网站单独用一个持久分区。新建/换号时只清这个分区，既能连跨域登录页的
+// Cookie + localStorage/IndexedDB 一起清干净，又不会动工作台自身或其它站点。
+const GRADING_SESSION_PARTITION = 'persist:ai-grading-site';
 
 // 站点适配：旧站点继续走原来的内联脚本；独立适配的站点（如智学网）由
 // src/site-adapters 里的模块接管。只在对应站点命中时调用，不影响旧站流程。
@@ -1841,6 +1844,7 @@ function writeJson(file, obj) {
 // 主进程的判据很硬：导航进过任务页（/mark/）并且进到了阅卷页（/mark/vN/view/），就是进站成功。
 function rememberSiteLogged(why) {
   try {
+    if (gradingAuthResetInProgress) return;
     const c = readJson(CONFIG_FILE, {}) || {};
     if (c.siteLoggedOnce) return;
     c.siteLoggedOnce = true;
@@ -3307,6 +3311,84 @@ function decryptCredential(entry) {
   return { ok: true, account: entry.account, password, encrypted: !!entry.encrypted, savedAt: entry.savedAt, site: entry.site || '', savedSrc: entry.savedSrc || '', savedPage: entry.savedPage || '' };
 }
 
+function credSlotOf(site) { return siteKeyOf(site) || 'default'; }
+
+function credCurrentEntry(raw, slot) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (raw.sites && typeof raw.sites === 'object') {
+    return raw.sites[slot] || (slot === 'default' ? raw.sites[''] : null) || null;
+  }
+  // 旧版只有顶层 account/password，按当时的兼容规则视为当前站点凭据。
+  return (raw.account || raw.password) ? raw : null;
+}
+
+// 每个站点最多保留最近用过的若干账号；密码沿用 safeStorage 加密，只在需要回填时解密。
+// 给 UI 的账号列表只含账号名和保存时间，不返回任何密码或密文。
+function credHistoryList(raw, slot) {
+  const out = [];
+  const seen = new Set();
+  const add = (entry) => {
+    if (!entry || typeof entry !== 'object' || !entry.password) return;
+    const account = String(entry.account || '').trim();
+    if (!account || seen.has(account)) return;
+    seen.add(account);
+    out.push(entry);
+  };
+  const hist = raw && raw.accountHistory && raw.accountHistory[slot];
+  if (Array.isArray(hist)) hist.forEach(add);
+  add(credCurrentEntry(raw, slot));
+  // 老版本空网址曾写到 ''，新版本写到 'default'，迁移时把两份都带上。
+  if (slot === 'default' && raw && raw.sites) add(raw.sites['']);
+  return out;
+}
+
+function listCredentialAccounts(site) {
+  try {
+    const raw = readJson(CRED_FILE, null);
+    if (!raw) return { ok: true, accounts: [] };
+    const rows = credHistoryList(raw, credSlotOf(site)).map(entry => ({
+      account: String(entry.account || '').trim(),
+      savedAt: String(entry.savedAt || '')
+    }));
+    return { ok: true, accounts: rows };
+  } catch (err) { return { ok: false, accounts: [], error: err.message }; }
+}
+
+// 选历史账号只切换主进程里的“当前凭据”，不把密码交给渲染层。
+function selectCredentialAccount(site, account) {
+  try {
+    let raw = readJson(CRED_FILE, null);
+    if (!raw) return { ok: false, notFound: true, error: '还没有保存过账号密码' };
+    const key = siteKeyOf(site);
+    const slot = key || 'default';
+    const want = String(account || '').trim();
+    if (!want) return { ok: false, error: '请选择要使用的账号' };
+    if (!raw.sites || typeof raw.sites !== 'object') {
+      raw = Object.assign({}, raw, { sites: (raw.account || raw.password) ? { [slot]: Object.assign({}, raw, { site: key || '' }) } : {} });
+    }
+    const before = credHistoryList(raw, slot);
+    const hit = before.find(e => String(e.account || '').trim() === want);
+    if (!hit) return { ok: false, notFound: true, error: '这个账号还没有保存过密码，请先输入一次' };
+    const dec = decryptCredential(hit);
+    if (!dec) return { ok: false, error: '本机解密失败，请重新输入密码' };
+    const junk = credJunkReason(dec.password);
+    if (junk) return { ok: false, error: '已保存的密码无效（' + junk.replace(/^密码/, '') + '），请重新输入密码' };
+    if (!raw.accountHistory || typeof raw.accountHistory !== 'object' || Array.isArray(raw.accountHistory)) raw.accountHistory = {};
+    raw.sites[slot] = hit;
+    raw.accountHistory[slot] = [hit, ...before.filter(e => String(e.account || '').trim() !== want)].slice(0, 20);
+    fs.writeFileSync(CRED_FILE, JSON.stringify(raw), 'utf-8');
+    return { ok: true, account: want, encrypted: !!hit.encrypted, savedAt: String(hit.savedAt || '') };
+  } catch (err) { return { ok: false, error: err.message }; }
+}
+
+function publicCredentialResult(out) {
+  if (!out || !out.ok) return out;
+  const safe = Object.assign({}, out);
+  safe.hasPassword = !!safe.password;
+  delete safe.password;
+  return safe;
+}
+
 function saveCredential(account, password, site, opts) {
   try {
     const o = opts || {};
@@ -3321,8 +3403,10 @@ function saveCredential(account, password, site, opts) {
     const { safeStorage } = require('electron');
     const usable = safeStorage && safeStorage.isEncryptionAvailable();
     const key = siteKeyOf(site);
+    const slot = key || 'default';
+    const cleanAccount = String(account || '').trim();
     const entry = {
-      account: String(account || ''),
+      account: cleanAccount,
       password: usable ? safeStorage.encryptString(pw).toString('base64') : pw,
       encrypted: !!usable,
       savedAt: new Date().toISOString(),
@@ -3333,30 +3417,37 @@ function saveCredential(account, password, site, opts) {
     };
     let data = readJson(CRED_FILE, null) || {};
     // 旧格式（单条 account/password）迁移成 sites 结构，作为默认站点
-    if (!data.sites) data = { sites: (data.account || data.password) ? { '': data } : {} };
-    data.sites[key || 'default'] = entry;
+    if (!data.sites || typeof data.sites !== 'object') {
+      const old = data;
+      data = Object.assign({}, old, { sites: (old.account || old.password) ? { '': old } : {} });
+    }
+    if (!data.accountHistory || typeof data.accountHistory !== 'object' || Array.isArray(data.accountHistory)) data.accountHistory = {};
+    // 先保存上一次的当前账号，保证升级到历史版本的老师不会丢掉旧账号。
+    const before = credHistoryList(data, slot);
+    if (cleanAccount) data.accountHistory[slot] = [entry, ...before.filter(e => String(e.account || '').trim() !== cleanAccount)].slice(0, 20);
+    data.sites[slot] = entry;
     fs.writeFileSync(CRED_FILE, JSON.stringify(data), 'utf-8');
     return { ok: true, encrypted: !!usable, site: key };
   } catch (err) { return { ok: false, error: err.message }; }
 }
 
-function loadCredential(site) {
-  const raw = readJson(CRED_FILE, null);
+function loadCredential(site, wantedAccount) {
+  let raw = readJson(CRED_FILE, null);
   if (!raw) return { ok: false };
   const key = siteKeyOf(site);
-  // 优先按站点取；没有该站点会计时，退回默认站点（旧数据兼容）
+  const slot = key || 'default';
+  // 旧格式单条：补成 sites 结构，避免按网站绑定后取不到旧密码。
+  if (!raw.sites || typeof raw.sites !== 'object') {
+    raw = Object.assign({}, raw, { sites: { [slot]: Object.assign({}, raw, { site: key || '' }) } });
+    try { fs.writeFileSync(CRED_FILE, JSON.stringify(raw), 'utf-8'); } catch (e) {}
+  }
   let entry = null;
-  if (raw.sites) {
-    entry = raw.sites[key] || raw.sites[key || 'default'] || null;
+  const want = typeof wantedAccount === 'string' ? wantedAccount.trim() : '';
+  if (want) {
+    entry = credHistoryList(raw, slot).find(e => String(e.account || '').trim() === want) || null;
+    if (!entry) return { ok: false, notFound: true, error: '这个账号还没有保存过密码，请先输入一次' };
   } else {
-    // 旧格式单条：迁移到当前站点，避免按网站绑定后取不到旧密码
-    if (key && (raw.account || raw.password)) {
-      try {
-        raw.sites = { [key]: Object.assign({}, raw, { site: key }) };
-        fs.writeFileSync(CRED_FILE, JSON.stringify(raw), 'utf-8');
-      } catch (e) {}
-    }
-    entry = key ? raw.sites ? raw.sites[key] : null : raw;
+    entry = credCurrentEntry(raw, slot);
   }
   if (!entry || (!entry.account && !entry.password)) return { ok: false };
   const out = decryptCredential(entry);
@@ -3364,19 +3455,29 @@ function loadCredential(site) {
   // 存坏的密码当场说清楚，别让老师看到笼统的「用户名或密码错误」
   const junk = credJunkReason(out.password);
   if (junk) return { ok: false, error: '已保存的密码无效（' + junk.replace(/^密码/, '') + '），请重新输入密码' };
+  out.account = String(out.account || '').trim();
   return out;
 }
 
-ipcMain.handle('cred-load', (e, site) => loadCredential(site));
+ipcMain.handle('cred-load', (e, site, account) => publicCredentialResult(loadCredential(site, account)));
+ipcMain.handle('cred-accounts', (e, site) => listCredentialAccounts(site));
+ipcMain.handle('cred-select', (e, site, account) => selectCredentialAccount(site, account));
 ipcMain.handle('cred-save', (e, account, password, site, opts) => saveCredential(account, password, site, opts));
 ipcMain.handle('cred-clear', (e, site) => {
   try {
     const key = siteKeyOf(site);
+    const slot = key || 'default';
     const raw = readJson(CRED_FILE, null);
-    if (raw && raw.sites && (raw.sites[key] || raw.sites[key || 'default'])) {
-      delete raw.sites[key]; delete raw.sites[key || 'default'];
-      fs.writeFileSync(CRED_FILE, JSON.stringify(raw), 'utf-8');
-    } else if (fs.existsSync(CRED_FILE)) fs.unlinkSync(CRED_FILE);
+    if (!raw) return { ok: true };
+    let changed = false;
+    if (raw.sites && typeof raw.sites === 'object') {
+      if (raw.sites[key] || raw.sites[slot]) { delete raw.sites[key]; delete raw.sites[slot]; changed = true; }
+      if (slot === 'default' && raw.sites['']) { delete raw.sites['']; changed = true; }
+    } else if (slot === 'default' && (raw.account || raw.password)) {
+      delete raw.account; delete raw.password; delete raw.encrypted; changed = true;
+    }
+    if (raw.accountHistory && raw.accountHistory[slot]) { delete raw.accountHistory[slot]; changed = true; }
+    if (changed) fs.writeFileSync(CRED_FILE, JSON.stringify(raw), 'utf-8');
   } catch (e) {}
   return { ok: true };
 });
@@ -3403,11 +3504,18 @@ const CAPTURE_CRED_CODE = `(() => {
 })()`;
 
 ipcMain.handle('site-capture-credentials', async () => {
-  if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
+  const win = gradingWin;
+  if (!win || win.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
+  const epoch = gradingAuthEpoch;
+  const site = gradingSiteKey();
   try {
-    const r = await gradingWin.webContents.executeJavaScript(CAPTURE_CRED_CODE, true);
+    const r = await win.webContents.executeJavaScript(CAPTURE_CRED_CODE, true);
+    if (epoch !== gradingAuthEpoch || gradingWin !== win || win.isDestroyed()) return { ok: false, stale: true };
     if (r && r.ok && r.password) {
-      const saved = saveCredential(r.account || '', r.password, gradingSiteKey(), { src: 'capture', pageUrl: r.url || '' });
+      let acct = String(r.account || '').trim();
+      if (!acct) { const cur = loadCredential(site); if (cur.ok) acct = cur.account || ''; }
+      if (!acct) return { ok: false, why: 'no-account' };
+      const saved = saveCredential(acct, r.password, site, { src: 'capture', pageUrl: r.url || '' });
       // 抓到垃圾值时不覆盖、不弹提示，等老师真正输入后再抓
       if (!saved.ok) return { ok: false, why: r.why || 'rejected', error: saved.error };
       return { ok: true, saved: true, encrypted: !!saved.encrypted };
@@ -3572,7 +3680,9 @@ function gradingSiteKey() {
 }
 
 ipcMain.handle('site-autofill-login', async () => {
-  if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
+  const win = gradingWin;
+  if (gradingAuthResetInProgress || !win || win.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
+  const epoch = gradingAuthEpoch;
   const cred = loadCredential(gradingSiteKey());
   // v364：把「本机解密失败」原样报出去。原来统一吞成「没有保存账号密码」，
   // 前端以为只是没存，实际是跨机密文解不开，结果静默停在登录页、siteDone=0。
@@ -3600,7 +3710,8 @@ ipcMain.handle('site-autofill-login', async () => {
       return { ok: true, phase: 'teacher-verify', filled: true, url: location.href, title: document.title };
     })()`;
     try {
-      const r = await gradingWin.webContents.executeJavaScript(fill, true);
+      const r = await win.webContents.executeJavaScript(fill, true);
+      if (epoch !== gradingAuthEpoch || gradingWin !== win || win.isDestroyed()) return { ok: false, stale: true };
       try {
         const sd = sessionDataDir();
         writeJson(sd ? path.join(sd, 'autofill-diag.json') : AUTOFILL_DIAG_FILE, { at: new Date().toISOString(), ...r });
@@ -3613,7 +3724,8 @@ ipcMain.handle('site-autofill-login', async () => {
   }
   try {
     const code = AUTOFILL_LOGIN_CODE.replace('${ACCOUNT}', JSON.stringify(cred.account)).replace('${PASSWORD}', JSON.stringify(cred.password));
-    const r = await gradingWin.webContents.executeJavaScript(adaptSiteCode(code), true);
+    const r = await win.webContents.executeJavaScript(adaptSiteCode(code), true);
+    if (epoch !== gradingAuthEpoch || gradingWin !== win || win.isDestroyed()) return { ok: false, stale: true };
     // 记录每次自动登录尝试，便于失败时定位卡在哪一步
     try { const sd = sessionDataDir(); writeJson(sd ? path.join(sd, 'autofill-diag.json') : AUTOFILL_DIAG_FILE, { at: new Date().toISOString(), ...r }); } catch (e) {}
     return { ok: true, ...r };
@@ -5965,6 +6077,7 @@ const OFFLINE_RESCORED = 'rescored';
 // 同路分支又把 siteSyncPending 置 true 并写一条 same-lane-rescore —— 实测 5 分钟 1552 条 auto-fix、
 // 且「同步 N 份」永远清不掉。只增量应用新行才能根治（2026-12-03 10:26）。
 const _laneAppliedRows = new Map();
+let _laneAppliedSession = null;
 let _resumeCursorClearedAt = 0;  // F097:崩溃恢复清回评游标去重(只清一次,防每轮重放)
 // 派活的跨轮游标（老师 2026-12-03 10:58 实测：8 路只用了 6 路，p7/p8 全程 0 份）。
 // 原来 laneCursor 是 dispatch 函数内的局部变量，每次调用都从 lanePool[0] 重来；
@@ -7229,6 +7342,13 @@ function drainPendingAnnotations(s) {
 function runOfflinePoll() {
   const s = currentSession();
   if (!s) return { ok: false, error: '没有进行中的会话' };
+  // 游标只属于当前会话。换到下一题/新会话时不能沿用旧游标，
+  // 否则新 result.jsonl 的早期行会被旧值当成“已经应用”而永久跳过。
+  const laneSid = String(s.id || '');
+  if (_laneAppliedSession !== laneSid) {
+    _laneAppliedRows.clear();
+    _laneAppliedSession = laneSid;
+  }
   // 统一派单（2026-12-06）：红框队列 inflight 超时回收——代理挂了/换班时把任务退回 pending。
   // 队列不存在（未进尾卷）时是 no-op。5 分钟没写入的 inflight 视为丢弃。
   if (fs.existsSync(offlineAnnotateDispatchFile())) { try { reclaimAnnotateDispatch(5 * 60 * 1000, s); } catch (e) {} }
@@ -7260,9 +7380,16 @@ function runOfflinePoll() {
   const lanes = activeLanes(s, s.config || {});
   let applied = 0;
   const lanesTouched = [];
+  // 兜底：wait/sent 的卷仍在等结论时，不只依赖增量游标；从整路文件补查它们的行。
+  // 这样即使游标曾经被异常推进/跨会话沿用，已写入 result.jsonl 的结论也能被应用。
+  // 已 graded/rescored 的卷不参与，避免每轮重放历史行。
+  const unresolvedNos = new Set((s.records || [])
+    .filter(r => r && (r.offlineState === OFFLINE_WAIT || r.offlineState === OFFLINE_SENT))
+    .map(r => String(r.no || ''))
+    .filter(Boolean));
   for (let k = 1; k <= lanes; k++) {
     const rows = readJsonl(offlineResultFile(k));
-    if (!rows.length) continue;
+    if (!rows.length) { _laneAppliedRows.set(k, 0); continue; }
     // 只处理「上一轮之后新追加的行」（老师 10:26 实测：5 分钟 1552 条 auto-fix，全是重放）。
     // 旧代码每 poll 把整份 result.jsonl 重放一遍 → 已应用的行再次进 applyOfflineResult，
     // 走同路分支时又把 siteSyncPending 置 true、再写一条 same-lane-rescore 日志：
@@ -7272,9 +7399,19 @@ function runOfflinePoll() {
     // 文件是 append-only，按行数做游标即可；文件变短（被重置）就从头再来。
     let startRow = _laneAppliedRows.get(k) || 0;
     if (startRow > rows.length) startRow = 0;
-    _laneAppliedRows.set(k, rows.length);
-    const fresh = startRow > 0 ? rows.slice(startRow) : rows;
-    if (!fresh.length) continue;
+    let fresh = startRow > 0 ? rows.slice(startRow) : rows;
+    if (unresolvedNos.size) {
+      // 只回查游标之前的历史段；游标后的新行已经在 fresh 里，避免同一行重复应用/记录日志。
+      const retryRows = rows.slice(0, startRow).filter(x => {
+        const no = String((x && x.no) || '');
+        return no && unresolvedNos.has(no);
+      });
+      if (retryRows.length) fresh = fresh.concat(retryRows);
+    }
+    if (!fresh.length) {
+      _laneAppliedRows.set(k, rows.length);
+      continue;
+    }
     lanesTouched.push(k);
     // 同一路里同一份可能被写了多次（子代理重复写、或判完又改口）：
     // 分数行以**最后一条**为准（§21.3③）——改口后的结论才是最终认定的分。
@@ -7291,6 +7428,8 @@ function runOfflinePoll() {
     // 带上来源路号：同一路后来改口要按「最后一条为准」静默归一，不能再当成两路冲突塞复核
     for (const x of reasonRows) { x.__lane = k; applied += applyOfflineResult(s, byNo, x, max); }
     for (const x of scoreByNo.values()) { x.__lane = k; applied += applyOfflineResult(s, byNo, x, max); }
+    // 只有本路这一批真正处理完，才推进游标；异常时下次会重试，不会把未应用的行跳过去。
+    _laneAppliedRows.set(k, rows.length);
   }
   // 红框标注独立一路：只读 annotate/result.jsonl，只改 annotations，不碰分数。
   const annotationApplied = applyOfflineAnnotationResult(s, byNo);
@@ -8004,8 +8143,24 @@ function buildStaticGradeBatches(s) {
   const cfg = s.config || {};
   const lanes = activeLanes(s, cfg);
   const idxFile = path.join(OFFLINE_ROOT, 'pool', 'index.jsonl');
-  const rows = readJsonl(idxFile).filter(x => x && x.no && x.part);
+  // 清单只能以「当前会话的有效记录」为准；index.jsonl 可能因旧进程并发追加/旧卷号迁移
+  // 残留重复项或旧项，不能直接整份拿来派活，否则会漏掉最后收的卷并把它永久留在“等判”。
+  const wanted = new Map();
+  for (const r of (s.records || [])) {
+    if (r && r.no && r.offlineState !== 'done' && !r.tailDirect && !r.tailPred && !r.tailConfirm) wanted.set(String(r.no), r);
+  }
+  const seenNo = new Set();
+  const rows = [];
+  for (const x of readJsonl(idxFile)) {
+    const no = String((x && x.no) || '');
+    if (!no || !x.part || !wanted.has(no) || seenNo.has(no)) continue;
+    seenNo.add(no); rows.push(x);
+  }
+  const missingNo = Array.from(wanted.keys()).filter(no => !seenNo.has(no));
+  if (missingNo.length) return { ok: false, error: `静态清单漏卷 ${missingNo.length} 份（${missingNo.slice(0,3).join('、')}）；请重新点主按钮重建收集索引` };
   if (!rows.length) return { ok: false, error: 'pool/index.jsonl 空，无法建静态清单' };
+  // 清掉重复/旧卷号，只把当前会话的干净索引留给子代理和后续断点续判。
+  try { fs.writeFileSync(idxFile, rows.map(x => JSON.stringify(x)).join('\n') + '\n', 'utf8'); } catch (e) {}
   const groups = Array.from({ length: lanes }, () => []);
   const byNo = new Map((s.records || []).map(r => [String(r.no), r]));
   for (const row of rows) {
@@ -11733,7 +11888,7 @@ function ensureGradingWin() {
     width: 1180, height: 860, minWidth: 900, minHeight: 640, center: true,
     show: false, autoHideMenuBar: true, backgroundColor: '#ffffff',
     title: 'AI阅卷工作台 · 阅卷网站',
-    webPreferences: { contextIsolation: false, nodeIntegration: false, backgroundThrottling: false }
+    webPreferences: { contextIsolation: false, nodeIntegration: false, backgroundThrottling: false, partition: GRADING_SESSION_PARTITION }
   });
   gradingWin = win;
   try { win.setMenu(null); } catch (e) {}
@@ -11764,14 +11919,21 @@ function ensureGradingWin() {
     try { win.show(); win.focus(); } catch (e) {}
   }
   // 页面每次导航都触发：可靠地识别任务页/阅卷页，不依赖轮询定时器
-  win.webContents.on('did-navigate', (e, url) => { onGradingNavigate(url); });
-  win.webContents.on('did-navigate-in-page', (e, url) => { onGradingNavigate(url); });
+  win.webContents.on('did-navigate', (e, url) => { onGradingNavigate(url, win); });
+  win.webContents.on('did-navigate-in-page', (e, url) => { onGradingNavigate(url, win); });
   return win;
 }
 
 // 导航到任务页→显示窗口并存任务信息；导航到阅卷页→通知前端接管
 let navTaskShown = false, navTakeoverSent = false;
-function onGradingNavigate(url) {
+// 换账号与打开/读取网站互斥：等待清理期间到来的旧请求一律不执行。
+let gradingAuthEpoch = 0;
+let gradingAuthResetInProgress = false;
+let gradingOpenSerial = Promise.resolve();
+function onGradingNavigate(url, sourceWin) {
+  // 清登录态时旧窗口的导航事件/延时读取可能晚到；只接受当前受控窗口的事件，
+  // 不能让上一个老师页面的迟到回调把新任务列表信息或接管信号写进来。
+  if (sourceWin && (gradingWin !== sourceWin || sourceWin.isDestroyed())) return;
   const u = String(url || '');
   // 导航日志：确认事件是否触发
   try {
@@ -11792,7 +11954,7 @@ function onGradingNavigate(url) {
     } catch (e) {}
     // 稍等页面渲染完再读任务信息：内联代码，不依赖后面才定义的 SITE_STATUS_CODE
     setTimeout(() => {
-      if (!gradingWin || gradingWin.isDestroyed()) return;
+      if (!gradingWin || gradingWin.isDestroyed() || (sourceWin && gradingWin !== sourceWin)) return;
       // 可能已经跳进阅卷页；此时任务列表读脚本只会得到空值，别写进日志误导排查。
       try {
         const hrefNow = gradingWin.webContents.getURL();
@@ -11806,6 +11968,7 @@ function onGradingNavigate(url) {
         return { totalPapers: row ? Number(row[2]) : 0, readCount: row ? Number(row[3]) : -1, subjectText: sm ? sm[1] : '', teacherText: tm ? tm[1] : '' };
       })()`;
       gradingWin.webContents.executeJavaScript(code, true).then(r => {
+        if (!gradingWin || gradingWin.isDestroyed() || gradingWin !== sourceWin) return;
         try { fs.appendFileSync(path.join(USER_DIR, 'nav-log.jsonl'), JSON.stringify({ at: new Date().toISOString(), evt: 'read', r }) + '\n', 'utf-8'); } catch (e) {}
         if (r && Number(r.totalPapers) > 0) {
           // 主进程自己读到了任务列表的「分发阅卷量 + 欢迎您，X 老师」= 登录早就过了。
@@ -11835,10 +11998,53 @@ function onGradingNavigate(url) {
   }
 }
 
-ipcMain.handle('open-grading-site', (e, url) => {
+// “换账号”从干净登录页开始：销毁旧网页后清空阅卷专用分区的 cookies、localStorage、
+// IndexedDB 等全部站点存储，并丢掉旧任务列表信息。clearStorageData 失败时绝不继续
+// 打开旧会话，UI 会收到 ok:false。
+async function clearGradingSiteLogin(reason) {
+  gradingAuthResetInProgress = true;
+  gradingAuthEpoch++;
+  if (gradingWin) {
+    const old = gradingWin;
+    gradingWin = null;
+    try { if (!old.isDestroyed()) old.destroy(); } catch (e) {}
+  }
+  if (bgTaskWin) {
+    bgTaskSerial++;
+    bgTaskBusy = false;
+    const oldBg = bgTaskWin;
+    bgTaskWin = null;
+    try { if (!oldBg.isDestroyed()) oldBg.destroy(); } catch (e) {}
+  }
+  navTaskShown = false;
+  navTakeoverSent = false;
+  gradingTeacherView = false;
+  gradingSilent = true;
+  try { fs.unlinkSync(path.join(USER_DIR, 'task-info.json')); } catch (e) {}
+  try {
+    const gs = session.fromPartition(GRADING_SESSION_PARTITION);
+    await gs.clearStorageData();
+    try { await gs.clearAuthCache(); } catch (e) {}
+    try { await gs.clearCache(); } catch (e) {}
+    try {
+      fs.appendFileSync(path.join(USER_DIR, 'site-login-reset.jsonl'), JSON.stringify({ at: new Date().toISOString(), reason: String(reason || 'new-task') }) + '\n', 'utf-8');
+    } catch (e) {}
+  } finally {
+    gradingAuthResetInProgress = false;
+  }
+}
+
+async function openGradingSiteNow(url, opts) {
   // 让位给受控登录窗口，避免主窗口的置顶把它盖住
   if (mainWindow && !mainWindow.isDestroyed()) {
     try { mainWindow.setAlwaysOnTop(false); } catch (err) {}
+  }
+  if (opts && opts.freshLogin) {
+    try {
+      await clearGradingSiteLogin(opts.reason || 'new-task');
+    } catch (err) {
+      return { ok: false, error: '清理阅卷网站旧登录态失败，未打开网站：' + ((err && err.message) || String(err)) };
+    }
   }
   // 已经成功登录过一次：后续再开网站一律后台静默，不再把首页/登录页弹到老师面前。
   try {
@@ -11849,14 +12055,23 @@ ipcMain.handle('open-grading-site', (e, url) => {
   let u = String(url || '').trim();
   if (u && !/^(https?:\/\/|file:\/\/|about:)/i.test(u)) u = 'https://' + u;
   // 只打开老师输入的网址（老师填的就是网站首页），软件不改写
-  if (u) w.loadURL(u);
+  if (u) w.loadURL(u).catch(() => {});
   navTaskShown = false; navTakeoverSent = false;
-  return { ok: true, url: u };
+  return { ok: true, url: u, epoch: gradingAuthEpoch };
+}
+
+// 串行化打开请求：旧的打开调用不能在我们清完存储之后又把旧页面带回来。
+ipcMain.handle('open-grading-site', (e, url, opts) => {
+  const run = gradingOpenSerial.then(() => openGradingSiteNow(url, opts));
+  gradingOpenSerial = run.catch(() => {});
+  return run;
 });
 
 // 登录成功后自动接管：隐藏受控窗口，评分改由后台读取页面完成
 // 登录成功一次就记住：以后开网站默认静默，只有老师主动点「打开网站」才显示
-ipcMain.handle('site-remember-logged', () => {
+ipcMain.handle('site-remember-logged', (e, epoch) => {
+  if (gradingAuthResetInProgress) return { ok: false, resetting: true };
+  if (epoch != null && Number(epoch) !== gradingAuthEpoch) return { ok: false, stale: true };
   try {
     const c = readConfig();
     c.siteLoggedOnce = true;
@@ -12505,10 +12720,15 @@ const SITE_DIAG_HISTORY = path.join(USER_DIR, 'site-diagnostic-history.jsonl');
 
 ipcMain.handle('site-read-status', async () => {
   if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
+  const win = gradingWin;
+  const epoch = gradingAuthEpoch;
   try {
     const r = gradingSiteAdapter()
       ? await siteAdapterEval('status', null, 10000)
-      : await gradingWin.webContents.executeJavaScript(adaptSiteCode(SITE_STATUS_CODE), true);
+      : await win.webContents.executeJavaScript(adaptSiteCode(SITE_STATUS_CODE), true);
+    if (epoch !== gradingAuthEpoch || gradingAuthResetInProgress || gradingWin !== win || win.isDestroyed()) {
+      return { ok: false, stale: true };
+    }
     // F203：view 页（taskList=false）也带「已阅 : 454」，一样要同步进度——
     // 只读 taskList 会让直判提交后进度停在滞后的451、待批虚涨到12（老师截图）。
     if (r && Number(r.readCount) > 0) noteSiteReadCount(r.readCount);
@@ -12535,31 +12755,39 @@ ipcMain.handle('site-read-status', async () => {
 
 // 后台读任务列表：批改时软件一直停在答题卡页，而「已阅量 / 平均分」只有任务列表页才有，
 // 于是本地只能「每交一份 +1」地推进。**别的老师也在批同一个任务时，这个数会越来越落后于网站**
-// （网站已阅是任务级的，包含别人批的份）。这里用一个隐藏窗口（默认 session，跟受控窗口共用 cookie）
+// （网站已阅是任务级的，包含别人批的份）。这里用一个隐藏窗口（与受控窗口共用单独的阅卷 session）
 // 只读一次任务页，读完立刻销毁：不动受控窗口、不打断换卷。
 let bgTaskWin = null;
 let bgTaskBusy = false;
+let bgTaskSerial = 0;
 ipcMain.handle('site-sync-tasklist', async () => {
+  if (gradingAuthResetInProgress) return { ok: false, busy: true };
   if (bgTaskBusy) return { ok: false, busy: true };
   const cfg = readConfig();
   const url = String(cfg.siteUrl || '').trim();
   if (!url) return { ok: false, error: '还没有设置阅卷网站地址' };
   bgTaskBusy = true;
+  const taskToken = ++bgTaskSerial;
+  const authEpoch = gradingAuthEpoch;
   let win = null;
   const load = async (u) => new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('打开任务列表超时（20 秒）')), 20000);
     win.webContents.once('did-finish-load', () => { clearTimeout(timer); resolve(); });
     win.webContents.once('did-fail-load', (e, code, desc) => { clearTimeout(timer); reject(new Error('打开任务列表失败：' + desc)); });
+    win.webContents.once('destroyed', () => { clearTimeout(timer); reject(new Error('窗口已关闭')); });
     win.loadURL(u).catch(err => { clearTimeout(timer); reject(err); });
   });
   try {
     win = new BrowserWindow({
       width: 1200, height: 800, show: false, skipTaskbar: true,
-      webPreferences: { contextIsolation: false, nodeIntegration: false, backgroundThrottling: false }
+      webPreferences: { contextIsolation: false, nodeIntegration: false, backgroundThrottling: false, partition: GRADING_SESSION_PARTITION }
     });
+    bgTaskWin = win;
     await load(url);
+    if (authEpoch !== gradingAuthEpoch || win.isDestroyed()) return { ok: false, stale: true };
     // ASP.NET 的任务页数据有时是 DOM ready 之后才填的，等一下再读
     await new Promise(r => setTimeout(r, 800));
+    if (authEpoch !== gradingAuthEpoch || win.isDestroyed()) return { ok: false, stale: true };
     let r = await win.webContents.executeJavaScript(adaptSiteCode(SITE_STATUS_CODE), true);
     // 根地址不一定是任务列表：真站首页（有 cookie 时）是「网上阅卷」入口页，
     // 假站/部分站点根路径就是登录页。判据是 taskList，光看读没读到数字不行
@@ -12571,12 +12799,14 @@ ipcMain.handle('site-sync-tasklist', async () => {
       if (mk && mk !== url) {
         try {
           await load(mk);
+          if (authEpoch !== gradingAuthEpoch || win.isDestroyed()) return { ok: false, stale: true };
           await new Promise(r2 => setTimeout(r2, 800));
           const r2v = await win.webContents.executeJavaScript(adaptSiteCode(SITE_STATUS_CODE), true);
           if (r2v && r2v.taskList && Number(r2v.totalPapers) > 0) r = r2v;
         } catch (e) {}
       }
     }
+    if (authEpoch !== gradingAuthEpoch || win.isDestroyed()) return { ok: false, stale: true };
     if (r && r.taskList && Number(r.totalPapers) > 0) {
       noteSiteReadCount(r.readCount);
       if (r.avgScore > 0) noteSiteAvgScore(r.avgScore);
@@ -12585,9 +12815,12 @@ ipcMain.handle('site-sync-tasklist', async () => {
   } catch (err) {
     return { ok: false, error: (err && err.message) || String(err) };
   } finally {
-    bgTaskBusy = false;
+    // 换号会让旧的后台读取窗口被销毁；旧调用迟到时不能把新调用的 busy/窗口引用清掉。
+    if (taskToken === bgTaskSerial) {
+      bgTaskBusy = false;
+      if (bgTaskWin === win) bgTaskWin = null;
+    }
     try { if (win && !win.isDestroyed()) win.destroy(); } catch (e) {}
-    bgTaskWin = null;
   }
 });
 
