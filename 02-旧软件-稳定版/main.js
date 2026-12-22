@@ -8870,6 +8870,10 @@ ipcMain.handle('offline-status', () => {
     everActive: clsEverActive
   };
   const round = readOfflineRound();
+  // laneState 是历史分区账本（同一路可能做过好几批），不能拿它的 pending 判断
+  // “本轮还在等谁”。本轮是否还有评分活，只看当前会话的待评队列。
+  const counts = offlineCounts(s);
+  const scoringPending = counts.wait + counts.sent;
   // 老师 2026-12-02 21:52：子代理判满一批是正常收工，所以心跳停 120 秒 = 该接班了或早停了，
   // 报 stalled 让界面提示（软件 90 秒已写 relay-request/relay-need，主控会补派；这里给老师看）。
   const waveStalled = [];
@@ -8881,14 +8885,14 @@ ipcMain.handle('offline-status', () => {
   // 只看当前真的还有缺口的队列。判满后心跳自然停下，不应把已收齐的评分/红框/分类
   // 误报成「掉线等新人接班」；尤其 undecided 是留给老师定分的，不算子代理待办。
   laneState.forEach(x => {
-    if (Number(x.pending) > 0) checkStalled(`第${x.lane}路评分`, x.lastSeenSec, x.stopped, x.done > 0 || x.online, x.done);
+    if (scoringPending > 0 && Number(x.pending) > 0) checkStalled(`第${x.lane}路评分`, x.lastSeenSec, x.stopped, x.done > 0 || x.online, x.done);
   });
   if (annotation.pending > 0) checkStalled('红框路', annotation.lastSeenSec, annotation.stopped, annotation.everActive);
   if (classify.pending > 0 || classify.stale > 0) checkStalled('分类路', clsSeen, clsStopped, clsEverActive);
   // 老师 2026-12-02 22:16：主控主路径是"等子代理的后台通知"，兜底睡眠是 180 秒一次，
   // 所以告警阈值要放到 300 秒——否则主控正常的一次兜底等待就会被误报成"上下文满了"。
   const masterAge = masterHeartbeatAgeSec();
-  const hasAgentWork = laneState.some(x => Number(x.pending) > 0)
+  const hasAgentWork = scoringPending > 0
     || annotation.pending > 0 || classify.pending > 0 || classify.stale > 0;
   if (masterAge != null && masterAge > 300 && hasAgentWork) {
     waveStalled.push(`主控 ${masterAge} 秒没动静（可能上下文已满或回合断了）：子代理还在判，但到点没人接班。请在 WorkBuddy 里新开一个会话，读 offline/session-master-${lanes}.md 让它接着派活`);
@@ -8903,10 +8907,10 @@ ipcMain.handle('offline-status', () => {
     enabled: offlineEnabled(cfg),
     lanes,
     batchSize: offlineBatchSize(cfg),
-    counts: offlineCounts(s),
+    counts,
     laneState,
-    activeLanes: laneState.filter(x => Number(x.pending) > 0).length,
-    onlineActive: laneState.filter(x => Number(x.pending) > 0 && x.online).length,
+    activeLanes: scoringPending > 0 ? laneState.filter(x => Number(x.pending) > 0).length : 0,
+    onlineActive: scoringPending > 0 ? laneState.filter(x => Number(x.pending) > 0 && x.online).length : 0,
     annotation,
     classify,
     round,

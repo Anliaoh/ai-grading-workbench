@@ -8618,9 +8618,16 @@ function renderOfflineLanes(status) {
   if (!list || lanePanelKind !== 'offline') return;
   const n = (status && Number(status.lanes)) || offlineLanesN();
   const laneState = (status && status.laneState) || [];
+  const counts = (status && status.counts) || {};
+  const scoringPending = (Number(counts.wait) || 0) + (Number(counts.sent) || 0);
   list.dataset.kind = 'offline';
   list.innerHTML = Array.from({ length: n }, (_, i) => {
     const st = laneState.find(x => Number(x.lane) === i + 1) || {};
+    // 分区账本会累积历史批次；本轮真分已全部入库时，不能再用旧的 done/total
+    // 把已收工的路显示成“还有几份没判”，也不该继续提示老师复制指令去派活。
+    if (scoringPending === 0) {
+      return laneRowHtml(i + 1, '<span style="color:#2e9e5b">✓</span> · 本轮结果已收齐，不再等本路接活', false);
+    }
     // 心跳是「这一路到底接上没有」的唯一硬证据：子代理每轮轮询都写一次，
     // 90 秒没写就当它没接上（或者已经退出了），别再让老师干等。
     const seen = st.lastSeenSec == null ? null : Number(st.lastSeenSec);
