@@ -8774,17 +8774,34 @@ ipcMain.handle('offline-status', () => {
       online: lastSeenSec != null && lastSeenSec <= 90
     });
   }
-  // 红框标注子代理的状态：它只认「已经判出分、等回评」的卷，回评完的不再算待标框
+  // 红框结果有两个入口：独立红框路的 annotate/result.jsonl，以及评分路（尾卷转岗）
+  // 写的 pK/annotate.jsonl。两者都由 applyOfflineAnnotationResult 合并进 records。
+  // 这里必须以 records 的入库结果为进度口径：回评完成后卷会从 graded 变成 rescored，
+  // 旧代码只数 graded + 独立文件，导致已入库的 79 个框被显示成 0/0。
   const annRows = readJsonl(offlineAnnotateResultFile());
-  const annByNo = new Map();
-  for (const x of annRows) {
-    const no = String((x && x.no) || '');
-    if (no) annByNo.set(no, x);
+  for (let k = 1; k <= LANE_MAX; k++) annRows.push(...readJsonl(offlineLaneAnnotateFile(k)));
+  const recNow = s.records || [];
+  const annTargetNos = new Set();
+  const annBoxedNos = new Set();
+  for (const r of recNow) {
+    if (!r) continue;
+    const no = String(r.no || '');
+    const offlineScore = r.offlineScore != null && r.offlineScore !== '' ? Number(r.offlineScore) : NaN;
+    const scoredTail = !!(r.tailPred || r.tailConfirm)
+      && r.score != null && r.score !== '' && Number.isFinite(Number(r.score));
+    const hasScore = r.offlineState === OFFLINE_GRADED || r.offlineState === OFFLINE_RESCORED
+      || Number.isFinite(offlineScore) || scoredTail;
+    if (!no || !hasScore) continue;
+    annTargetNos.add(no);
+    const hasBoxes = Array.isArray(r.offlineAnnotations) && r.offlineAnnotations.length > 0;
+    const gotAgent = String(r.offlineAnnotationSource || '') === '标注子代理' && !!r.offlineAnnotationAt;
+    if (hasBoxes || gotAgent) annBoxedNos.add(no);
   }
-  const gradedNos = new Set((s.records || [])
-    .filter(r => r && r.offlineState === OFFLINE_GRADED && Number.isFinite(Number(r.offlineScore)))
-    .map(r => String(r.no)));
-  const annDone = [...gradedNos].filter(no => annByNo.has(no)).length;
+  const annDone = [...annTargetNos].filter(no => annBoxedNos.has(no)).length;
+  // 盘上已有、尚未并入 records 的框单独报数，不和已入库成绩混为一谈。
+  const annQueued = new Set(annRows
+    .map(x => String((x && x.no) || ''))
+    .filter(no => annTargetNos.has(no) && !annBoxedNos.has(no))).size;
   const annHb = readJson(offlineAnnotateHeartbeatFile(), null);
   const annAt = annHb && annHb.at ? Date.parse(annHb.at) : NaN;
   const annSeen = Number.isFinite(annAt) ? Math.max(0, Math.round((now - annAt) / 1000)) : null;
@@ -8792,9 +8809,10 @@ ipcMain.handle('offline-status', () => {
   try { annStopped = fs.existsSync(offlineAnnotateStopFile()); } catch (e) {}
   const annotation = {
     dir: OFFLINE_ANNOTATE_DIR.replace(/\\/g, '/'),
-    total: gradedNos.size,
+    total: annTargetNos.size,
     done: annDone,
-    pending: Math.max(0, gradedNos.size - annDone),
+    pending: Math.max(0, annTargetNos.size - annDone),
+    queued: annQueued,
     stopped: annStopped,
     lastSeenSec: annSeen,
     online: annSeen != null && annSeen <= 90,
@@ -8811,13 +8829,39 @@ ipcMain.handle('offline-status', () => {
   const clsSeen = Number.isFinite(clsAt) ? Math.max(0, Math.round((now - clsAt) / 1000)) : null;
   let clsStopped = false;
   try { clsStopped = fs.existsSync(offlineClassifyStopFile()); } catch (e) {}
-  let clsTasksAt = '';
-  try { const t = readJson(offlineClassifyTasksFile(), null); clsTasksAt = t && t.at ? String(t.at) : ''; } catch (e) {}
+  let clsTasks = null;
+  try { clsTasks = readJson(offlineClassifyTasksFile(), null); } catch (e) {}
+  const clsTasksAt = clsTasks && clsTasks.at ? String(clsTasks.at) : '';
+  const clsTaskNos = new Set(((clsTasks && Array.isArray(clsTasks.items)) ? clsTasks.items : [])
+    .map(x => String((x && x.no) || '')).filter(Boolean));
+  // 分类是按需读取的只读快照，不写进 records。状态要单独数「本轮任务覆盖」：
+  // 同一组以最后一行结果为准；只有 tasksAt 对齐当前任务快照的结果才算已归类。
+  const clsGroups = new Map();
+  for (const x of clsRows) {
+    if (!x || String(x.kind || '') === 'recheck' || !Array.isArray(x.nos)) continue;
+    const key = [x.seedNo, Array.isArray(x.pointIds) ? x.pointIds.map(String).join(',') : '', x.why || ''].join('|');
+    clsGroups.set(key, x);
+  }
+  const clsGroupRows = [...clsGroups.values()];
+  const clsFreshRows = clsGroupRows.filter(x => !clsTasksAt || String(x.tasksAt || '') === clsTasksAt);
+  const clsCoveredNos = new Set();
+  for (const x of clsFreshRows) {
+    for (const n of x.nos) {
+      const no = String(n || '');
+      if (no && (!clsTaskNos.size || clsTaskNos.has(no))) clsCoveredNos.add(no);
+    }
+  }
+  const clsStale = clsTasksAt
+    ? clsGroupRows.filter(x => String(x.tasksAt || '') !== clsTasksAt).length : 0;
   let clsEverActive = false;
   try { clsEverActive = clsRows.length > 0 || clsSeen != null || fs.existsSync(offlineClassifyTasksFile()); } catch (e) {}
   const classify = {
     dir: OFFLINE_CLASSIFY_DIR.replace(/\\/g, '/'),
-    groups: clsRows.length,
+    groups: clsGroups.size,
+    covered: clsCoveredNos.size,
+    total: clsTaskNos.size,
+    pending: Math.max(0, clsTaskNos.size - clsCoveredNos.size),
+    stale: clsStale,
     rules: clsRuleRows.length,
     tasksAt: clsTasksAt,
     stopped: clsStopped,
@@ -8834,13 +8878,19 @@ ipcMain.handle('offline-status', () => {
       waveStalled.push(`${name}（心跳停 ${seen} 秒${doneN ? `，已判 ${doneN} 份` : ''}：到点该接班，或早停了，等主控派新人）`);
     }
   };
-  laneState.forEach(x => checkStalled(`第${x.lane}路评分`, x.lastSeenSec, x.stopped, x.done > 0 || x.online, x.done));
-  checkStalled('红框路', annotation.lastSeenSec, annotation.stopped, annotation.everActive);
-  checkStalled('分类路', clsSeen, clsStopped, clsEverActive);
+  // 只看当前真的还有缺口的队列。判满后心跳自然停下，不应把已收齐的评分/红框/分类
+  // 误报成「掉线等新人接班」；尤其 undecided 是留给老师定分的，不算子代理待办。
+  laneState.forEach(x => {
+    if (Number(x.pending) > 0) checkStalled(`第${x.lane}路评分`, x.lastSeenSec, x.stopped, x.done > 0 || x.online, x.done);
+  });
+  if (annotation.pending > 0) checkStalled('红框路', annotation.lastSeenSec, annotation.stopped, annotation.everActive);
+  if (classify.pending > 0 || classify.stale > 0) checkStalled('分类路', clsSeen, clsStopped, clsEverActive);
   // 老师 2026-12-02 22:16：主控主路径是"等子代理的后台通知"，兜底睡眠是 180 秒一次，
   // 所以告警阈值要放到 300 秒——否则主控正常的一次兜底等待就会被误报成"上下文满了"。
   const masterAge = masterHeartbeatAgeSec();
-  if (masterAge != null && masterAge > 300 && laneState.some(x => !x.stopped && Number(x.done) > 0)) {
+  const hasAgentWork = laneState.some(x => Number(x.pending) > 0)
+    || annotation.pending > 0 || classify.pending > 0 || classify.stale > 0;
+  if (masterAge != null && masterAge > 300 && hasAgentWork) {
     waveStalled.push(`主控 ${masterAge} 秒没动静（可能上下文已满或回合断了）：子代理还在判，但到点没人接班。请在 WorkBuddy 里新开一个会话，读 offline/session-master-${lanes}.md 让它接着派活`);
   }
   // 以文件为准：8 路评分 +（实际起过的）标注、分类子代理都有 stop.txt 才是真收工

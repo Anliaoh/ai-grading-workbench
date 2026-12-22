@@ -7095,10 +7095,11 @@ function secondPendingLabel() {
 }
 
 function mainButtonText(act) {
-  // v399：停跳待命态优先于一切 action 文案——进度已保住，等的是子代理接管，不是老师点按钮。
+  // v399：停跳待命态只拦「还在等评分结果」的批次（wait/sent）。graded 是结果已到、
+  // 等软件回评；undecided 是等老师定分。这两类以及已收齐的 rescored 都不是在等子代理，
+  // 不能拿它们盖掉 collect-ready 的「8路已判满（点此切尾卷）」。
   const _offNow = (currentView && currentView.offline) || {};
-  const _offPending = Number(_offNow.wait || 0) + Number(_offNow.sent || 0)
-    + Number(_offNow.graded || 0) + Number(_offNow.undecided || 0);
+  const _offPending = Number(_offNow.wait || 0) + Number(_offNow.sent || 0);
   if (laneStandby && running && _offPending > 0) return '等待子代理接管（进度已保住）';
   switch (act.kind) {
     case 'agentdown': return '复制指令（唤醒新会话续批）';
@@ -8649,15 +8650,22 @@ function renderOfflineLanes(status) {
     const aPending = Number(ann.pending) || 0;
     const aTotal = Number(ann.total) || 0;
     const aDone = Number(ann.done) || 0;
+    const aQueued = Number(ann.queued) || 0;
+    const aComplete = aTotal > 0 && aPending === 0;
     const aAgo = aSeen == null ? '没接过活'
       : (aSeen < 90 ? `${aSeen} 秒前` : `${Math.round(aSeen / 60)} 分钟前`);
-    const aDot = ann.stopped ? '<span style="color:#8a9099">●</span> 已收工'
-      : (aOnline ? '<span style="color:#2e9e5b">●</span> 在线'
-        : (aPending > 0 ? '<span style="color:#c0392b">●</span> 掉线'
-          : (aTotal > 0 ? '<span style="color:#8a9099">●</span> 已完成' : '<span style="color:#8a9099">○</span> 待命')));
-    const aWork = aPending > 0 ? `标框中 <b>${aDone}/${aTotal}</b> 份`
-      : (aTotal > 0 ? `本轮 <b>${aDone}/${aTotal}</b> 份已标框` : '空闲，等评分结论');
-    list.innerHTML += laneRowHtml('annotate', `${aDot} · ${aWork}（${aAgo}）`, false, '红框标注');
+    // 框来自独立红框路 + 评分路转岗写回的标注，最终都并入 records。
+    // 全部入库后不再显示「在线/掉线/等待」，以免把已经完成的结果说成还在跑。
+    const aDot = aComplete ? '<span style="color:#2e9e5b">✓</span> 已完成'
+      : (ann.stopped ? '<span style="color:#8a9099">●</span> 已收工'
+        : (aOnline ? '<span style="color:#2e9e5b">●</span> 在线'
+          : (aPending > 0 ? '<span style="color:#c0392b">●</span> 掉线'
+            : (aTotal > 0 ? '<span style="color:#8a9099">●</span> 已完成' : '<span style="color:#8a9099">○</span> 待命'))));
+    const aWork = aComplete
+      ? `已入库 <b>${aDone}/${aTotal}</b> 份红框${aQueued > 0 ? ` · 盘上还有 ${aQueued} 份待并入` : ''}`
+      : (aPending > 0 ? `标框中 <b>${aDone}/${aTotal}</b> 份${aQueued > 0 ? ` · 盘上 ${aQueued} 份待并入` : ''}`
+        : '空闲，等评分结论');
+    list.innerHTML += laneRowHtml('annotate', `${aDot} · ${aWork}${aComplete ? '' : `（${aAgo}）`}`, false, '红框标注');
   }
   // 同类卷分类子代理单独一行：它不判分、不画框，老师要能一眼看出它在不在。
   const cls = status && status.classify;
@@ -8666,11 +8674,24 @@ function renderOfflineLanes(status) {
     const cOnline = cSeen != null && cSeen <= 90;
     const cAgo = cSeen == null ? '没接过活'
       : (cSeen < 90 ? `${cSeen} 秒前` : `${Math.round(cSeen / 60)} 分钟前`);
-    const cDot = cls.stopped ? '<span style="color:#8a9099">●</span> 已收工'
-      : (cOnline ? '<span style="color:#2e9e5b">●</span> 在线'
-        : '<span style="color:#c0392b">●</span> 掉线');
-    const cWork = Number(cls.groups) > 0 ? `已分出 <b>${Number(cls.groups)}</b> 组` : '等待已录入真分';
-    list.innerHTML += laneRowHtml('classify', `${cDot} · ${cWork}（${cAgo}）`, false, '同类卷分类');
+    const cGroups = Number(cls.groups) || 0;
+    const cTotal = Number(cls.total) || 0;
+    const cCovered = Number(cls.covered) || 0;
+    const cPending = Number(cls.pending) || 0;
+    const cStale = Number(cls.stale) || 0;
+    const cComplete = cTotal > 0 && cPending === 0 && cStale === 0;
+    // 分类结果是单独的结果流（独立分类路或评分路转岗写入），不保存到 records；
+    // 因此单独报「任务覆盖」，完成时不要把仍会刷新的分类心跳说成还在改卷。
+    const cDot = cComplete ? '<span style="color:#2e9e5b">✓</span> 已完成'
+      : (cls.stopped ? '<span style="color:#8a9099">●</span> 已收工'
+        : (cOnline ? '<span style="color:#2e9e5b">●</span> 在线'
+          : '<span style="color:#c0392b">●</span> 掉线'));
+    const cWork = cTotal > 0
+      ? (cComplete ? `已取回 <b>${cCovered}/${cTotal}</b> 份结果 · <b>${cGroups}</b> 组`
+        : (cPending > 0 ? `已归类 <b>${cCovered}/${cTotal}</b> 份 · 还差 ${cPending} 份`
+          : `任务快照已更新，等新分类结果（旧 ${cStale} 组）`))
+      : (cGroups > 0 ? `已分出 <b>${cGroups}</b> 组` : '等待已录入真分');
+    list.innerHTML += laneRowHtml('classify', `${cDot} · ${cWork}${cComplete ? '' : `（${cAgo}）`}`, false, '同类卷分类');
   }
   renderEta(status);
 }
@@ -12002,6 +12023,14 @@ function bindAll() {
     if ($('wsApiStartHint')) $('wsApiStartHint').textContent = '已启动：8 路并发 AI 判分已接管；抽检/难卷/尾卷仍由你确认。';
   }
   let apiStatusTimer = null;
+  // running 表示主循环还在守候，不等于子代理还在判分。offlinePhase=ready 且评分队列
+  // wait/sent/graded 都清空时，79 份真分已回评、1 份待老师定分，下一步等老师切尾卷。
+  function offlineAwaitingTeacher() {
+    const off = currentView && currentView.offline;
+    if (!offlineOn() || !running || !currentSession || currentSession.archived
+      || !collectReady() || !off) return false;
+    return Number(off.wait || 0) + Number(off.sent || 0) + Number(off.graded || 0) === 0;
+  }
   function apiSyncControlButtons() {
     const pause = $('btnWsApiPause');
     const stop = $('btnWsApiStop');
@@ -12009,11 +12038,13 @@ function bindAll() {
     const active = !!running;
     // F313：收集期只过卷下载、没派子代理判分——暂停/结束"批改"按钮无意义，隐藏掉
     const feeding = collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done';
-    const head = $('apiRunHead'); if (head) head.textContent = feeding ? '过卷收集运行中' : 'API 批改运行中';
+    const teacherTurn = offlineAwaitingTeacher() && !apiAutoPaused;
+    const head = $('apiRunHead'); if (head) head.textContent = feeding ? '过卷收集运行中'
+      : (teacherTurn ? '本轮评分已收齐 · 等你核对下一步' : 'API 批改运行中');
     const dPause = $('btnDashApiPause'), dStop = $('btnDashApiStop');
-    if (dPause) dPause.hidden = !!feeding;
+    if (dPause) dPause.hidden = !!feeding || teacherTurn;
     if (dStop) dStop.hidden = !!feeding;
-    if (pause) pause.hidden = !!feeding;   // 第4步面板那个也藏
+    if (pause) pause.hidden = !!feeding || teacherTurn;   // 第4步面板那个也藏
     if (stop) stop.hidden = !!feeding;
     if (pause) {
       pause.textContent = apiAutoPaused ? '继续批改' : '暂停批改';
@@ -12025,17 +12056,18 @@ function bindAll() {
     const bar = $('apiControlBar');
     if (bar) {
       bar.hidden = !running;
-      bar.classList.toggle('paused', !!apiAutoPaused);
+      bar.classList.toggle('paused', !!apiAutoPaused || teacherTurn);
       const dp = $('btnDashApiPause');
       if (dp) { dp.textContent = apiAutoPaused ? '继续批改' : '暂停批改'; dp.disabled = !active; }
       const ds = $('btnDashApiStop'); if (ds) ds.disabled = !active;
       const dot = $('apiRunDot');
-      if (dot) dot.style.background = apiAutoPaused ? '#f59e0b' : '#22c55e';
+      if (dot) dot.style.background = (apiAutoPaused || teacherTurn) ? '#f59e0b' : '#22c55e';
       const st = $('apiRunStatus');
       if (st) st.textContent = !active ? '已停止'
         : (feeding ? '收集过卷中 · 只下载原卷不判分 · 还没派子代理'
           : (apiAutoPaused ? '已暂停（不再判新卷、不再过卷）'
-            : (apiAutoMode ? `API 批改中 · 内置 AI 已判 ${apiJudgeJudged} 份` : 'WB 批改中 · WorkBuddy 子代理判分中')));
+            : (teacherTurn ? '本轮评分已收齐 · 等你核对下一步'
+              : (apiAutoMode ? `API 批改中 · 内置 AI 已判 ${apiJudgeJudged} 份` : 'WB 批改中 · WorkBuddy 子代理判分中'))));
     }
   }
   async function apiRefreshStatus() {
@@ -12059,9 +12091,11 @@ function bindAll() {
       const p = (j && j.progress) || {};
       const t = (j && j.taskState) || {};
       const head = [
-        '状态：' + (!running ? '已停止' : (apiAutoPaused ? '已暂停' : '批改中（8 路并发 AI 全自动）')),
+        '状态：' + (!running ? '已停止' : (apiAutoPaused ? '已暂停'
+          : (offlineAwaitingTeacher() ? '本轮评分已收齐，等待老师核对下一步' : '批改中（8 路并发 AI 全自动）'))),
         `进度：${p.done || 0} / ${p.todo || 0}　阶段：${p.phase || '-'}`,
         `已交卷：${t.siteDone || 0}　已派判：${t.sent || 0}　已判分：${t.graded || 0}`,
+        `评分结果：已回评真分 ${t.rescored || 0} 份　待老师定分 ${t.undecided || 0} 份`,
         laneLine,
         apiJudgeLastError ? `判分异常：${apiJudgeLastError}（网络/密钥问题，恢复后自动重试）` : ''
       ].filter(Boolean).join('\n');
@@ -12070,7 +12104,9 @@ function bindAll() {
       const dashSt = $('apiRunStatus');
       if (dashSt && !apiAutoPaused && running) {
         // F312：收集期文案不被判分期覆盖
-        if (collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done') {
+        if (offlineAwaitingTeacher()) {
+          dashSt.textContent = '本轮评分已收齐 · 等你核对下一步';
+        } else if (collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done') {
           dashSt.textContent = `收集过卷中 · 只下载不判分 · 已收 ${Number(currentView.passed) || 0} 份`;
         } else {
           dashSt.textContent = apiAutoMode
@@ -13364,24 +13400,30 @@ setInterval(async () => {
     let lanesAlive = 0;
     try {
       const ls = await window.api.offlineStatus();
-      if (ls && ls.laneState) lanesAlive = ls.laneState.filter(x => x && x.ageSec != null && x.ageSec < 90).length;
+      // laneState 的字段是 online / lastSeenSec；旧代码读不存在的 ageSec，lanesAlive 恒为 0。
+      if (ls && ls.laneState) lanesAlive = ls.laneState.filter(x => x
+        && (x.online === true || (x.lastSeenSec != null && Number(x.lastSeenSec) <= 90))).length;
     } catch (e) {}
     // 同一场切到下一题会新建 session；旧题的 all-lanes-down 暂停态是全局文件，
     // 若不清它会覆盖新题收集期的主按钮（“等待子代理接管”），让人误以为过卷停了。
     const collectingNewQuestion = !!(currentSession && currentSession.offlinePhase === 'collect');
     const offNow = (currentView && currentView.offline) || {};
-    const offPending = Number(offNow.wait || 0) + Number(offNow.sent || 0)
-      + Number(offNow.graded || 0) + Number(offNow.undecided || 0);
+    // 只有还没有评分结论的卷才需要等子代理。graded 等软件回评，undecided 等老师定分，
+    // rescored 已全部收齐；把后三类算进来会让已判完的批次永远显示「等待子代理接管」。
+    const offPending = Number(offNow.wait || 0) + Number(offNow.sent || 0);
     // pause-state 是主进程写的历史快照：8路结果已经全录完后它不会自己清。
     // 只有在本地确实还有待判/待回写时才待命，否则会把主按钮永远盖成“等待子代理接管”。
     const shouldStandby = !collectingNewQuestion && offPending > 0
       && !!(ps && ps.reason === 'all-lanes-down' && lanesAlive < 2);
     const changed = shouldStandby !== !!laneStandby;
+    const hadStandby = !!laneStandby;
     if (changed) {
       laneStandby = shouldStandby ? ps : null;
       try { updateStartButton(); } catch (e) {}
       if (shouldStandby) toast('子代理已全停，已判的分和进度都保住了；软件进入待命，等子代理接管后自动继续', true, 12000);
-      else toast('评分子代理已恢复，接着批改', false, 6000);
+      else if (offPending <= 0) toast('本轮评分结果已收齐，等你核对下一步', false, 6000);
+      else if (lanesAlive >= 2) toast('评分子代理已恢复，接着批改', false, 6000);
+      else if (hadStandby) toast('评分队列状态已更新，请按主按钮提示继续', false, 6000);
     }
     lastStandbyUpdateAt = Date.now();
   } catch (e) {}
