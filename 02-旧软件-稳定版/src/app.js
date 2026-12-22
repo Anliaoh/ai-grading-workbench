@@ -43,6 +43,49 @@ let currentView = null;
 let running = false;
 const COLLECT_ACTION_KINDS = ['collected', 'collect-feeding', 'collect-running', 'collect-ready'];
 let collectActionBusy = false;
+// 阶段主控：所有会动站点/会话状态的后台模块统一登记，由一个 tick 按当前阶段放行。
+// 解决历史问题：多个独立 setInterval 各自判断条件，在尾卷/回评/收集交界处同时抢同一张阅卷页。
+const __stageJobs = [];
+let __stageDispatchBusy = false;
+function registerStageJob(job) {
+  __stageJobs.push({ busy: false, nextAt: 0, ...job });
+}
+function pipelineStageName() {
+  const v = currentView || {};
+  if (!currentSession || !v || v.archived || v.phase === 'done') return 'idle';
+  // 选择层还没确认（继续上次 / 新建）时，不启动任何后台写站点的模块。
+  try { if ($('startPicker') && !$('startPicker').hidden) return 'waiting-user'; } catch (e) {}
+  if (tailDirectBusy || tailDirectLoop || tailWatchBusy || tailWatchRecovering
+      || (reviewTailMode && Number(v.todo || 0) > 0)) return 'tail';
+  if (window.__secondComplete || v.secondRecheck || Number(v.recheckTodo || 0) > 0 || recheckWatchTimer) return 'recheck';
+  if (running) return (collectFirstOn() && !collectReady()) ? 'collect' : 'grade';
+  // 过卷已经收齐、老师还没点「收集完成·分8路判分」：停在待命，不让任何后台模块自动写站点。
+  if (collectFirstOn() && v.offlinePassedOnly) return 'awaiting-dispatch';
+  if (collectFirstOn() && !collectReady()) return 'collect';
+  if (offlineOn() && v.offline && Number(v.offline.graded || 0) > 0) return 'grade';
+  if (Number(v.pendingJudgement || 0) > 0 || Number(v.hardTodo || 0) > 0) return 'judge';
+  if (Number(v.todo || 0) > 0) return 'tail';
+  return 'other';
+}
+async function stageDispatcherTick() {
+  if (__stageDispatchBusy) return;
+  __stageDispatchBusy = true;
+  try {
+    const now = Date.now();
+    for (const job of __stageJobs) {
+      if (job.busy || now < job.nextAt) continue;
+      let on = false;
+      try { on = !!job.when(); } catch (e) { on = false; }
+      if (!on) continue;
+      job.busy = true;
+      job.nextAt = now + Math.max(250, Number(job.intervalMs) || 5000);
+      try { await job.run(); } catch (e) {}
+      finally { job.busy = false; }
+      // 一轮只跑一个会动站点的模块，避免同 tick 内多个模块并发抢页面。
+      break;
+    }
+  } finally { __stageDispatchBusy = false; }
+}
 // 只影响主按钮文案（等待 WorkBuddy 开始），不参与任何闸门判断
 let collectStartFlagOn = false;
 // 8路判分长时间没有回评速度增长 → 标「中断」，主按钮点一下继续
@@ -6778,6 +6821,32 @@ function examContinueOrDone() {
 
 let examAdvanceBusy = false;
 let examResumeTimer = null;
+// 切换题目 = 进入一个全新的任务阶段。尾卷/回评/旧题已阅量都是上一题的全局运行态，
+// 不能带进下一题；否则 reviewTailMode/tailDirectLoop 会一直占着站点，旧 siteReadCountHint
+// 还会被 noteSiteSubmitted 从 86 继续加，让收集循环误以为已经收满而停下。
+function resetQuestionRuntimeState() {
+  reviewItems = [];
+  reviewIndex = 0;
+  reviewSeq = 0;
+  reviewTailMode = false;
+  tailDirectLoop = false;
+  tailDirectBusy = false;
+  tailWatchBusy = false;
+  tailWatchPaused = false;
+  tailWatchMiss = 0;
+  tailWatchRecovering = false;
+  tailSiteSyncBusy = false;
+  tailPrefetch = null;
+  tailPrefetchBusy = false;
+  offlineTailMode = false;
+  offlineDeadSince = 0;
+  siteAllDone = false;
+  noNewPaperReloginDone = false;
+  siteReadCountHint = -1;
+  siteTotalHint = 0;
+  allowNextSiteRead = true;
+  lastTaskListSync = Date.now();
+}
 async function continueExamNextQuestion(targetNo) {
   if (examAdvanceBusy) return;
   examAdvanceBusy = true;
@@ -6904,6 +6973,7 @@ async function continueExamNextQuestion(targetNo) {
     if (!r || !r.ok) { cfg = oldCfg; toast((r && r.error) || '新建下一题任务失败', true); return; }
     currentSession = r.session;
     currentView = r.view;
+    resetQuestionRuntimeState();
     try { resetSecondProgressState(); } catch (e) {}
     if (typeof resumeExtraPapers !== 'undefined') resumeExtraPapers = 0;
     try { await window.api.collectSetPhase('collect'); } catch (e) {}
@@ -8424,10 +8494,9 @@ async function waitScoreSubmitAccepted(rec, beforeStatus, timeoutMs) {
   const hasIdentity = !!(rec && tailRecordHasIdentity(rec));
   let last = null;
   while (Date.now() < deadline) {
-    await sleep(500);
     let st = null;
     try { st = await window.api.siteReadStatus(); } catch (e) {}
-    if (!st || !st.ok) continue;
+    if (!st || !st.ok) { await sleep(160); continue; }
     last = st;
     const afterRead = Number(st.readCount);
     if (Number.isFinite(beforeRead) && Number.isFinite(afterRead) && afterRead > beforeRead) {
@@ -8441,6 +8510,8 @@ async function waitScoreSubmitAccepted(rec, beforeStatus, timeoutMs) {
         return { ok: true, by: 'new-paper', current: cur, status: st };
       }
     }
+    // 性能修复：提交点击本身已等700ms并做过提交后检查，先立即读一次；之后每160ms轻量轮询。
+    await sleep(160);
   }
   return {
     ok: false,
@@ -8961,8 +9032,13 @@ async function syncSiteTaskList(force) {
   if (!window.api.siteSyncTaskList) return;
   if (!force && Date.now() - lastTaskListSync < TASK_LIST_SYNC_MS) return;
   lastTaskListSync = Date.now();
+  // 网站读取是异步的；读的过程中老师可能已经点了「切换题目」。
+  // 迟到的旧题读数绝不能写进新题会话（否则上一题 86/86 会把新题直接冲成假完成）。
+  const syncingSessionId = String((currentSession && currentSession.id) || '');
+  const stillSameSession = () => String((currentSession && currentSession.id) || '') === syncingSessionId;
   let r = null;
   try { r = await window.api.siteSyncTaskList(); } catch (e) { return; }
+  if (!stillSameSession()) return;
   // 读不到（没登录 / 掉线 / 超时 / 落到登录页）就静默退回本地推进，绝不能因此把批改停住。
   // 必须有 totalPapers 才算真的读到任务列表：登录页也能解析出 0/0，拿它对齐会把已阅量冲成 0。
   if (!r || !r.ok || !r.taskList || !(Number(r.totalPapers) > 0)) return;
@@ -8972,6 +9048,7 @@ async function syncSiteTaskList(force) {
   // **不擅自改老师已 pin 的份数**（那轮批多少是老师的决定），只提示、由老师定夺。
   try {
     const d = await window.api.siteNoteDistributed(Number(r.totalPapers));
+    if (!stillSameSession()) return;
     if (d && d.changed) {
       // F263（老师 23:36「分发量实时同步会改变」+「自动跟着变」）：分发量变了，总份数自动跟着变。
       // 总份数口径=分发量（老师拍板），不再"只提示不改、要老师去第2步重读"。
@@ -8992,6 +9069,7 @@ async function syncSiteTaskList(force) {
   } catch (e) {}
   const rc = Number(r.readCount);
   if (!Number.isFinite(rc) || rc < 0) return;
+  if (!stillSameSession()) return;
   // F323（老师「还是在跳回评列表」）：收集期过卷交0分占位，网站已阅涨、本地记录也在涨，
   // 这个差额校准会误判"有本地没记录的卷"→readReviewRows打开回评列表，打断过卷(跳回评)。
   // 收集期根本不判分、不需要回评比对（那是判完一评后核对0分占位用的）——直接跳过整段比对。
@@ -9611,7 +9689,18 @@ async function offlineStep(paper) {
   // 同一密号重复下发时，sessionRecord 会复用原记录（返回 dup:true 和原记录的卷号），
   // 后面的「已提交」标记必须打在**那条原有记录**上，否则标记落在新建的空卷号上、等于没打。
   const recNo = (rec.record && rec.record.no) || no;
-  await refreshSession();
+  // 性能修复：session-record 已把新记录写盘并返回最新 { record, view }。
+  // 以前每收一份都 await refreshSession()（再整包 session-summary + 重新渲染），实测是过卷慢的大头；
+  // 这里直接用返回值合入内存并只做一次渲染，不再多跑一轮 IPC 读盘。
+  if (rec.view && rec.record && currentSession && Array.isArray(currentSession.records)) {
+    const ix = currentSession.records.findIndex(r => r && String(r.no) === String(rec.record.no || recNo));
+    if (ix >= 0) currentSession.records[ix] = rec.record;
+    else currentSession.records.push(rec.record);
+    currentView = rec.view;
+    renderSession();
+  } else {
+    await refreshSession();
+  }
   // v366：同一密号被重复下发时 sessionRecord 会复用原记录；这条记录若已经交过 0 分，
   // 再交一次会打到网站已换好的下一卷（0 分错挂 / 重复提交）。已交过就跳过提交，只补派活。
   const alreadySubmitted = !!(rec.record && (rec.record.siteSubmitState === 'submitted' || rec.record.siteSubmitted));
@@ -11816,7 +11905,12 @@ function bindAll() {
   // 不依赖 running/start.flag/主控派活（静态判分期这些旧派活机制全部作废）。
   // offlinePoll 本身幂等（按卷号去重），多录无害，所以只判"有会话、非归档、非done"。
   let _staticBatchChecked = false;
-  setInterval(async () => {
+  registerStageJob({
+    name: 'offlineBackground',
+    intervalMs: 5000,
+    // 只在收集/判分期运行；尾卷、二评、老师待判阶段绝不进这个模块。
+    when: () => ['collect', 'grade'].includes(pipelineStageName()),
+    run: async () => {
     try {
       const v = currentView || {};
       if (!currentSession || v.archived || v.phase === 'done') return;
@@ -11856,7 +11950,8 @@ function bindAll() {
         }
       }
     } catch (e) {}
-  }, 5000);
+    }
+  });
   // F142：暂停/结束抽成共用函数，第4步面板和工作台控制条两个入口同一套逻辑
   function apiTogglePause() {
     // F156：WB/API 两种模式都能暂停（原来限 apiAutoMode，WB 模式点了没反应）
@@ -13180,5 +13275,16 @@ setInterval(async () => {
   }
 }, 5000);
 
-// 尾卷直判实时校验：老师没提交时，网站超时/换卷会作废这份未提交尾卷并自动抓新卷。
-setInterval(() => { tailDirectWatchTick().catch(() => {}); }, 2500);
+// 阶段主控统一 tick：只有 tail 阶段才调用尾卷看守；收集/判分期只走离线后台模块。
+registerStageJob({
+  name: 'tailWatch',
+  intervalMs: 2500,
+  when: () => pipelineStageName() === 'tail',
+  run: async () => { await tailDirectWatchTick(); }
+});
+setInterval(() => { stageDispatcherTick().catch(() => {}); }, 500);
+// 调试探针：只读查看当前阶段和注册模块，不参与业务流程。
+window.__stageDebug = () => ({
+  stage: pipelineStageName(),
+  jobs: __stageJobs.map(j => ({ name: j.name, intervalMs: j.intervalMs, busy: j.busy, nextInMs: Math.max(0, j.nextAt - Date.now()) }))
+});

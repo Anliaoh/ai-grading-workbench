@@ -368,8 +368,14 @@
       // readCount 增加（allDone 恒为 false），就会把已经收分的这份判成 unverified，本地卡在未提交。
       // 点「继续多阅」而不是「切换下一题」，留在本页让站点完成收分并刷出 86/86。
       let continuedTaskDone = false;
+      // 性能修复：普通一份卷提交后不会弹「任务量已完成」，旧代码却固定轮询8次×200ms，
+      // 每份白等1.6秒。先立刻查一次（提交点击后已经等过700ms）；只有真出现弹窗才继续尝试点它。
+      // 保留一次250ms的复看，兼容页面提示稍晚出现的最后一两份。
       for (let i = 0; i < 8 && !continuedTaskDone; i++) {
-        if (!/任务量已完成|继续多阅|切换到下一题/.test(txt(D.body))) { await sleep(200); continue; }
+        if (!/任务量已完成|继续多阅|切换到下一题/.test(txt(D.body))) {
+          if (i === 0) { await sleep(250); continue; }
+          break;
+        }
         const cont = qa('button, a, span, div').filter(n => visible(n) && txt(n) === '继续多阅')
           .sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length)[0];
         if (cont) {

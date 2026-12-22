@@ -141,3 +141,15 @@
 - **根因**：`allFinal`、`allFinal2`、`examContinueOrDone()` 多个条件都能返回 `continue-exam`，与老师“主按钮用来核对回评表并进入二评”的约定冲突。
 - **修复**：去掉所有尾部 `continue-exam` 返回；完成且未归档时主按钮固定返回 `reconcile`（核对回评表并进入二评）。切换题目改由独立的“切换题目”按钮完成：先动态读题号，再带目标题号调用切题函数，旧会话原样留历史。
 - **通则**：**主按钮的语义是用户契约，不是内部状态机随手改的出口**。自动推进只能在该按钮约定范围内做。
+
+### 20. 多个后台定时器抢站点：过卷突然停、尾卷/回评互相重置
+- **现象**：切到下一题后已收集到 12 份突然不动；或尾卷核对时被回评线程抢页面、旧题 `reviewTailMode` 持续占站点，主循环误以为 86/86 已收齐。另见“回评 busy、反复进入阅卷页”。
+- **根因**：轮询结果、回评写站、尾卷看守、二评收结果各自是独立 `setInterval`，只凭各自旧全局标志判断；切题只重置了一部分运行态；`siteReadCount=86` 的旧计数也会写进新题。
+- **修复**：① `src/app.js` 增加 `registerStageJob()` + `stageDispatcherTick()` 阶段主控，同一 tick 只放行一个会动站点的模块：`offlineBackground`（离线结果轮询+回评写站）只在 `collect/grade` 阶段运行，`tailWatch`（尾卷看守+只读同步）只在 `tail` 阶段运行；处于老师选择层时任何后台模块不运行，收集完成待老师点“分8路判分”时停在 `awaiting-dispatch`，不会偷偷写站点。② 切题时调用 `resetQuestionRuntimeState()`，清空 review/tail/old siteReadCount 等内存状态；`syncSiteTaskList` 返回时校验会话 id，旧题异步结果不能覆盖新题；修复当前 Q20 的 `cfg.siteReadCount=12` 后过卷恢复并收满 74。
+- **通则**：阶段不是文案，而是模块准入证；跨阶段共享的异步结果必须带会话身份校验。
+
+### 21. 过卷慢（实测约 5–9 秒/份）
+- **现象**：网站换一份卷本身约 0.4 秒，但软件整轮平均每份要 4 秒以上；判分/录入速度条显示“整轮平均 10 分钟/份”。
+- **根因（已定位 3 处，此轮已修前 3 项）**：① `src/site-adapters/zhixue.js submitScore` 普通卷不会弹“任务量已完成”，旧代码仍固定轮询 8×200ms≈1.6 秒/份；② `offlineStep` 每收一份仍 `await refreshSession()`，重复走整包 `session-summary`（实测 74 份时约 0.5 秒以上再加大对象重渲染），而 `session-record` 已返回 `{record,view}`；③ `waitScoreSubmitAccepted` 首次先睡 500ms 才读网站，实际提交点击已等 700ms，首读即可命中；④ 轮询/站点等待仍有可压缩项（后续优化）。
+- **修复**：① 提交后只快速查一次弹窗，若没有则 250ms 后退出（普通卷省约1.3秒），只有真的出现“任务量已完成…继续多阅”才继续等待/点击；② `offlineStep` 直接用 `session-record` 返回的 record+view 合入内存并 `renderSession()`，不再整包 `refreshSession()`；③ `waitScoreSubmitAccepted` 改为立即首读、后续每160ms轮询。`--check` 两文件均通过；待老师继续下一题时再实测整轮速度。
+- **通则**：先把每份固定延迟/重复大对象序列化拿掉，再考虑降低轮询间隔；不要靠牺牲提交回执稳定性换速度。
