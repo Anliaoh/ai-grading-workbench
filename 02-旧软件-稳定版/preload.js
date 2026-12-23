@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('api', {
   onStuckReport: (cb) => { ipcRenderer.on('stuck-report', (e, p) => cb(p)); },
   onStuckHint: (cb) => { ipcRenderer.on('stuck-hint', (e, p) => cb(p)); },
   onStuckRecovered: (cb) => { ipcRenderer.on('stuck-recovered', (e, p) => cb(p)); },
+  onRubricAiUpdated: (cb) => { ipcRenderer.on('rubric-ai-updated', (e, p) => cb(p)); },
   stuckState: () => ipcRenderer.invoke('stuck-state'),
   openWorkbuddy: () => ipcRenderer.invoke('open-workbuddy'),
   copyText: (text) => ipcRenderer.invoke('copy-text', { text }),

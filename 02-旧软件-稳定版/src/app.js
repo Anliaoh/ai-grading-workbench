@@ -2912,8 +2912,14 @@ async function loadFocusedRubric() {
   try {
     if (!window.api.offlineRubricRead) return;
     const r = await window.api.offlineRubricRead();
-    // unfocused=true 表示没读到题号、是整套卷全文，不能用（会误导老师看错题的细则）
-    if (r && r.ok && !r.unfocused && String(r.rubric || '').trim()) focusedRubricCache = String(r.rubric);
+    if (r && r.ok && r.source === 'workbuddy-ai' && !r.unfocused && String(r.rubric || '').trim()) {
+      focusedRubricCache = {
+        rubric: String(r.rubric), images: Array.isArray(r.images) ? r.images : [],
+        version: String(r.aiRubricVersion || ''), questionNo: String(r.questionNo || ''), maxScore: Number(r.maxScore) || 0
+      };
+    } else if (r && r.pending) {
+      focusedRubricCache = { pending: true, message: String(r.message || 'AI 主控正在核对原答案，自动整理本题标准答案与评分要点…') };
+    }
   } catch (e) {}
 }
 
@@ -2922,6 +2928,24 @@ function renderReviewRubric(boxId = 'reviewRubricText', metaId = 'reviewRubricMe
   const box = $(boxId);
   const meta = $(metaId);
   if (!box) return;
+  // 离线核对页唯一来源：AI 主控直接读原答案后提交的纯文本答案/评分要点。
+  // 旧OCR、整页转抄、软件裁题和旧rules一律不再兜底显示。只有答案自身需要画图才有图片。
+  const ai = focusedRubricCache && focusedRubricCache.rubric ? focusedRubricCache : null;
+  if (ai) {
+    if (meta) meta.textContent = '· AI已核对答案' + (ai.questionNo ? ' · 第' + ai.questionNo + '题' : '') + (ai.maxScore ? ' · ' + ai.maxScore + '分' : '') + (ai.images.length ? ' · 原答案图形 ' + ai.images.length + ' 张' : '');
+    let html = '<div class="rb-ai-text">' + escHtml(ai.rubric) + '</div>';
+    for (const im of ai.images) {
+      if (!im || !/^data:image\/(?:png|jpeg|webp);base64,/.test(String(im.dataURL || ''))) continue;
+      html += '<figure class="rb-ai-fig"><img alt="原答案中需要画图的图形裁片" src="' + String(im.dataURL) + '"><figcaption>' + escHtml(String(im.caption || '原答案裁图')) + '</figcaption></figure>';
+    }
+    box.innerHTML = html;
+    return;
+  }
+  if (focusedRubricCache && focusedRubricCache.pending || offlineOn()) {
+    if (meta) meta.textContent = '· AI 正在整理本题答案';
+    box.innerHTML = '<div class="rb-ai-pending">AI 主控正在核对原答案，自动整理本题标准答案与评分要点；整理好会自动显示，无需确认。</div>';
+    return;
+  }
   const assign = (cfg.assignment || []).map(a => `${a.no || '题目'}${a.fullScore != null ? '（' + a.fullScore + '分）' : ''}`).join('、');
   if (meta) meta.textContent = assign ? '· ' + assign : '';
   // F127（2026-12-07 22:56）：评分标准可能只存在 materials.rubric.files[].text（上传的评分细则.docx 解析文本），
@@ -7444,7 +7468,10 @@ async function mainAction() {
       const mc = await window.api.collectMarkComplete().catch((e) => ({ ok: false, error: e && e.message ? e.message : String(e) }));
       if (mc && mc.ok === false) { toast('写收集完成标记失败：' + (mc.error || '未知错误') + '，点主按钮重试', true); return; }
       const bb = await window.api.gradeBuildStaticBatches().catch((e) => ({ ok: false, error: e && e.message ? e.message : String(e) }));
-      if (!bb || !bb.ok) { toast('生成8路静态清单失败：' + ((bb && bb.error) || '未知错误') + '，点主按钮重试', true); return; }
+      // AI 主控还没把标准答案整理好时，不挡老师进入下一步：先把已收齐的卷交给 AI，
+      // 主控提交 rubric.ai.json 后由软件自动重建8路清单；老师不用再点一次或手工确认。
+      const waitingAiRubric = !!(bb && !bb.ok && bb.waitingRubric);
+      if (!bb || (!bb.ok && !waitingAiRubric)) { toast('生成8路静态清单失败：' + ((bb && bb.error) || '未知错误') + '，点主按钮重试', true); return; }
       const ps = await window.api.collectSetPhase('dispatched').catch((e) => ({ ok: false, error: e && e.message ? e.message : String(e) }));
       if (!ps || !ps.ok) { toast('切换判分阶段失败：' + ((ps && ps.error) || '未知错误') + '，点主按钮重试', true); return; }
       await refreshSession();   // phase在会话里，refresh后 collectDispatched() 即生效
@@ -7457,9 +7484,13 @@ async function mainAction() {
       collectNoSpeedSince = 0;
       const w = await window.api.wakeWorkbuddy().catch((e) => ({ copied: false, error: e && e.message ? e.message : String(e) }));
       const laneCount = Array.isArray(bb.lanes) ? bb.lanes.length : prep.lanes;
-      toast(`已备好 ${prep.total} 份静态清单（${laneCount}路）${prep.noImage ? `，${prep.noImage}份图缺失` : ''}；`
-        + (w && w.copied ? '8路指令已复制，去WB新会话粘贴发送、回复「开始」开始判分'
-          : '已切换判分阶段，但复制指令失败；点主按钮重试复制'), !w || !w.copied, 15000);
+      toast(waitingAiRubric
+        ? `已收齐 ${prep.total} 份卷${prep.noImage ? `（${prep.noImage}份图缺失）` : ''}；` + (w && w.copied
+          ? 'AI 指令已复制到 WorkBuddy。发送后 AI 会直接从原答案整理评分标准，核对页自动显示并开始判分，无需确认。'
+          : 'AI 指令复制失败，请点主按钮重试。')
+        : `已备好 ${prep.total} 份静态清单（${laneCount}路）${prep.noImage ? `，${prep.noImage}份图缺失` : ''}；`
+          + (w && w.copied ? '8路指令已复制，去WB新会话粘贴发送，AI 会自动核对原答案并开始判分'
+            : '已切换判分阶段，但复制指令失败；点主按钮重试复制'), !w || !w.copied, 15000);
     } finally {
       collectActionBusy = false;
       updateStartButton();
@@ -12172,7 +12203,9 @@ function bindAll() {
       const cv = canonicalView(currentView || {});
       const active = st && st.ok ? Number(st.activeLanes) || 0 : 0;
       const online = st && st.ok ? Number(st.onlineActive) || 0 : 0;
-      if (Number(cv.queued) > 0) {
+      if (st && st.aiRubric && st.aiRubric.pending) {
+        laneLine = 'AI 主控正在核对原始答案，整理本题标准答案与评分要点；收到后自动重建8路清单';
+      } else if (Number(cv.queued) > 0) {
         laneLine = active > 0
           ? `离线 ${active} 路有AI活 · ${online}/${active} 路在线 · 待AI判 ${cv.queued} 份`
           : `离线 ${Number(st && st.lanes) || 8} 路 · 当前无子代理在线 · 待AI判 ${cv.queued} 份`;
@@ -12194,9 +12227,11 @@ function bindAll() {
       const cv = t.canonical || canonicalView(currentView || {});
       const laneNow = apiOfflineSnapshot || {};
       const onlineNow = Number(laneNow.onlineActive) || 0;
+      const pendingAiNow = !!(laneNow.aiRubric && laneNow.aiRubric.pending);
       const machineNow = !!offlineOn() && (Number(cv.queued) > 0 || Number(cv.awaitingRescore) > 0);
       let statusNow = 'API 批改运行中';
-      if (!running) statusNow = '已停止';
+      if (pendingAiNow && !apiAutoPaused) statusNow = 'AI 主控正在整理标准答案与评分要点';
+      else if (!running) statusNow = '已停止';
       else if (apiAutoPaused) statusNow = '已暂停';
       else if (offlineAwaitingTeacher()) statusNow = '机器批改已结束 · 待人工核对';
       else if (cv.todo === 0) statusNow = '本轮批改已完成';
@@ -13642,3 +13677,14 @@ window.__stageDebug = () => ({
   stage: pipelineStageName(),
   jobs: __stageJobs.map(j => ({ name: j.name, intervalMs: j.intervalMs, busy: j.busy, nextInMs: Math.max(0, j.nextAt - Date.now()) }))
 });
+// AI 主控提交/更新标准答案后，主进程会通知；已打开的核对页无需退出重进即可看到结果。
+if (window.api.onRubricAiUpdated) {
+  window.api.onRubricAiUpdated(async () => {
+    try {
+      await loadFocusedRubric();
+      renderReviewRubric();
+      if ($('simRubricText')) renderReviewRubric('simRubricText', 'simRubricMeta');
+      toast('AI 已核对原答案，本题标准答案与评分要点已自动更新；只有答案自身涉及画图时才附原图裁片。', false, 5000);
+    } catch (e) {}
+  });
+}

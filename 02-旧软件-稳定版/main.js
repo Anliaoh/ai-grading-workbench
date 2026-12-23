@@ -367,6 +367,197 @@ function laneFiles(kind, n) {
 const OFFLINE_POOL_DIR = path.join(OFFLINE_ROOT, 'pool');
 const OFFLINE_INDEX = path.join(OFFLINE_POOL_DIR, 'index.jsonl');
 const OFFLINE_RUBRIC_FILE = path.join(OFFLINE_ROOT, 'rubric.json');
+const OFFLINE_RUBRIC_AI_FILE = path.join(OFFLINE_ROOT, 'rubric.ai.json');
+const OFFLINE_RUBRIC_ACCEPTED_FILE = path.join(OFFLINE_ROOT, 'rubric-accepted.json');
+const OFFLINE_RUBRIC_ERROR_FILE = path.join(OFFLINE_ROOT, 'rubric-error.json');
+const OFFLINE_RUBRIC_SOURCE_FILE = path.join(OFFLINE_ROOT, 'rubric-source.json');
+const OFFLINE_RUBRIC_OCR_FILE = path.join(OFFLINE_ROOT, 'rubric-ocr.txt');
+const OFFLINE_RUBRIC_ASSETS_DIR = path.join(OFFLINE_ROOT, 'rubric-assets');
+const OFFLINE_RUBRIC_MAX_IMAGE_BYTES = 6 * 1024 * 1024;
+const OFFLINE_RUBRIC_MAX_TOTAL_BYTES = 20 * 1024 * 1024;
+const OFFLINE_RUBRIC_IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp']);
+
+// AI 主控才是评分标准的整理者。软件只保存原始材料信息、验证主控提交的答案，并原样展示；
+// 旧 OCR / sliceRubricForAssignment / rules.json 不再作为判分或核对页的权威来源。
+function writeOfflineRubricSource(cfg, s) {
+  const sid = String((s && s.id) || '');
+  const questionNo = String((cfg && cfg.selectedTaskNo) || '').trim();
+  const materials = (cfg && cfg.materials) || {};
+  const sourceMaterials = [];
+  for (const kind of ['rubric', 'answer']) {
+    const m = materials[kind];
+    const files = Array.isArray(m && m.files) ? m.files : [];
+    for (const f of files) {
+      if (!f) continue;
+      const p = String(f.path || f.filePath || '');
+      let exists = false; let bytes = 0;
+      try { const st = fs.statSync(p); exists = st.isFile(); bytes = exists ? st.size : 0; } catch (e) {}
+      sourceMaterials.push({
+        kind, name: String(f.name || path.basename(p) || '答案材料'), path: p,
+        type: String(f.type || ''), exists, bytes, parsedTextChars: String(f.text || '').length
+      });
+    }
+  }
+  const meta = {
+    schemaVersion: 1, sessionId: sid, subject: String(cfg.subject || ''), questionNo,
+    maxScore: cfg.maxScore == null ? null : Number(cfg.maxScore),
+    scoreStep: cfg.scoreStep == null ? null : Number(cfg.scoreStep),
+    materials: sourceMaterials,
+    note: '请以 materials 中 exists=true 的原始答案文件为准（PDF/图片看原版，文字 OCR 仅索引）。只提取当前题的标准答案/评分要点，不抄题干；仅当答案本身包含需要画图的图形时，从原答案裁剪对应图片。'
+  };
+  let changed = false;
+  const oldMeta = readJson(OFFLINE_RUBRIC_SOURCE_FILE, null);
+  const sourceKey = JSON.stringify({ sid, questionNo, maxScore: meta.maxScore, step: meta.scoreStep, materials: sourceMaterials });
+  if (!oldMeta || oldMeta.sourceKey !== sourceKey) {
+    writeJson(OFFLINE_RUBRIC_SOURCE_FILE, { ...meta, sourceKey, at: new Date().toISOString() });
+    changed = true;
+    // 原始答案/题号/满分变了，上一份 AI 答案和裁图就不再对应当前任务。只清评分标准缓存，绝不清学生卷或历史。
+    for (const f of [OFFLINE_RUBRIC_AI_FILE, OFFLINE_RUBRIC_ACCEPTED_FILE, OFFLINE_RUBRIC_ERROR_FILE, OFFLINE_RUBRIC_FILE, OFFLINE_RUBRIC_OCR_FILE]) {
+      try { fs.rmSync(f, { force: true }); } catch (e) {}
+    }
+    try { fs.rmSync(OFFLINE_RUBRIC_ASSETS_DIR, { recursive: true, force: true }); } catch (e) {}
+    _rubricAiErrorKey = '';
+  }
+  try { fs.mkdirSync(OFFLINE_RUBRIC_ASSETS_DIR, { recursive: true }); } catch (e) {}
+  return meta;
+}
+
+function readAcceptedRubric(sessionId, cfg) {
+  try {
+    const d = readJson(OFFLINE_RUBRIC_FILE, null);
+    if (!d || d.source !== 'workbuddy-ai' || d.status !== 'ai-ready') return null;
+    if (!sessionId || String(d.sessionId || '') !== String(sessionId)) return null;
+    if (cfg && String(d.questionNo || '') !== String(cfg.selectedTaskNo || '').trim()) return null;
+    if (cfg && Number(d.maxScore) !== Number(cfg.maxScore)) return null;
+    if (!String(d.rubric || '').trim() || !Array.isArray(d.images)) return null;
+    return d;
+  } catch (e) { return null; }
+}
+
+function validateAiRubricDraft(draft, s) {
+  if (!draft || typeof draft !== 'object' || Array.isArray(draft)) return { ok: false, error: '文件不是 JSON 对象' };
+  const sid = String(s && s.id || '');
+  const cfg = s && s.config || {};
+  if (String(draft.sessionId || '') !== sid) return { ok: false, error: `sessionId 必须是当前会话 ${sid}` };
+  const q = String(draft.questionNo == null ? '' : draft.questionNo).trim();
+  const wantQ = String(cfg.selectedTaskNo == null ? '' : cfg.selectedTaskNo).trim();
+  if (!q || q !== wantQ) return { ok: false, error: `questionNo 必须是当前题号 ${wantQ || '（空）'}` };
+  const ms = Number(draft.maxScore);
+  if (!Number.isFinite(ms) || ms !== Number(cfg.maxScore)) return { ok: false, error: `maxScore 必须是 ${Number(cfg.maxScore)}` };
+  if (draft.text != null && typeof draft.text !== 'string') return { ok: false, error: 'text 必须是字符串' };
+  const text = String(draft.text || '').trim();
+  if (text.length < 8) return { ok: false, error: 'text 太短：需要本题的完整标准答案/评分要点' };
+  if (text.length > 120000) return { ok: false, error: 'text 超过 120000 字符' };
+  const rawImages = draft.images == null ? [] : draft.images;
+  if (!Array.isArray(rawImages)) return { ok: false, error: 'images 必须是数组（没有图形答案就写 []）' };
+  if (rawImages.length > 8) return { ok: false, error: 'images 最多 8 张，只放答案里确实涉及画图的裁图' };
+  try { fs.mkdirSync(OFFLINE_RUBRIC_ASSETS_DIR, { recursive: true }); } catch (e) { return { ok: false, error: '无法创建 rubric-assets' }; }
+  let rootReal = '';
+  try { rootReal = fs.realpathSync(OFFLINE_RUBRIC_ASSETS_DIR); } catch (e) { return { ok: false, error: 'rubric-assets 不可用' }; }
+  const images = [];
+  let total = 0;
+  for (let i = 0; i < rawImages.length; i++) {
+    const raw = rawImages[i];
+    const obj = typeof raw === 'string' ? { file: raw } : (raw && typeof raw === 'object' ? raw : {});
+    const rel = String(obj.file || obj.path || '').replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!rel || path.posix.isAbsolute(rel) || rel.split('/').includes('..') || rel.includes('\0')) return { ok: false, error: `images[${i}] 必须用 rubric-assets/ 下的相对路径` };
+    const abs = path.resolve(OFFLINE_ROOT, rel);
+    const base = path.resolve(OFFLINE_ROOT, 'rubric-assets') + path.sep;
+    if (!abs.startsWith(base)) return { ok: false, error: `images[${i}] 只能引用 rubric-assets/ 里的文件` };
+    let real = ''; let st = null;
+    try { real = fs.realpathSync(abs); st = fs.statSync(abs); } catch (e) { return { ok: false, error: `images[${i}] 文件不存在：${rel}` }; }
+    if (!(real === rootReal || real.startsWith(rootReal + path.sep))) return { ok: false, error: `images[${i}] 路径越界` };
+    if (!st.isFile() || st.size <= 0) return { ok: false, error: `images[${i}] 不是有效图片` };
+    if (st.size > OFFLINE_RUBRIC_MAX_IMAGE_BYTES) return { ok: false, error: `images[${i}] 超过 6MB，请裁小或压缩` };
+    const ext = path.extname(real).toLowerCase();
+    if (!OFFLINE_RUBRIC_IMAGE_EXT.has(ext)) return { ok: false, error: `images[${i}] 只支持 PNG/JPG/WebP` };
+    total += st.size;
+    if (total > OFFLINE_RUBRIC_MAX_TOTAL_BYTES) return { ok: false, error: '裁图合计超过 20MB，请压缩或减少图片' };
+    const caption = String(obj.caption || obj.title || '原答案裁图').replace(/[\r\n]+/g, ' ').trim().slice(0, 160) || '原答案裁图';
+    images.push({ file: rel, caption, bytes: st.size, ext });
+  }
+  const scoreStep = draft.scoreStep == null ? cfg.scoreStep : Number(draft.scoreStep);
+  if (scoreStep != null && !Number.isFinite(Number(scoreStep))) return { ok: false, error: 'scoreStep 必须是数字' };
+  const version = crypto.createHash('sha1').update(JSON.stringify({ sid, q, ms, step: scoreStep == null ? null : Number(scoreStep), text, images })).digest('hex').slice(0, 16);
+  return {
+    ok: true,
+    value: {
+      schemaVersion: 1, source: 'workbuddy-ai', status: 'ai-ready', aiRubricVersion: version,
+      sessionId: sid, subject: String(cfg.subject || ''), questionNo: q, taskLabel: '第' + q + '题',
+      maxScore: ms, scoreStep: scoreStep == null ? null : Number(scoreStep),
+      rubric: text, images, unfocused: false, lanes: offlineLanes(cfg),
+      annotationMode: 'dedicated',
+      note: '本题评分标准由 AI 主控直接读取原答案后整理；只依据这份 rubric 判分。若答案有图形，rubricImages 是从原答案裁出的图片，与文字同等权威。'
+    }
+  };
+}
+
+let _rubricAiErrorKey = '';
+function ingestAiRubric(s) {
+  if (!s || !s.config) return { ok: false, pending: true };
+  if (!fs.existsSync(OFFLINE_RUBRIC_AI_FILE)) return { ok: false, pending: true };
+  let raw = ''; let draft = null;
+  try { raw = fs.readFileSync(OFFLINE_RUBRIC_AI_FILE, 'utf8'); draft = JSON.parse(raw.replace(/^\uFEFF/, '')); }
+  catch (e) {
+    const key = 'parse:' + String(raw.length) + ':' + raw.slice(-32);
+    if (key !== _rubricAiErrorKey) {
+      _rubricAiErrorKey = key;
+      try { writeJson(OFFLINE_RUBRIC_ERROR_FILE, { ok: false, stage: 'json', error: 'rubric.ai.json 不是完整合法 JSON：' + String(e.message || e), sessionId: s.id, at: new Date().toISOString() }); } catch (e2) {}
+    }
+    return { ok: false, error: 'rubric.ai.json JSON 格式错误' };
+  }
+  const checked = validateAiRubricDraft(draft, s);
+  if (!checked.ok) {
+    const key = 'invalid:' + checked.error;
+    if (key !== _rubricAiErrorKey) {
+      _rubricAiErrorKey = key;
+      try { writeJson(OFFLINE_RUBRIC_ERROR_FILE, { ok: false, stage: 'validate', error: checked.error, sessionId: s.id, at: new Date().toISOString() }); } catch (e) {}
+    }
+    return { ok: false, error: checked.error };
+  }
+  const v = checked.value;
+  const old = readAcceptedRubric(s.id, s.config);
+  // 只有“已验收回执”也存在，才可跳过。若上次已写入 rubric.json 但重建批次失败，
+  // 下次轮询必须重试，不能把没有回执的半成品误认成已接收。
+  if (old && old.aiRubricVersion === v.aiRubricVersion && fs.existsSync(OFFLINE_RUBRIC_ACCEPTED_FILE)) {
+    return { ok: true, already: true, version: v.aiRubricVersion };
+  }
+  try { writeJson(OFFLINE_RUBRIC_FILE, { ...v, at: new Date().toISOString() }); } catch (e) { return { ok: false, error: '写入 rubric.json 失败：' + String(e.message || e) }; }
+  let bb = null;
+  try { bb = buildStaticGradeBatches(s); } catch (e) { bb = { ok: false, error: String(e.message || e) }; }
+  if (!bb || !bb.ok) {
+    const error = 'AI 答案已接收，但重建判分清单失败：' + String(bb && bb.error || '未知错误');
+    const key = 'batch:' + v.aiRubricVersion + ':' + error;
+    if (key !== _rubricAiErrorKey) {
+      _rubricAiErrorKey = key;
+      try { writeJson(OFFLINE_RUBRIC_ERROR_FILE, { ok: false, stage: 'batch', error, version: v.aiRubricVersion, sessionId: s.id, at: new Date().toISOString() }); } catch (e) {}
+    }
+    return { ok: false, error };
+  }
+  _rubricAiErrorKey = '';
+  const receipt = {
+    ok: true, sessionId: s.id, version: v.aiRubricVersion, questionNo: v.questionNo, maxScore: v.maxScore,
+    images: v.images.map(x => x.file), lanes: bb.lanes, total: bb.total, at: new Date().toISOString()
+  };
+  try { writeJson(OFFLINE_RUBRIC_ACCEPTED_FILE, receipt); } catch (e) {}
+  try { fs.rmSync(OFFLINE_RUBRIC_ERROR_FILE, { force: true }); } catch (e) {}
+  return { ...receipt, accepted: true };
+}
+
+let rubricAiTimer = null;
+function startRubricAiDaemon() {
+  if (rubricAiTimer) return;
+  rubricAiTimer = setInterval(() => {
+    try {
+      const s = currentSession();
+      if (!s || s.archived || s.phase === 'done' || !offlineEnabled(s.config || {})) return;
+      const r = ingestAiRubric(s);
+      if (r && r.accepted && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('rubric-ai-updated', { version: r.version, images: r.images.length, total: r.total });
+      }
+    } catch (e) { console.error('[AI答案接收]', e && e.message || e); }
+  }, 1000);
+}
 function offlinePartDir(k) { return path.join(OFFLINE_ROOT, 'p' + Math.max(1, Math.min(LANE_MAX, Number(k) || 1))); } // 接力换路：p1~p32 动态目录
 function offlineResultFile(k) { return path.join(offlinePartDir(k), 'result.jsonl'); }
 function offlineHeartbeatFile(k) { return path.join(offlinePartDir(k), 'heartbeat.json'); }
@@ -1596,6 +1787,25 @@ function focusRubricText(full, label, maxScore) {
 
 // rubric 只写一次：子代理读一次就知道判分口径，不用每批重读 30KB（旧协议的 batch.json 每批都带全文）
 function ensureOfflineRubric(cfg, lanes) {
+  const current = currentSession();
+  const accepted = readAcceptedRubric(current && current.id, cfg);
+  if (accepted) {
+    const saved = readJson(OFFLINE_RUBRIC_FILE, null);
+    if (!saved || saved.aiRubricVersion !== accepted.aiRubricVersion || String(saved.sessionId || '') !== String(accepted.sessionId || '')) {
+      writeJson(OFFLINE_RUBRIC_FILE, accepted);
+    }
+    return accepted;
+  }
+  // AI 主控是评分标准的唯一整理者。它提交前只返回占位声明给指令生成器，
+  // 绝不把软件旧 OCR 写进 rubric.json，也不建判分批次。
+  return {
+    source: 'workbuddy-ai-pending', status: 'ai-pending', rubric: '', images: [], unfocused: false,
+    subject: String(cfg.subject || ''), maxScore: cfg.maxScore == null ? null : Number(cfg.maxScore),
+    scoreStep: cfg.scoreStep == null ? null : Number(cfg.scoreStep), taskLabel: currentTaskLabel(),
+    lanes: Number(lanes) || 8, annotationMode: 'dedicated',
+    note: '等待 AI 主控从原始答案整理标准答案与评分要点；软件旧 OCR 不作为判分依据。'
+  };
+  /* legacy OCR fallback removed from execution path */
   const full = rubricTextOf(cfg);
   const taskLabel = currentTaskLabel();
   const focused = focusRubricText(full, taskLabel, cfg.maxScore);
@@ -2138,6 +2348,8 @@ function buildWakeInstruction(cfg) {
 // 每路读自己的 pK/batch.json 判完为止。没有 dispatch/wake/relay/stop/换班/红框/分类这些旧环节。
 function buildOfflineWakeInstruction(cfg) {
   const lanes = offlineLanes(cfg);
+  const currentForRubric = currentSession();
+  writeOfflineRubricSource(cfg, currentForRubric);
   const root = OFFLINE_ROOT.replace(/\\/g, '/');
   const proxy = WBPROXY_DIR.replace(/\\/g, '/');  // F335：start.flag 信号步骤要用，漏定义导致"复制指令失败"
   const file = path.join(OFFLINE_ROOT, `session-${lanes}.md`).replace(/\\/g, '/');
@@ -2164,19 +2376,22 @@ function buildOfflineWakeInstruction(cfg) {
   const full = [
     `你是我的 AI 阅卷助手【离线 ${lanes} 路评分 + 1 红框 + 1 分类 总控】。这是新会话。`,
     '',
-    '【第一步：先准备，不要马上启动——必须让老师确认评分要点】',
-    `1. 只读 ${root}/rubric.json 里的 rubric 字段。**先看同文件的 unfocused 字段**：为 false/不存在 = 软件已按当前任务裁剪，只是这一题/这一问的评分点，直接整理给老师看；为 true = rubric 是整套卷多题参考答案，**不要自己念全文挑一题**，先请老师确认这次判哪一道/哪一问。`,
-    '   把**当前任务这一题**的逐得分点和分值整理成短列表念给老师看；不要列其它题、不要说「全套参考答案」。',
-    '2. 末尾明确说一句：「当前任务的评分要点如上，有错直接说；确认没问题就在这里回复『开始』，我才启动批改。」',
-    '3. **在老师回复「开始」之前，绝对不要派子代理、不要写任何 flag**。这是老师的确认闸门——他要先看你读出的评分细则对不对；老师纠正了就重新整理、再等确认。',
+    '【第一步·你直接核对原始答案，不再让老师确认，也不要等老师说「开始」】',
+    `1. 先读 ${root}/rubric-source.json：里面有当前会话、当前题号、满分，以及老师上传的原始答案材料（rubric/answer）。以 exists=true 的原始 PDF/图片为准，别信软件 OCR 的排版或结论。`,
+    `   只提取**本题的标准答案和逐点评分要点**，不要抄题干、不要输出整页多题答案。只输出纯文本，按小问分段，清楚写出每个答案和对应分值（如“（1）……（2分）；……”），不用 Markdown 表格。`,
+    `   如果答案本身包含需要画图的图形（如曲线图、示意图、装置图、遗传图解等），必须从原始答案对应区域裁剪出该图，保存为 PNG/JPG/WebP 到 ${root}/rubric-assets/。可用你环境里的 PDF/图片工具（如 Python fitz、pdftoppm 或截图工具；选可用的）；不要从软件旧 OCR、旧 rubric.json 取图，不要自己凭文字重画，不要截学生卷。若标准答案是纯文字、不涉及画图，images 写 []，不要为了凑图截题干或整页。`,
+    `2. 用可用工具读原文件后，把草案写到 ${root}/rubric.ai.json，格式：{"sessionId":"${String(currentForRubric && currentForRubric.id || '')}","questionNo":"${String(cfg.selectedTaskNo || '')}","maxScore":${Number(cfg.maxScore || 0)},"scoreStep":${Number(cfg.scoreStep == null ? 1 : cfg.scoreStep)},"text":"已核对的本题标准答案与逐点评分要点（纯文本）","images":[{"file":"rubric-assets/answer-fig-1.png","caption":"（3）答案曲线图（原答案裁切）"}],"createdAt":"当前UTC时间"}`,
+    '   - text 必填，完整、直接可判分；images 仅放答案自身需要画图的图形裁片，每张≤6MB，最多8张，文件必须在 ' + root + '/rubric-assets/ 下。没有图形就写 []。',
+    `   - 软件会自动读取、校验并保存；成功时 ${root}/rubric-accepted.json 出现且 version 与本次一致，核对页随即直接显示；若失败读 ${root}/rubric-error.json 修正草案后重写。软件不弹确认框，老师也不用批准。`,
+    '   - 在你完成这一步之前不要派子代理、不要写 start.flag。提交成功（accepted）后立刻继续下一步，不等待老师回复。',
     '',
-    `【老师回复「开始」后——本轮是静态判分，像二评那样一路判完】软件已把全部卷平均分配到 ${root}/p1 ~ p${lanes}，每路一个完整的 batch.json（本路全部要判的卷）。`,
+    `【软件成功接收后——本轮自动开始静态判分，像二评那样一路判完】软件会用你提交的 text+images 重建 ${root}/p1 ~ p${lanes} batch.json（每路本路全部要判的卷）。软件旧 OCR/rules.json 作废，评分路只按你的核对版 rubric 判。`,
     '- 每个子代理只读自己那一路的 batch.json，把 items 全判完、写 result.jsonl，然后收工退出。',
     '- 没有派活、换班、接力、wake、relay、stop 这些环节——别去找、别去写、别照旧指令那套等活。',
     '- 软件会每5秒自动读各路 result.jsonl 录入分数，你不用管回评/提交/改分。',
     '- 另外派 1 路红框标注 + 1 路分类：这两个是常驻轮询、跟着评分结果边判边画/归类，和评分路并行。',
     '',
-    '【老师回复「开始」后立刻做】',
+    '【rubric-accepted.json 成功后立刻做】',
     `0. **第一件事：写 ${proxy}/start.flag（内容任意，例如当前时间）**——这是软件启动批改态的信号，软件收到后才开始等结果、录入分数、回评写网站。不写这个软件就不动。写完再派子代理。`,
     `1. 用 Agent 工具在**同一条消息里并行发起 ${lanes + 2} 个调用**（不要等第一个返回再发第二个，不要只起一路）：`,
     '   - subagent_type: "general-purpose"',
@@ -2194,9 +2409,9 @@ function buildOfflineWakeInstruction(cfg) {
   try { fs.writeFileSync(file, full + '\n', 'utf8'); } catch (e) {}
   return [
     `你是我的 AI 阅卷助手【离线 ${lanes} 路评分 + 红框 + 分类 总控】。请**新建一个 WorkBuddy 会话**执行本任务（不要复用旧会话）。`,
-    `先读指令文件：${file}（${Math.max(1, Math.round(full.length / 1024))}KB），严格照做。**先按里面第一步把评分要点念给老师确认，老师回复「开始」后才派子代理**——确认闸门不能跳。`,
-    `老师回复「开始」后，在同一条消息里并行派 ${lanes + 2} 路子代理：${lanes} 路评分（各读 ${root}/pK/batch.json 判完为止）+ 1 路红框 + 1 路分类（常驻轮询）。prompt 取文件里对应那一路的原文。`,
-    `老师回复「开始」后**第一步先写 ${proxy}/start.flag**（软件启动信号），再派子代理——不写软件不会录结果；其余照文件做。`
+    `先读指令文件：${file}（${Math.max(1, Math.round(full.length / 1024))}KB），严格照做。收到后立刻读 ${root}/rubric-source.json 的原始答案，整理本题标准答案和评分要点，按里面第一步写 ${root}/rubric.ai.json（仅答案有图形时附 ${root}/rubric-assets/ 的原答案裁图）。**不要再弹确认、不要问老师要不要开始、不要等回复**。`,
+    `看到 ${root}/rubric-accepted.json 成功且 version 对上后，在同一条消息里并行派 ${lanes + 2} 路子代理：${lanes} 路评分（各读 ${root}/pK/batch.json 判完为止）+ 1 路红框 + 1 路分类（常驻轮询）。prompt 取文件里对应那一路的原文。`,
+    `提交成功后**第一步先写 ${proxy}/start.flag**（软件启动信号），再派子代理——不写软件不会录结果；其余照文件做。若 rubric-error.json 报错（例如裁图路径/分值/JSON），立即修正重交，不要跳过。`
   ].join('\n');
 }
 
@@ -2967,6 +3182,7 @@ function startApiServer() {
 app.whenReady().then(() => {
   ensureDirs();
   startApiServer();   // v402：通用API入口
+  startRubricAiDaemon();
   startSessionAliveDaemon();
   watchWorkbuddyStart();
   watchFeedbackRecheck();
@@ -3825,14 +4041,39 @@ ipcMain.handle('get-rubric', (e, name) => {
 // （unfocused=false 时就是本题这一段）。核对页要优先显示它，而不是上传的转抄图片全文。
 ipcMain.handle('offline-rubric-read', () => {
   try {
-    const d = readJson(OFFLINE_RUBRIC_FILE, null);
-    if (!d) return { ok: false };
+    const s = currentSession();
+    const cfg = (s && s.config) || readConfig();
+    const d = readAcceptedRubric(s && s.id, cfg);
+    if (d) {
+      const images = [];
+      for (const it of (d.images || [])) {
+        try {
+          const file = path.resolve(OFFLINE_ROOT, it.file);
+          const base = path.resolve(OFFLINE_RUBRIC_ASSETS_DIR) + path.sep;
+          if (!file.startsWith(base)) continue;
+          images.push({ ...imageDataUrl(file), caption: String(it.caption || '原答案裁图'), file: it.file });
+        } catch (e) {}
+      }
+      return {
+        ok: true, source: 'workbuddy-ai', rubric: String(d.rubric || ''), images,
+        aiRubricVersion: String(d.aiRubricVersion || ''), questionNo: String(d.questionNo || ''),
+        maxScore: Number(d.maxScore) || 0, taskLabel: String(d.taskLabel || ''), unfocused: false, fullScore: Number(d.maxScore) || 0
+      };
+    }
+    if (s && offlineEnabled(cfg)) {
+      return {
+        ok: false, pending: true, source: 'workbuddy-ai-pending',
+        message: 'AI 主控正在核对原答案，自动整理本题标准答案与评分要点…'
+      };
+    }
+    const d0 = readJson(OFFLINE_RUBRIC_FILE, null);
+    if (!d0) return { ok: false };
     return {
       ok: true,
-      rubric: String(d.rubric || ''),
-      unfocused: !!d.unfocused,
-      taskLabel: String(d.taskLabel || ''),
-      fullScore: Number(d.maxScore) || 0
+      rubric: String(d0.rubric || ''),
+      unfocused: !!d0.unfocused,
+      taskLabel: String(d0.taskLabel || ''),
+      fullScore: Number(d0.maxScore) || 0
     };
   } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
 });
@@ -8175,6 +8416,8 @@ function buildStaticGradeBatches(s) {
   if (!s) return { ok: false, error: '没有会话' };
   const cfg = s.config || {};
   const lanes = activeLanes(s, cfg);
+  const approved = readAcceptedRubric(s.id, cfg);
+  if (!approved) return { ok: false, waitingRubric: true, error: '等待 AI 主控提交本题标准答案（rubric.ai.json）后自动重建判分清单' };
   const idxFile = path.join(OFFLINE_ROOT, 'pool', 'index.jsonl');
   // 清单只能以「当前会话的有效记录」为准；index.jsonl 可能因旧进程并发追加/旧卷号迁移
   // 残留重复项或旧项，不能直接整份拿来派活，否则会漏掉最后收的卷并把它永久留在“等判”。
@@ -8211,8 +8454,11 @@ function buildStaticGradeBatches(s) {
   const base = {
     channel: 'grade-static',
     at: new Date().toISOString(),
-    rubric: rubricTextOf(cfg),
-    rules: (() => { try { return readJson(path.join(OFFLINE_ROOT, 'rules.json'), null); } catch (e) { return null; } })(),
+    rubric: approved.rubric,
+    rubricSource: 'workbuddy-ai',
+    rubricVersion: approved.aiRubricVersion,
+    rubricImages: approved.images,
+    rules: null,
     lanes
   };
   const out = [];
@@ -8239,20 +8485,20 @@ function buildStaticGradeInstruction(cfg, lane) {
   const root = OFFLINE_ROOT.replace(/\\/g, '/');
   const lanes = offlineLanes(cfg);
   ensureOfflineRubric(cfg, lanes);
-  writeOfflineRules(currentSession());
   try { fs.mkdirSync(part, { recursive: true }); } catch (e) {}
   const lines = [
     `你是【离线批改子代理·第 ${k} 路】。你不碰阅卷网站、不登录、不提交分数；只读本地文件判分。`,
     `本任务静态分区（二评那套）：本路全部要判的卷已一次性写在 ${part}/batch.json，判完就收工。`,
     '',
-    `【第一步·读清单】读 ${part}/batch.json：rubric（评分标准）、rules（口径卡）、items[]（本路全部卷，每项含 no/image/points）。`,
+    '【最高优先·评分标准的唯一来源】本题标准答案与评分要点由 AI 主控直接核对原始答案后写入。只依据 batch.json 的 rubric、以及 rubricImages 中从原答案裁出的图片判分；text 与图片表达不一致时以 AI 主控核对版具体文字为准，图片用于看图中的答案文字/曲线等。',
+    '- 本轮 rules=null：软件旧 OCR、旧规则、规则文件、本地粗分卡全部停用，不要读取或采用 rules.json。不要寻找或引用任何“口径卡/规则卡”。',
+    `【第一步·读清单】读 ${part}/batch.json：rubric（AI主控核对版标准答案与评分要点）、rubricImages（仅答案里需要画图的图形原答案裁片，可为空）、items[]（本路全部卷，每项含 no/image/points）。`,
     `【第二步·读已判】读 ${part}/result.jsonl（可能不存在）得到已判卷号集合；items 里已在集合中的卷跳过，绝不重判。`,
     `【心跳·让软件看到你在线】开始判之前先写一次 ${part}/heartbeat.json（{"at":"当前UTC ISO结尾Z","judged":已判份数}）；之后每判 5 份刷一次（at 用 new Date().toISOString()，必须结尾 Z，别写 +08:00）。软件靠它显示"几路在线"、判活、防误报掉线——不刷会被当成掉线，界面显示 0/8 路在线（老师 17:08 截图踩到）。`,
-    `【第三步·逐份判】对 items 里每份还没判的卷：打开 ${part}/<image> 看原卷，按 rubric + rules 判分。`,
-    '  - 口径卡优先：卷号命中 rules.cards[].nos 就直接按该卡 pointId/got 写，why 写「按口径卡：<卡 why>」，结果带 ruleKey/ruleRev；没命中再看 match 同写法同根因，仍按卡给分；都不命中才按 rubric 自己判。',
-    '  - 口径卡优先级：老师卡 > AI 暂定卡 > 软件本地粗分卡；本地粗分卡只是候选，必须看原卷确认。不能用「等价/存疑」改写卡口径。',
+    `【第三步·逐份判】对 items 里每份还没判的卷：打开 ${part}/<image> 看原卷，只按 AI 主控核对版 rubric（含 rubricImages 图形答案）判分。`,
+    '  - 判分结果写 got/max 与逐点评语；不得沿用旧 OCR 或自动粗分的分值。',
     '',
-    // ===== 以下评分规则从原版 buildOfflineInstruction 逐字照抄（老师血泪规则，不能删） =====
+    // ===== 以下为通用判分与输出约束（不得写死具体题目的答案） =====
     '【怎么写结果：分数先行，理由后补 —— 老师 23:50 定的最快通道】',
     // 老师 23:48「攒批慢一倍」+ 23:50「评分可以先给软件用于回评，不一定和理由一起攒着写」：
     // 判出分数立刻写分数行让软件马上回评，理由/得分点整理好再补一行 kind:'reason'。
@@ -8260,20 +8506,20 @@ function buildStaticGradeInstruction(cfg, lane) {
     '  **判完一份立刻 append 一行，绝对不要攒批、不要把几份一起写**：软件看到分数行就马上回评。',
     '  分两步写（都要 append，不要整体重写）：',
     '  ① 分数行——一看完原卷、分数定了就立刻写，哪怕理由还没整理好：',
-    '     {"no":"卷号","decidable":true,"score":8,"judgeMs":28000,"ruleKey":"命中口径卡的key（没命中省略）","ruleRev":"命中口径卡的rev（没命中省略）"}',
+    '     {"no":"卷号","decidable":true,"score":8,"judgeMs":28000}',
     '  ② 理由行——理由/得分点想清楚后再补一行（可以隔几份，但本轮结束前一定补齐）：',
-    '     {"no":"卷号","kind":"reason","why":"按得分点逐点写，每点一句：学生写了什么→得分/未得分（原因）","points":[{"id":"得分点1","max":1,"got":1,"why":"写了McG净光合速率高于WT→得1分"},{"id":"得分点2","max":1,"got":0,"why":"只写生长快，未提CO2补偿点→未得分"}]}',
+    '     {"no":"卷号","kind":"reason","why":"按得分点逐点写，每点一句：学生写了什么→得分/未得分（原因）","points":[{"id":"得分点1","max":2,"got":2,"why":"学生实际写出该点所需结论→得2分"},{"id":"得分点2","max":2,"got":0,"why":"学生实际写法缺少关键条件→未得分"}]}',
     '     kind 必须是 reason；理由行**不带 score**，只补 why/points，不会改你的分数、也不会被当成第二次判分。',
     '     **【理由为什么这么写·老师 2026-12-08 10:03 定】**理由的目的是让老师扫一眼就能判断你判得对不对：每个得分点都要写「学生实际写了什么（概括，不抄原文）→ 因为什么原因得/不得分」。几个点就写几句，字数放宽到 200 字内；points 里每点的 why 也写同样的内容（20~40字）。只写与该得分点直接相关的卷面内容，不复述评分标准原文、不写推理过程。',
     '   judgeMs 是这一份从你看图到写结论的毫秒数（软件用它算真实判分速度）。',
     '   分数行同一份不要重复写（先到先得，改口才写第二行覆盖）；理由行补全即可，别担心覆盖分数。',
     `  ③ 标红框坐标（老师 2026-12-06 定，方案 B：红框路不用再读图）——**这是必须的，不是可选**：每写完一份的分数行，紧跟 append 一行坐标到 ${part}/annotate.jsonl（0分卷/判不了除外）。本波结束前若 result.jsonl 有 N 个分数行、annotate.jsonl 却少于 N 行，**视为本波未完成、不许结束回合**，先把漏掉的坐标补齐。格式：{"no":"卷号","annotations":[{"x":12.5,"y":30,"w":40,"h":6,"score":1,"point":"得分点1","label":"得分点1·1分"}],"annotateMs":0}。x/y/w/h 是相对原卷图的百分比，框住学生手写答案、不框印刷体/题号/空白横线；所有框 score 相加必须正好等于这一份的 score。只写自己 part 的卷、一份一行、不要重复写。`,
-    `  **【老师 2026-12-08 10:20 红框定位硬要求】每个得分点的框必须落在该得分点答案实际所在的那一句/那一段手写文字上**：看 points[i].why 里写的学生答案关键词（例如「碳流走向」在「理由：」段、「观点否定」在「你的观点：」行），到原卷图上找到那句话再框。不同得分点的框绝不能框在同一行/同一区域；得分点3在「你的观点」行、得分点4在下方「理由」段时，两个框的 y 必须明显不同。一个得分点只画一个框、编号唯一（不要两个都写得分点3）。你现在写的每个框都在心里问一句「这个框里是不是正是这个得分点对应的学生答案？」——不是就重定位。定位不到就写空数组，绝不凑数。`,
+    `  **【红框定位硬要求】每个得分点的框必须落在该得分点对应的学生实际作答文字上**：看 points[i].why 里写的学生答案关键词，到原卷图上找到那句话再框。不同得分点对应不同作答位置的，不能框在同一区域；一个得分点只画一个框、编号唯一。检查每个框里是否正是这个得分点对应的学生答案，定位不到就写空数组，绝不凑数。`,
     '',
     '【判分口径的硬要求】',
-    '- 只依据 rubric.json 里的评分标准，不自拟标准、不改分值和给分点。',
-    `  **【老师 2026-12-08 10:28 判分口径硬要求·逐空对位 + 否定意思按语境】** 每个得分点必须到它**对应的那个空位**去找答案，不能扫整张卷看到相关词就给分。①先把评分标准每个得分点对应到卷面具体空位（本题：净光合速率/CO₂补偿点→①②③那行；不认同观点→「你的观点：」空；曲线对比→「理由：」空）；②逐空只读**写在这个空里**的内容判该空的分，别处写的再像也不算；③**答非所问 got=0**——该空写的内容完全不是在回答这个空的问题（如「理由：」空里写净光合速率数值而不是曲线对比），才叫答非所问；**绝不把写在 A 空的话挪去给 B 空的分**。`,
-    `  **【否定意思怎么判·老师 10:28 纠正】** 评分标准写「写出否定意思即可」时，**不要死抠有没有「不认同」三个字**——要结合题目问法判断：题目问「该曲线是否说明了X？」学生答「未说明 / 无法说明 / 不能说明 / 未体现 / 没说明」就是否定（意思=该曲线没有说明X），**算否定意思、给1分**（软件本地粗分也把「未说明/不能说明」判为否定，口径必须一致）。只有写得明确肯定（「说明了/能说明」）或与题目无关才算不得分。`,
+    '- 只依据 batch.json 里的 AI 主控核对版标准答案与评分要点（rubric、rubricImages）判分，不自拟标准、不改分值和给分点。',
+    '  **【逐得分点对位】** 每个得分点必须对应学生实际写出该点答案的位置，不能扫整张卷看到相关词就把别处的话挪来给分。先按标准答案确定每个得分点的判分依据，再逐点核对学生实际作答；答非所问的该点不得分。',
+    '  标准答案的表述方式不固定：学生用同义表达写出该点要求的正确意思即可，不要求逐字一致；是否正确以 AI 主控核对版标准答案的具体给分点为准。',
     '- 分数必须是 scoreStep 的整数倍、不超过 maxScore；why 按得分点逐点写「学生写了什么→得/不得分原因」（几句话、200字内），别复述评分标准原文。',
     '- points 必须写全每个给分点的 got/max —— 软件靠它归类、找同类卷、判「这个点本来就 0 分」。',
     `  **【老师 2026-12-06 方案 B 覆盖旧口径】** 红框坐标按上面③单独写 ${part}/annotate.jsonl 是评分路的必须项，本波 result.jsonl 有 N 个分数行、annotate.jsonl 少于 N 行就不许结束回合；但 **result.jsonl 里仍然不要写 annotations 字段**，也不要为坐标反复重读原图（每份最多看 2 次原图，坐标按 points 直接写）。旧条款「红框由专门标注子代理负责」只指独立红框路 101 和 result 字段，**不免除评分路写 annotate.jsonl 的责任**。`,
@@ -8290,7 +8536,7 @@ function buildStaticGradeInstruction(cfg, lane) {
     '【空白卷快判（老师 2026-11-30 定的快速通道）】',
     '- 只有**整张答题卡完全没有作答痕迹**（真正空白，不是字迹淡、拍照糊、涂改覆盖、只写了一个符号）才走这条：直接 decidable=true、score=0、points 每个点 got=0、why 写「未作答（空白卷）」、judgeMs 如实写，立刻回到轮询，不列难卷。',
     '- 只要卷面上有任何字迹、符号、涂改或疑似答案，就算看不清也不许按空白卷处理：仍走正常判分或 decidable=false 交回老师。',
-    '- 空白卷不需要红框；红框由标注子代理处理。',
+    '- 空白卷不需要红框；不得把空白卷当作看不清交给老师。',
     '',
     '【怎么算判不了（decidable=false）】',
     '- 字迹/涂改看不清，无法确认学生写了什么；',
@@ -8938,6 +9184,10 @@ ipcMain.handle('offline-status', () => {
     annotation,
     classify,
     round,
+    aiRubric: (() => {
+      const accepted = readAcceptedRubric(s.id, cfg);
+      return { ready: !!accepted, version: accepted ? accepted.aiRubricVersion : '', pending: offlineEnabled(cfg) && !accepted && !!readJson(OFFLINE_RUBRIC_SOURCE_FILE, null) };
+    })(),
     waveStalled,      // 波次换班没接上的路（软件兜底提示）
     stoppedAll: allStopped
   };

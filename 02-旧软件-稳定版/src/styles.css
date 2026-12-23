@@ -309,6 +309,11 @@ h1 { font-size:21px; font-weight:600; letter-spacing:.2px; }
 .review-rubric-body strong { font-weight:700; color:#1d4ed8; }
 .review-rubric-body .rb-neg, .review-rubric-body .rb-neg strong { color:#c0392b; }
 .review-rubric-body .rb-empty { color:#94a3b8; }
+.review-rubric-body .rb-ai-text { white-space:pre-wrap; font-size:14px; line-height:1.85; color:#1f2937; }
+.review-rubric-body .rb-ai-pending { color:#64748b; padding:4px 0; }
+.review-rubric-body .rb-ai-fig { margin:10px 0 4px; padding:8px; border:1px solid #dbe4ef; border-radius:8px; background:#fff; text-align:center; break-inside:avoid; }
+.review-rubric-body .rb-ai-fig img { display:block; max-width:100%; height:auto; margin:0 auto; border-radius:4px; }
+.review-rubric-body .rb-ai-fig figcaption { margin-top:6px; font-size:12px; color:#64748b; }
 
 /* 开始改卷工作区：四步流程，一次只显示一步 */
 .ws-flow { display:flex; flex-direction:column; gap:16px; max-width:920px; margin:0 auto; }
