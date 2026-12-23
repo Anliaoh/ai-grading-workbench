@@ -2819,8 +2819,10 @@ function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1180, height: 820, minWidth: 900, minHeight: 640, center: true,
     title: 'AI阅卷工作台',
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false }
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, backgroundThrottling: false }
   });
+  // 工作台和阅卷窗口可能互相遮挡；统计/队列计时器不能在后台被 Chromium 节流。
+  try { mainWindow.webContents.setBackgroundThrottling(false); } catch (e) {}
   // 老师不需要开发者菜单，隐藏 File/Edit/View/Window 那一排
   mainWindow.setMenu(null);
   Menu.setApplicationMenu(null);
@@ -5554,6 +5556,10 @@ ipcMain.handle('session-recheck-apply', (e, p) => {
     rec.offlineQueuedAt = rec.offlineQueuedAt || now;
     rec.offlineResolvedBy = p && p.classifyRecheck ? '同类卷复核' : '一评复核改分';
     if (p && p.classifyRecheck) rec.classifyRecheckAuto = true;
+    // 这次改分还没有回写网站。旧分的 offlineRescoredAt/siteSubmitState 只能代表旧提交，
+    // 不能继续冒充新分的成功凭据，否则统计会提前结账，旧结果重放也会把它改回 rescored。
+    delete rec.offlineRescoredAt;
+    rec.classifyRecheckSynced = false;
   }
   // 老师 2026-12-03 21:17：按判例改的同类卷打标注——老师在同类卷里能看到
   // 「这份按谁判的、改了哪个点、从几分改到几分」，一眼判断改得对不对；不对就再写意见迭代判例。
@@ -6730,6 +6736,10 @@ function applyOfflineResult(s, byNo, x, max) {
   // 实测 `offline-poll` 曾用旧 result.jsonl 把 `46BF9507` 两次改回 undecided，
   // 真分因此丢在网站；同一卷号有多行结论时也不能反过来改老师的决定。
   if (first && first.offlineResolvedBy === '教师') return 0;
+  // graded 是“已有新分、正等真实回写”。旧 result.jsonl 重放只能忽略，绝不能把
+  // 它当成已提交。复核改分后 siteSubmitState 仍是上一次旧分的 submitted，
+  // 旧代码据此强制改回 rescored 并沿用旧 offlineRescoredAt，造成“已写回”的假象。
+  if (first && first.offlineState === OFFLINE_GRADED) return 0;
   // F121：已提交网站的真分卷不许被"另一路判不了"的旧行打成 undecided（重启重放会触发）。
   // 直接归一化回去、跳过后续所有改状态的分支，和下面 r 路径的守卫同一口径。
   if (first && first.siteSubmitState === 'submitted' && first.offlineScore != null
@@ -8108,6 +8118,15 @@ ipcMain.handle('offline-rescue-fake-submitted', () => {
   for (const r of s.records) {
     if (r && (r.tailDirect || r.tailPred || r.tailConfirm)) continue; // 尾卷有独立提交证据，不归普通回评假成功修复管
     if (!r || r.offlineState !== OFFLINE_RESCORED) continue;
+    // 复核改分的新分尚未回写：旧提交留下的 submitted/offlineRescoredAt 不是新分的证据。
+    // 恢复为待回写，后续必须经严格回评成功后由 session-offline-score 结账。
+    if (r.classifyRecheckAuto && !r.classifyRecheckSynced) {
+      r.offlineState = OFFLINE_GRADED;
+      delete r.offlineRescoredAt;
+      if (!r.offlineAt) r.offlineAt = new Date().toISOString();
+      fixed++;
+      continue;
+    }
     const sc = r.score != null ? r.score : r.offlineScore;
     if (!Number.isFinite(Number(sc))) continue;              // 没真分不碰
     if (r.offlineRescoredAt) continue;                        // 有回评成功时间戳=真成功，不动

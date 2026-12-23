@@ -12803,8 +12803,17 @@ function bindAll() {
   registerStageJob({
     name: 'offlineBackground',
     intervalMs: 5000,
-    // 只在收集/判分期运行；尾卷、二评、老师待判阶段绝不进这个模块。
-    when: () => ['collect', 'grade'].includes(pipelineStageName()),
+    // 收集/判分照常运行。二评待收（recheckTodo>0）时 pipelineStageName 会先返回
+    // 'recheck'，但老师已经定分并排队的真分仍必须走回写看门狗；否则“复核 1 份”
+    // 会把待回写队列无限挡住。run 内已有 !running / 暂停 / 尾卷独占站点等安全闸门。
+    when: () => {
+      const stage = pipelineStageName();
+      if (stage === 'collect' || stage === 'grade') return true;
+      if (stage !== 'recheck') return false;
+      const off = (currentView && currentView.offline) || {};
+      return !!currentSession && !running && !apiAutoPaused
+        && !tailStageOwnsSite() && offlineOn() && Number(off.graded || 0) > 0;
+    },
     run: async () => {
     try {
       const v = currentView || {};
