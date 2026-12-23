@@ -359,13 +359,16 @@ function canonicalView(v) {
   const queued = offlineAny ? Number(off.wait || 0) + Number(off.sent || 0) : 0;
   const awaitingRescore = offlineAny ? Number(off.graded || 0) : 0;
   const finalDone = offlineAny ? Number(o.localDone) || 0 : Number(o.done) || 0;
-  const awaitingTeacher = hardTodoOf(o);
+  // 老师要看的是全部“还没定夺”的待办：既是真难卷，也包括复核判不了、但已有分的卷。
+  // 未出分的难卷才占用 todo/tailPending 的分桶，两者不能混为同一个数。
+  const awaitingTeacher = o.pendingJudgement != null ? num(o.pendingJudgement) : hardTodoOf(o);
+  const unscoredTeacher = hardTodoOf(o);
   const todo = Math.max(0, total - finalDone);
   return {
     total, passed: Number(o.passed) || 0,
     judged: offlineAny ? Math.max(0, Number(off.total || 0) - queued) : Number(o.done) || 0,
-    finalDone, todo, queued, awaitingRescore, awaitingTeacher,
-    tailPending: offlineAny ? Math.max(0, todo - queued - awaitingRescore - awaitingTeacher) : 0,
+    finalDone, todo, queued, awaitingRescore, awaitingTeacher, unscoredTeacher,
+    tailPending: offlineAny ? Math.max(0, todo - queued - awaitingRescore - unscoredTeacher) : 0,
     hardTodo: awaitingTeacher,
     collecting: !!(offlineAny && currentSession && currentSession.offlinePhase === 'collect'),
     collectTarget: Math.max(0, total - offlineKeepTail() - Math.max(0, Number((cfg && cfg.siteExternalRead) || 0))),
@@ -1205,6 +1208,9 @@ async function refreshSession() {
 
   const r = await window.api.sessionSummary();
 
+  if (r && r.view && r.view.displayDegraded) {
+    toast('进度显示出现异常，已切到只读保护视图；原卷与历史记录未改动。', true);
+  }
   if (r.session && r.session.config && r.session.config.selectedTaskNo) {
     cfg.selectedTaskNo = String(r.session.config.selectedTaskNo);
   }

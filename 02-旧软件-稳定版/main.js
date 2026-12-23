@@ -4441,7 +4441,8 @@ ipcMain.handle('session-stats', () => {
     // 「逐份看改分」入口上的数字，只回数量不给明细（明细在会话里本来就全有）
     changedReview: v.changedReview,
     changedPending: v.changedPending,
-    pendingJudgement: recs.filter(r => r.recheckState === 'undecided').length,
+    // 和 session-summary 共用同一个口径，别再让轻量刷新把完整的待办数覆盖成旧公式。
+    pendingJudgement: v.pendingJudgement,
     syncPending: recs.filter(r => r.siteSyncPending).length,
     // 判例改过之后还没重判的：界面要提醒老师先重判，别拿着旧判例的结论去同步
     caseStale: recs.filter(r => r.recheckStale).length,
@@ -9110,8 +9111,42 @@ function sessionDataDir() {
   return d;
 }
 
+// 卷库是本软件最贵的资产。原子写保护“写一半”，这里再保留低频滚动快照，
+// 防误操作、坏升级或磁盘异常把唯一一份 JSON 覆盖。只备份可解析且 records 完整的旧版本。
+function backupSessionBeforeSave(s) {
+  try {
+    const file = sessionPath(s.id);
+    if (!fs.existsSync(file)) return;
+    const existing = readJson(file, null);
+    if (!existing || !Array.isArray(existing.records)) return;
+    const dir = path.join(USER_DIR, '_session-backups');
+    fs.mkdirSync(dir, { recursive: true });
+    const prefix = safeName(s.id) + '__';
+    const names = fs.readdirSync(dir).filter(n => n.startsWith(prefix) && n.endsWith('.json')).sort();
+    if (names.length) {
+      const latest = path.join(dir, names[names.length - 1]);
+      const age = Date.now() - Number(fs.statSync(latest).mtimeMs || 0);
+      if (age >= 15 * 60 * 1000) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        fs.copyFileSync(file, path.join(dir, prefix + stamp + '.json'));
+        names.push(prefix + stamp + '.json');
+      }
+    } else {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      fs.copyFileSync(file, path.join(dir, prefix + stamp + '.json'));
+      names.push(prefix + stamp + '.json');
+    }
+    names.sort();
+    while (names.length > 3) {
+      const old = names.shift();
+      try { fs.unlinkSync(path.join(dir, old)); } catch (e) {}
+    }
+  } catch (e) {}
+}
+
 function saveSession(s) {
   s.updatedAt = new Date().toISOString();
+  backupSessionBeforeSave(s);
   storeSessionImages(s);
   writeJson(sessionPath(s.id), sessionForDisk(s));
   writeJson(CURRENT_FILE, { id: s.id });
@@ -9157,7 +9192,10 @@ function sampleItems(pool, n, seed) {
 //   AI 复核过的必须照抽：复核结论同样是 AI 给的，改分只在本地挂着、网站还没回评，
 //   不抽等于让 AI 自己给自己背书。
 function isTeacherScored(r) {
-  return /教师/.test(String((r && r.source) || ''));
+  const source = String((r && r.source) || '');
+  // “待教师批改”是 AI 判不了、还没定分的占位来源，不是老师已经定分。
+  // 曾因宽泛匹配 /教师/ 命中这个前缀，hardTodo 被算成 0，难卷卡片与待判队列打架。
+  return /^教师/.test(source) || source === '老师直接判尾卷';
 }
 // 同类卷归类池的统一口径（老师 2026-12-02：同类卷份数比「已批改」大）：
 // 「未给分」只算真正在网站有分的卷。离线占位卷（offlineState=sent/graded/undecided）
@@ -9276,7 +9314,7 @@ function taskInfoCached() {
   return _taskInfoCache.data;
 }
 
-function buildView(s) {
+function buildViewCore(s) {
   if (!s) return null;
   const gate = s.gate ? {
     type: s.gate.type,
@@ -9397,7 +9435,12 @@ function buildView(s) {
   const boxRedraw = pendingRe.filter(r => r.boxesNeedRedraw && /^教师/.test(String(r.source || ''))).length;
   const recheckSkipZero = preSkip.size;
   // 待判（AI 判不了、等老师定分）/ 待同步（复核改过分还没回评到网站）
-  const pendingJudgement = s.records.filter(r => r.recheckState === 'undecided').length;
+  // 统一“还要老师定夺”的队列：复核判不了，以及离线/尾卷判不了。三类可能有重叠，按卷去重。
+  // 已由老师亲手定分的卷（含教师回评）立即移出，即使它曾经是 hard 或 recheckState=undecided。
+  const pendingJudgementRecs = s.records.filter(r => r && !isTeacherScored(r) && (
+    r.recheckState === 'undecided' || r.offlineState === OFFLINE_UNDECIDED || r.offlineState === 'hard-review'
+  ));
+  const pendingJudgement = pendingJudgementRecs.length;
   // 其中「离线并行批改判不了」的那部分：网站上已经交过 0 分、不会卡住换卷，
   // 所以卷子还没过完时不该抢主按钮、也不该停下批改；等过完卷再一起催老师定分。
   const pendingJudgeBlocking = s.records.filter(r => r.recheckState === 'undecided' && !r.offlineState).length;
@@ -9427,7 +9470,8 @@ function buildView(s) {
   const auditTotal = (s.gate && Array.isArray(s.gate.items)) ? s.gate.items.length : 0;
   const auditResolved = (s.gate && Array.isArray(s.gate.resolved)) ? s.gate.resolved.length : 0;
   const allHard = (s.records || []).filter(r => r && (r.hard || /^教师/.test(String(r.source || '')) || r.recheckState === 'teacher'));
-  const judgeTotal = allHard.length;
+  // 进度 = 已定夺 /（历史已定夺 ∪ 当前待定夺），避免有待办却还显示 5/5 已完成。
+  const judgeTotal = allHard.length + pendingJudgementRecs.filter(r => !allHard.includes(r)).length;
   const judgeResolved = allHard.filter(r => r.recheckState === 'teacher' || /^教师/.test(String(r.source || ''))).length;
   let classifyCovered = 0, classifyTotal = 0;
   try {
@@ -9481,12 +9525,15 @@ function buildView(s) {
   // 旧 done/todo 继续留给动作阈值与兼容逻辑；界面/状态/速度只消费这里的 canonical。
   const canonicalQueued = offlineAny ? (offline.wait + offline.sent) : 0;
   const canonicalAwaitingRescore = offlineAny ? offline.graded : 0;
-  const canonicalAwaitingTeacher = s.archived ? 0 : (offlineAny ? hardTodo : pendingJudgement);
+  // 两类待办都要给老师看：静态难卷还没有分（计入待批改）；复核判不了的可能已有真分，
+  // 但同样需要老师定夺。awaitingTeacher 是统一的可操作总数，unscoredTeacher 仅是前者。
+  const canonicalUnscoredTeacher = s.archived ? 0 : hardTodo;
+  const canonicalAwaitingTeacher = s.archived ? 0 : pendingJudgement;
   const canonicalFinalDone = offlineAny ? localDone : done;
   const canonicalJudged = offlineAny ? Math.max(0, offline.total - offline.wait - offline.sent) : done;
   const canonicalTodo = Math.max(0, total - canonicalFinalDone);
   const canonicalTailPending = offlineAny
-    ? Math.max(0, canonicalTodo - canonicalQueued - canonicalAwaitingRescore - canonicalAwaitingTeacher) : 0;
+    ? Math.max(0, canonicalTodo - canonicalQueued - canonicalAwaitingRescore - canonicalUnscoredTeacher) : 0;
   const canonicalCollecting = !!(offlineAny && s.offlinePhase === 'collect');
   const canonicalKeepRaw = Number((((s.config || {}).offline) || {}).keepTail);
   const canonicalKeepTail = Math.max(0, Math.min(40, Number.isFinite(canonicalKeepRaw) ? Math.floor(canonicalKeepRaw) : 12));
@@ -9513,6 +9560,7 @@ function buildView(s) {
     queued: canonicalQueued,
     awaitingRescore: canonicalAwaitingRescore,
     awaitingTeacher: canonicalAwaitingTeacher,
+    unscoredTeacher: canonicalUnscoredTeacher,
     tailPending: canonicalTailPending,
     hardTodo,
     collecting: canonicalCollecting,
@@ -9592,6 +9640,82 @@ function buildView(s) {
     progress: canonical.progress,
     gate
   };
+}
+
+// 展示层隔离：进度/状态/速度算错时，绝不能让 session-summary、历史列表甚至整个工作台一起失败。
+// 优先返回本进程上一次成功算出的视图；进程刚启动尚无缓存时，用原始 records 给出只读的降级视图。
+// 数据文件在这里完全不写，只记录一次显示错误供导出诊断排查。
+const _safeViewCache = new Map();
+let _lastViewIncidentAt = 0;
+function logViewIncident(s, error) {
+  const now = Date.now();
+  if (now - _lastViewIncidentAt < 5000) return;
+  _lastViewIncidentAt = now;
+  try {
+    fs.appendFileSync(path.join(USER_DIR, 'display-errors.log'), JSON.stringify({
+      at: new Date().toISOString(), sessionId: String((s && s.id) || ''),
+      message: String((error && error.message) || error), stack: String((error && error.stack) || '').slice(0, 3000)
+    }) + '\n', 'utf-8');
+  } catch (e) {}
+}
+function emergencyView(s, error) {
+  const recs = Array.isArray(s && s.records) ? s.records : [];
+  const total = Math.max(0, Number(s && s.config && s.config.totalPapers) || recs.length);
+  const localDone = recs.filter(r => r && (r.offlineState ? r.offlineState === OFFLINE_RESCORED : r.score != null)).length;
+  const queued = recs.filter(r => r && (r.offlineState === 'wait' || r.offlineState === 'sent')).length;
+  const awaitingRescore = recs.filter(r => r && r.offlineState === 'graded').length;
+  const awaitingTeacher = recs.filter(r => r && !isTeacherScored(r) && (
+    r.recheckState === 'undecided' || r.offlineState === 'hard-review' || r.offlineState === OFFLINE_UNDECIDED
+  )).length;
+  const unscoredTeacher = recs.filter(r => r && ((r.offlineState === 'hard-review' || r.offlineState === OFFLINE_UNDECIDED)
+    || (r.hard && r.score == null)) && !isTeacherScored(r)).length;
+  const todo = Math.max(0, total - localDone);
+  const offlineAny = recs.some(r => r && r.offlineState);
+  const progress = total > 0 ? Math.min(1, localDone / total) : 0;
+  const message = String((error && error.message) || error || '显示计算失败');
+  const canonical = {
+    total, passed: recs.length, judged: Math.max(0, recs.length - queued), finalDone: localDone, todo,
+    queued, awaitingRescore, awaitingTeacher, unscoredTeacher,
+    tailPending: offlineAny ? Math.max(0, todo - queued - awaitingRescore - unscoredTeacher) : 0,
+    hardTodo: unscoredTeacher, collecting: false, collectTarget: total, classifyCovered: 0, classifyTotal: 0,
+    speedDone: localDone, progress, statusLabel: '显示降级 · 数据未改动', degraded: true
+  };
+  return {
+    phase: s.phase, testMode: IS_TEST_MODE, archived: !!s.archived, archivedAt: s.archivedAt || null,
+    phaseLabel: s.archived ? '已归档' : (s.phase || ''), total, done: s.archived ? localDone : localDone,
+    passed: recs.length, todo, hard: unscoredTeacher, hardTodo: unscoredTeacher, localDone, siteDone: 0,
+    offlinePassedOnly: false, avgScore: null, pausePhase: '', tailSince: '', feedbackPending: 0, recheckTodo: 0,
+    secondRecheck: false, boxRedraw: 0, recheckSkipZero: 0,
+    pendingJudgement: s.archived ? 0 : awaitingTeacher, syncPending: 0, pendingJudgeBlocking: 0,
+    changedReview: 0, changedPending: 0, pendingAudit: 0, auditSampled: 0, auditPool: [],
+    ungradedCount: recs.filter(r => r && r.no && !isTeacherScored(r)).length,
+    classifyGroups: 0, classifyCovered: 0, classifyTotal: 0, classifyKnown: false,
+    auditResolved: 0, auditTotal: 0, judgeResolved: 0, judgeTotal: 0,
+    offline: { enabled: offlineAny, wait: queued, sent: recs.filter(r => r && r.offlineState === 'sent').length,
+      graded: awaitingRescore, undecided: recs.filter(r => r && r.offlineState === OFFLINE_UNDECIDED).length,
+      hardReview: recs.filter(r => r && r.offlineState === 'hard-review').length,
+      rescored: recs.filter(r => r && r.offlineState === OFFLINE_RESCORED).length,
+      other: 0, total: recs.filter(r => r && r.offlineState).length, waitingRescore: awaitingRescore,
+      batchSize: 0, lanes: 0 },
+    canonical, pending: 0, progress, gate: null, displayDegraded: true, displayError: message
+  };
+}
+function buildView(s) {
+  if (!s) return null;
+  try {
+    const view = buildViewCore(s);
+    if (view && s.id) {
+      _safeViewCache.set(String(s.id), view);
+      while (_safeViewCache.size > 8) _safeViewCache.delete(_safeViewCache.keys().next().value);
+    }
+    return view;
+  } catch (error) {
+    logViewIncident(s, error);
+    const cached = s.id && _safeViewCache.get(String(s.id));
+    const message = String((error && error.message) || error || '显示计算失败');
+    if (cached) return { ...cached, displayDegraded: true, displayError: message };
+    return emergencyView(s, error);
+  }
 }
 
 // 新建改卷任务：清掉上次的科目/网址/份数/题目/材料，只保留长期设置
