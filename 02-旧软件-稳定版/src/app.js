@@ -8720,6 +8720,72 @@ async function waitScoreSubmitAccepted(rec, beforeStatus, timeoutMs) {
   };
 }
 
+// 收集期网站偶发停在“数据获取中，请稍后”，但零分其实已被后端收下（只是当前页计数/图片没刷新）。
+// 此时不能干等超时后把 running 置 false；也不能盲目再交一次0分，否则可能把0分打到下一份。
+// 先像人工一样退回任务列表→重新进入当前题，重读真实已阅量/当前卷身份；只有确认仍是同一卷
+// 且已阅量未增加时，才允许再补交一次并重新取证。
+async function recoverHungCollectSubmit(rec, beforeStatus) {
+  if (!collectFirstOn()) return { ok: false, error: '非收集期不走零分补交恢复' };
+  const beforeRead = Number(beforeStatus && beforeStatus.readCount);
+  const url = String((cfg && cfg.siteUrl) || (currentSession && currentSession.config && currentSession.config.siteUrl) || '').trim();
+  toast('网站换卷加载卡住，正在重新进入任务核对是否已收分…', false, 5000);
+  try {
+    // 优先点站内“返回任务列表”，这是真站能正常刷新已阅计数的路径；只做导航，不碰分数。
+    const clicked = await siteEvalSafe(`(() => {
+      const text = e => String((e && (e.innerText || e.textContent)) || '').replace(/\\s+/g, ' ').trim();
+      const el = Array.from(document.querySelectorAll('a,button,span,div'))
+        .filter(e => text(e) === '返回任务列表').sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length)[0];
+      if (!el) return false;
+      const clickable = el.closest('a,button') || el;
+      clickable.click();
+      return true;
+    })()`);
+    let st = null;
+    for (let i = 0; i < 24; i++) {
+      await sleep(500);
+      try { st = await window.api.siteReadStatus(); } catch (e) { st = null; }
+      if (st && st.ok && (st.taskList || st.allDone || (Number(st.readCount) > beforeRead && st.hasPaper))) break;
+    }
+    if (st && st.ok && st.taskList) {
+      let reopened = null;
+      try { reopened = await siteClickTaskForCurrent(); } catch (e) {}
+      await sleep(1200);
+      if (!reopened || !reopened.ok) {
+        // 回退到整套受控窗口恢复（重载入口、自动登录、接管任务）；force不会清登录 Cookie。
+        if (url) { try { await ensureSiteOpen(true); } catch (e) {} }
+        await sleep(1200);
+      }
+    } else if ((!st || !st.ok || (!st.hasPaper && !st.taskList)) && url) {
+      try { await ensureSiteOpen(true); } catch (e) {}
+      await sleep(1200);
+    }
+    try { st = await window.api.siteReadStatus(); } catch (e) { st = null; }
+    if (!st || !st.ok) return { ok: false, error: '重新进入任务后读不到网站状态' };
+    const afterRead = Number(st.readCount);
+    if (Number.isFinite(beforeRead) && Number.isFinite(afterRead) && afterRead > beforeRead) {
+      return { ok: true, by: 'reopened-readCount', status: st };
+    }
+    if (st.allDone) return { ok: true, by: 'reopened-allDone', status: st };
+    if (st.hasPaper || st.hasEditor) {
+      let cur = null;
+      try { cur = await window.api.siteReadPaper(); } catch (e) {}
+      if (cur && cur.ok && !tailSiteMatchesRecord(rec, cur)) {
+        return { ok: true, by: 'reopened-new-paper', current: cur, status: st };
+      }
+      // 已安全重进，真实计数没涨且台面仍是同一份未收分的卷：同一份补交零分，等待回执。
+      const againBefore = await readSiteStatusForSubmitProof();
+      const submit = await window.api.siteSubmitScore(0);
+      if (!submit || !submit.ok) return { ok: false, error: '补交零分失败：' + ((submit && submit.error) || '未知错误') };
+      const again = await waitScoreSubmitAccepted(rec, againBefore, 20000);
+      if (again.ok) return again;
+      return { ok: false, error: '重新进入并补交后仍未确认网站收分：' + (again.error || '') };
+    }
+    return { ok: false, error: '重新进入后网站仍未回到可核对状态', status: st };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
+
 // ---------- 离线并行批改（先过卷、几路子代理并行判、凑批回评补真分） ----------
 // 为什么这么干：网站换一份卷只要 3~4 秒，模型判一份中位 34 秒 —— 慢在判分，不在网站。
 // 所以先「过卷」把网站喂饱（暂交 0 分立刻换下一份），判分交给几路子代理拿本地原图并行判，
@@ -9996,7 +10062,11 @@ async function offlineStep(paper) {
     const before = await readSiteStatusForSubmitProof();
     const submit = await window.api.siteSubmitScore(0);
     if (!submit.ok) throw new Error('暂交 0 分失败：' + submit.error);
-    const proof = await waitScoreSubmitAccepted(rec.record, before, 12000);
+    let proof = await waitScoreSubmitAccepted(rec.record, before, 12000);
+    if (!proof.ok && collectOnly) {
+      // 真站偶发“数据获取中”卡住：实际已收分但当前页不更新。自动重进任务复核，避免停在4/78。
+      proof = await recoverHungCollectSubmit(rec.record, before);
+    }
     if (!proof.ok) {
       try { if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no: recNo, state: 'failed' }); } catch (e) {}
       toast(proof.error, true);
