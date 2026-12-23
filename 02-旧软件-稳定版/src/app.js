@@ -7376,6 +7376,14 @@ async function continueExamNextQuestion(targetNo) {
       return;
     }
     stopWaitingLogin();
+    // 批完题后网站常保留「阅卷记录」浮层：底层仍是已登录阅卷页，但浮层会让 ready=false。
+    // 换题前先正常关闭它，不能把“已登录、只是浮层未关”误报成无法连接阅卷页。
+    if (st.reviewOpen) {
+      try { await window.api.siteEval(adapter.code('reviewClose')); } catch (e) {}
+      await sleep(350);
+      st = await window.api.siteReadStatus().catch(() => null);
+      if (!st || !st.ok) { toast('读取智学网状态失败，请稍后重试', true); return; }
+    }
     // 登录后可能先在智学网首页：由适配器点「考试阅卷」进入任务列表。
     if (!st.taskList && !st.ready) {
       try { await window.api.siteEval(adapter.code('goTaskList')); } catch (e) {}
@@ -7534,13 +7542,20 @@ async function chooseQuestionToSwitch() {
   if (examAdvanceBusy) { toast('正在切换题目，请稍候…', false, 5000); return; }
   if (!currentSession || !currentView || currentView.archived) { toast('当前没有可切换的阅卷任务', true, 5000); return; }
   try {
+    const adapter = currentSiteAdapter();
     let st = await window.api.siteReadStatus().catch(() => null);
     if (!st || !st.ok || st.loginPage) {
       toast('请先在智学网窗口登录并打开阅卷页，再点「切换题目」', true, 8000);
       return;
     }
+    // 阅卷记录浮层不是未登录，也不代表阅卷页不可用：先正常关闭浮层再读题号列表。
+    if (st.reviewOpen && adapter) {
+      try { await window.api.siteEval(adapter.code('reviewClose')); } catch (e) {}
+      await sleep(350);
+      st = await window.api.siteReadStatus().catch(() => null);
+      if (!st || !st.ok || st.loginPage) { toast('无法读取阅卷页状态，请稍后重试', true, 8000); return; }
+    }
     if (!st.taskList && !st.ready) {
-      const adapter = currentSiteAdapter();
       if (adapter) { try { await window.api.siteEval(adapter.code('goTaskList')); } catch (e) {} await sleep(1800); st = await window.api.siteReadStatus().catch(() => null); }
     }
     if (st && st.ok && !st.loginPage && st.taskList && !st.ready) {
