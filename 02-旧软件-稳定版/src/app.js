@@ -9316,6 +9316,12 @@ async function offlineRescoreBatchImpl(limit) {
   const items = plan.items.slice(0, cap);
   st.total = items.length;
   if (!items.length) return st;
+  // 本批开始时主进程已经确认写回的份数（固定基线）。批内 syncLiveStats 每 1.5 秒会把
+  // currentView.offline.rescored 更新为最新值，它已经包含本批刚成功的份数；
+  // 若再拿 currentView 的值 + st.done，同一份会被加两遍，界面上就会“已写 26/20 份”。
+  // 进度只允许取「基线 + 本批增量」或主进程最新真实值，两者取大，永不把同一份累加两次。
+  const baseRescored = Math.max(0, Number((plan.counts && plan.counts.rescored) || 0));
+  const maxRescored = baseRescored + st.total;
   const opened = await ensureSiteOpen();
   if (!opened.ok) { st.stopped = opened.error || '阅卷窗口打不开'; return st; }
   let reviewReadRows = 0;
@@ -9391,7 +9397,8 @@ async function offlineRescoreBatchImpl(limit) {
     // 老师 2026-12-23：只在本批录入完成后再核对/刷新一次，不在中途每 4 份统计或重绘。
     // 回评时受控窗口与主线程都留给网站；中间只轻量写进度文本，不抢 UI/站点。
     try {
-      const p = Number(((currentView || {}).offline || {}).rescored || 0) + st.done;
+      const liveRescored = Math.max(0, Number(((currentView || {}).offline || {}).rescored || 0));
+      const p = Math.min(maxRescored, Math.max(liveRescored, baseRescored + st.done));
       const txt = $('progressTxt');
       if (txt) txt.textContent = `正在回写真分 ${p} 份 · 本批已写 ${st.done}/${st.total}`;
     } catch (e) {}
@@ -10651,13 +10658,15 @@ async function runGradingLoop(opts = {}) {
       while (!paper || !(paper.ok && paper.no && paper.url)) {
         try { paper = await window.api.siteReadPaper(); } catch (e) { paper = null; }
         if (paper && paper.ok && paper.no && paper.url) { siteAllDone = false; break; }
-        // 每 30 秒补一次静默和点任务，让慢跳转/会话重建后仍能进入阅卷页
-        if (waited > 0 && waited % 30 === 0) {
+        // 进第 4 步后先立即点「阅卷」进答题卡；之后每 5 秒补一次（慢跳转/会话重建后仍能进）。
+        // 原来要 waited=30 才第一次点，老师点完第 4 步后白等约 30 秒才看到卷子，像卡住。
+        // siteReadPaper 在任务列表页会很快返回失败，所以 waited=0 可直接尝试。
+        if (waited % 5 === 0) {
           try { await window.api.siteSetSilent(true); } catch (e) {}
           try { await window.api.siteHideWindow(); } catch (e) {}
           try { await siteClickTaskForCurrent(); } catch (e) {}
           // 掉了/回到登录页：别再空转，停下来让老师重新连
-          if (waited >= 120) {
+          if (waited >= 120 && waited % 30 === 0) {
             const st = await siteStatusLite();
             if (st && (st.loginPage || st.ok === false)) { bounced = '阅卷网站掉回登录页了'; break; }
           }
