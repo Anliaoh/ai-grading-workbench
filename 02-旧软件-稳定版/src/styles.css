@@ -984,3 +984,28 @@ body { display:flex; flex-direction:column; height:100vh; overflow:hidden; }
 .site-float svg { width:18px; height:18px; flex:none; }
 .site-float[hidden] { display:none; }
 @media print { .site-float { display:none !important; } }
+
+/* ===== 内嵌阅卷网站：工作台提示栏 + 原生 WebContentsView =====
+   提示栏必须严格 88px 高，与 main.js 的 GRADING_EMBED_BAR_HEIGHT=88 对齐；
+   网站视图从 y=88 开始铺满其余区域。shell 盖住工作台但低于 toast(400)。 */
+.site-embed-shell { position:fixed; inset:0; z-index:300; display:flex; flex-direction:column; background:#fff; }
+.site-embed-shell[hidden] { display:none !important; }
+.site-embed-bar { height:88px; min-height:88px; max-height:88px; flex:0 0 88px; box-sizing:border-box; display:flex; align-items:center; gap:14px; padding:0 24px; background:linear-gradient(180deg,#f7fbff 0%,#ffffff 100%); border-bottom:1px solid #d3e2f3; box-shadow:0 2px 10px rgba(24,95,165,.08); position:relative; z-index:2; }
+.site-embed-mark { width:42px; height:42px; flex:none; border-radius:12px; background:linear-gradient(145deg,#2473bd,#185fa5); color:#fff; display:flex; align-items:center; justify-content:center; box-shadow:0 4px 10px rgba(24,95,165,.22); }
+.site-embed-mark svg { width:23px; height:23px; }
+.site-embed-copy { flex:1 1 auto; min-width:0; display:flex; flex-direction:column; gap:3px; }
+.site-embed-title { font-size:17px; font-weight:700; color:#123a61; line-height:1.3; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.site-embed-sub { font-size:12.5px; color:#52667b; line-height:1.45; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.site-embed-badge { flex:none; padding:5px 12px; border-radius:999px; border:1px solid #bcd8f3; background:#eaf4ff; color:#17548f; font-size:12px; font-weight:600; letter-spacing:.02em; white-space:nowrap; }
+.site-embed-badge:empty { display:none; }
+.site-embed-hide { flex:none; display:inline-flex; align-items:center; justify-content:center; gap:6px; padding:9px 16px; border-radius:8px; border:1px solid #b4d0ec; background:#fff; color:#174e83; font-size:13px; font-weight:600; cursor:pointer; transition:background .15s ease,border-color .15s ease; white-space:nowrap; }
+.site-embed-hide:hover { background:#eaf4ff; border-color:#83b5e6; }
+.site-embed-hide:active { background:#dfeefd; }
+.site-embed-hide:focus-visible { outline:3px solid #93c5fd; outline-offset:2px; }
+.site-embed-body { flex:1 1 auto; min-height:0; display:flex; align-items:center; justify-content:center; color:#8296aa; font-size:13px; background:linear-gradient(180deg,#f4f8fd 0%,#f9fbfe 100%); }
+@media (max-width:820px) {
+  .site-embed-bar { gap:10px; padding:0 14px; }
+  .site-embed-sub { display:none; }
+  .site-embed-badge { display:none; }
+}
+@media print { .site-embed-shell { display:none !important; } }

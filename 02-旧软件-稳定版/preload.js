@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('api', {
   onSiteReady: (cb) => { ipcRenderer.on('site-ready-for-takeover', () => cb()); },
+  onSiteEmbedState: (cb) => { ipcRenderer.on('site-embed-state', (e, p) => cb(p)); },
   onWbStartRequested: (cb) => { ipcRenderer.on('wb-start-requested', () => cb()); },
   startFlagState: () => ipcRenderer.invoke('start-flag-state'),
   onFeedbackRecheckReady: (cb) => { ipcRenderer.on('feedback-recheck-ready', (e, p) => cb(p)); },
@@ -143,7 +144,8 @@ contextBridge.exposeInMainWorld('api', {
   siteCaptureCredentials: () => ipcRenderer.invoke('site-capture-credentials'),
   siteHideWindow: (p) => ipcRenderer.invoke('site-hide-window', p),
   siteShowWindow: (p) => ipcRenderer.invoke('site-show-window', p),
-  // 短暂露一下受控窗口（不抢焦点、几秒自动收回），换卷卡顿时用，不会破坏静默
+  siteEmbedShow: (p) => ipcRenderer.invoke('site-embed-show', p),
+  // 兼容旧调用：新版不再自动显示窗口，直接返回 skipped（网站页仍可正常读取）
   sitePeek: (p) => ipcRenderer.invoke('site-peek', p),
   confirmGradingInfo: (payload) => ipcRenderer.invoke('confirm-grading-info', payload),
   listSites: () => ipcRenderer.invoke('sites-list'),

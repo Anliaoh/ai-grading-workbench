@@ -743,7 +743,7 @@ async function finishWizard() {
   currentView = r.view;
   renderSession();
   switchView('dashboard');
-  toast('任务已创建，请在受控窗口确认已登录');
+  toast('任务已创建，请在内嵌的阅卷网站确认已登录');
   if (cfg.aiMode === 'wbproxy') {
     const w = await window.api.wakeWorkbuddy();
     if (w && w.copied) {
@@ -892,7 +892,7 @@ async function readSiteAssignment(reuseOpenWindow = false) {
     try {
       const st = await window.api.siteReadStatus();
       if (SiteStage.inTaskList(st)) {
-        if ($('siteReadState')) $('siteReadState').textContent = '请先在网站窗口点「阅卷」进入答题卡，再读取题目';
+        if ($('siteReadState')) $('siteReadState').textContent = '请先在软件显示的网站里点「阅卷」进入答题卡，再读取题目';
         return;
       }
     } catch (e) {}
@@ -912,7 +912,7 @@ async function readSiteAssignment(reuseOpenWindow = false) {
   }
   if (!found) {
     $('siteReadState').textContent = '未读取到题目和份数';
-    toast('请确认受控窗口已登录并显示阅卷任务页', true);
+    toast('请确认网站已登录并显示阅卷任务页（操作时网站会显示在工作台内）', true);
     return;
   }
   // F168（2026-12-08 22:55，老师真站复现「和真实情况完全不符」）：
@@ -2784,7 +2784,18 @@ async function ensureSiteOpen(force) {
     try { st2 = await window.api.siteReadStatus(); } catch (e) { st2 = null; }
     if (st2 && !SiteStage.isAllDone(st2) && SiteStage.is(st2, 'login')) {
       const msg = (af && af.ok === false && af.error) ? af.error : '自动登录未成功';
-      toast('登录未完成：' + msg + '。请在阅卷窗口登录一次（登录后会自动记住）', true);
+      let shown = null;
+      try {
+        shown = await siteEmbedShowInFlow({
+          reason: 'login',
+          title: '请重新登录阅卷网站',
+          subtitle: '自动登录没有成功' + (msg ? '：' + msg : '') + '。请在这个页面完成登录；登录后软件会继续自动接管。',
+          badge: '等待登录'
+        });
+      } catch (e) {}
+      toast('登录未完成：' + msg + '。' + (shown && shown.ok
+        ? '请在软件内嵌页面登录一次（登录后会自动记住）'
+        : '请点右下角「查看网站」登录一次（登录后会自动记住）'), true);
       return { ok: false, needLogin: true, error: msg };
     }
     wsLoggedIn = true;
@@ -2840,7 +2851,7 @@ async function locatePaperForCheck(no, rec) {
   }
   if (!ready(cur)) {
     const shown = cur && cur.no ? cur.no : '未识别';
-    return { ok: false, error: `网页当前答题卡是 ${shown}，不是 ${want}，已停止提交。请在受控窗口手动切到 ${want} 后重试` };
+    return { ok: false, error: `网页当前答题卡是 ${shown}，不是 ${want}，已停止提交。请先在软件显示的网站里手动切到 ${want} 后重试` };
   }
   if (cur.url && rec && rec.paperUrl && !paperUrlMatches(rec, cur)) {
     return { ok: false, error: '网页原图与记录的原卷不一致，已停止提交' };
@@ -7339,7 +7350,7 @@ async function continueExamNextQuestion(targetNo) {
     if (SiteStage.needsLogin(st)) {
       try { await openSiteForTeacherView(); } catch (e) {}
       try { await window.api.siteAutofillLogin(); } catch (e) {}
-      toast(manual ? `请先在智学网网站窗口完成验证并登录；登录后软件会自动接着切换到第 ${manualNo} 题` : '请先在智学网网站窗口完成验证并登录；登录后软件会自动接着切到下一题', false, 10000);
+      toast(manual ? `请先在智学网页面完成验证并登录；登录后软件会自动接着切换到第 ${manualNo} 题` : '请先在智学网页面完成验证并登录；登录后软件会自动接着切到下一题', false, 10000);
       stopWaitingLogin();
       examResumeTimer = setInterval(async () => {
         const s = await window.api.siteReadStatus().catch(() => null);
@@ -8934,11 +8945,10 @@ async function waitNextPaper(oldNo) {
   for (let i = 0; i < 3; i++) {
     last = await window.api.siteWaitNext(oldNo, 20000);
     if (last && last.ok) { noteSwap(Date.now() - swapT0); return last; }
-    // 等待失败（不管是主进程兜底抢答，还是网站根本没换卷）：先把受控窗口叫回来再试一次。
-    // 隐藏窗口下网页的 DOM 度量（rect/opacity）全是 0，零分确认之类的按钮会判不出可见、
-    // 点不掉，于是 0 分没提交、网站也不换卷 —— 一次 show 就能把这一整类问题绕过去。
-    // 但只「瞄一眼」：以前是 siteShowWindow + siteSetSilent(false)，而那份非静默永不恢复，
-    // 之后每次换卷慢一点网站就自己弹到老师脸上（老师 2026-11-30 明确要求完全静默）。
+    // 等待失败（不管是主进程兜底抢答，还是网站根本没换卷）：通知主进程「瞄一眼」再试一次。
+    // 现在阅卷网站是挂在工作台里的内嵌/隐藏视图（不再切独立窗口），不再用
+    // siteShowWindow + siteSetSilent(false) 把窗口弹到老师脸上；主进程的 site-peek
+    // 只返回状态、不闪现页面（隐藏视图本身仍有布局，网页元素度量有效）。
     if (last && !last.ok) {
       // 老师 2026-12-03 16:32：批改全部完成后网站已经停在回评页，换卷不会再来，
       // 这时再 site-peek 把网站弹到老师脸上纯属打扰（截图反馈）。收尾阶段一律不 peek。
@@ -8946,9 +8956,6 @@ async function waitNextPaper(oldNo) {
       if (!finished) {
         if (window.api.sitePeek) {
           try { await window.api.sitePeek({ ms: 3000 }); } catch (e) {}
-        } else {
-          try { await window.api.siteShowWindow(); } catch (e) {}
-          try { await window.api.siteSetSilent(false); } catch (e) {}
         }
       }
     }
@@ -11069,6 +11076,44 @@ let siteConfirmCanceled = false;
 let wsNextTimer = null;
 let siteHistory = [];
 
+// ---------- 内嵌阅卷网站显示状态 ----------
+// 主进程是显示状态的唯一权威：内嵌/悬浮/隐藏任何变化都会推 site-embed-state。
+// 收起（点提示栏「收起网站」或关悬浮查看窗）只隐藏显示，webContents 不销毁，登录/批改继续。
+let siteDisplayMode = 'hidden';
+let siteEmbedDismissed = false;
+
+function applySiteEmbedState(p) {
+  const mode = String((p && p.mode) || 'hidden');
+  siteDisplayMode = mode;
+  const shell = $('siteEmbedShell');
+  if (!shell) return;
+  const visible = !!(p && (p.visible || mode === 'embed'));
+  if (!visible) { shell.hidden = true; return; }
+  if ($('siteEmbedTitle')) $('siteEmbedTitle').textContent = String((p && p.title) || '阅卷网站');
+  if ($('siteEmbedSub')) $('siteEmbedSub').textContent = String((p && p.subtitle) || '请在此页面完成操作；软件会在后台继续运行。');
+  if ($('siteEmbedBadge')) $('siteEmbedBadge').textContent = String((p && p.badge) || '');
+  shell.hidden = false;
+}
+
+// 自动流程（登录/验证码/任务列表等待）只有在老师没有主动收起时才展示内嵌页面；
+// 老师正在看的悬浮查看窗也绝不抢回内嵌。
+async function siteEmbedShowInFlow(opts) {
+  if (siteEmbedDismissed || siteDisplayMode === 'float') return null;
+  if (!window.api || typeof window.api.siteEmbedShow !== 'function') return null;
+  try {
+    const st = await window.api.siteEmbedShow(opts || {});
+    if (st && st.ok) applySiteEmbedState(st);
+    return st || null;
+  } catch (e) { return null; }
+}
+
+// 老师主动点「收起网站」：只收起显示，后台站点操作继续；本轮自动流程不再重新弹出。
+async function siteEmbedHideByTeacher() {
+  siteEmbedDismissed = true;
+  try { if (window.api && window.api.siteHideWindow) await window.api.siteHideWindow({ manual: true }); } catch (e) {}
+  applySiteEmbedState({ visible: false, mode: 'hidden' });
+}
+
 const DEFAULT_SITE_SUGGESTION = 'https://www.sipd.cn/';
 
 async function loadSiteHistory() {
@@ -11624,6 +11669,8 @@ async function workspaceOpenSite(mode = 'continue') {
 async function workspaceOpenSiteCore(mode = 'continue') {
   const newTask = mode === 'new';
   const openAttempt = ++wsOpenAttempt;
+  // 新一轮主动连接/改卷：允许按登录、验证、任务列表等阶段在内嵌页面提示老师。
+  siteEmbedDismissed = false;
   wsLoginWatcher++; // 立即停旧登录轮询与填表/保存密码循环，避免它们在换账号期间回写。
   wsAuthEpoch = null;
   wsLoginReachedTaskList = false;
@@ -11694,9 +11741,9 @@ async function workspaceOpenSiteCore(mode = 'continue') {
   if (openAttempt !== wsOpenAttempt) return;
   try { await window.api.siteHideWindow(); } catch (e) {}
   if ($('wsLoginHint')) $('wsLoginHint').textContent = newTask
-    ? `正在后台登录到任务列表，完成后会显示网站让你点「${startWord}」`
+    ? `正在后台登录到任务列表；需要操作时会在软件内显示阅卷网站，完成后请你点「${startWord}」`
     : '正在后台自动登录并读取，不用操作网站';
-  toast(newTask ? '正在后台登录到阅卷网站任务列表，不会先弹窗口' : '正在后台连接并接管阅卷网站，不会弹出窗口');
+  toast(newTask ? '正在后台登录到阅卷网站任务列表，需要你操作时会在软件内显示网站' : '正在后台连接并接管阅卷网站，需要时会在软件内显示网站');
   const hasCred = await window.api.loadCredential(cfg.siteUrl);
   if (openAttempt !== wsOpenAttempt) return;
   if (!hasCred.ok) {
@@ -11704,11 +11751,18 @@ async function workspaceOpenSiteCore(mode = 'continue') {
     // 存坏了（比如被网站登录脚本写成 "false"）要明说是密码无效，别说成"没保存过"
     const bad = hasCred.error && /密码无效|密码为空|占位值|加密串/.test(hasCred.error);
     if (newTask) {
-      try { await window.api.siteShowWindow({ manual: true }); } catch (e) {}
+      try {
+        await siteEmbedShowInFlow({
+          reason: 'login',
+          title: bad ? '请重新登录阅卷网站' : '请登录阅卷网站',
+          subtitle: bad ? '本机保存的登录信息已不可用。请在这个页面重新输入账号和密码，并完成登录。' : '请在这个页面输入账号和密码完成登录；登录后软件会自动进入阅卷任务列表。',
+          badge: '等待登录'
+        });
+      } catch (e) {}
       if (openAttempt !== wsOpenAttempt) return;
     }
-    toast(bad ? (hasCred.error + '，请重新输入密码') : newTask ? '已打开全新的登录页面，请在网站窗口登录' : '未找到本机保存的账号密码，请先保存凭据后再连接', true);
-    if ($('wsLoginHint')) $('wsLoginHint').textContent = bad ? '本机保存的密码无效，请重新输入密码' : newTask ? '这是全新登录页面，请输入账号和密码（或先返回保存凭据）' : '未找到本机账号，请先保存凭据后重试';
+    toast(bad ? (hasCred.error + '，请重新输入密码') : newTask ? '请在内嵌页面完成登录（也可点右下角「查看网站」）' : '未找到本机保存的账号密码，请先保存凭据后再连接', true);
+    if ($('wsLoginHint')) $('wsLoginHint').textContent = bad ? '本机保存的密码无效，请重新输入密码' : newTask ? '请在上方内嵌页面输入账号和密码；收起页面不影响登录，可随时再查看' : '未找到本机账号，请先保存凭据后重试';
     if (!newTask) wsSetCredHint('未找到可用的本机凭据，请在第 1 步保存账号和密码后重试');
     watchSiteLogin();
     return;
@@ -11724,10 +11778,17 @@ async function workspaceOpenSiteCore(mode = 'continue') {
           const a = await window.api.siteAutofillLogin();
           if (openAttempt !== wsOpenAttempt) return;
           if (a && a.ok && a.phase === 'teacher-verify') {
-            try { await window.api.siteShowWindow({ manual: true }); } catch (e) {}
+            try {
+              await siteEmbedShowInFlow({
+                reason: 'verify',
+                title: '请完成验证后点击「阅卷」',
+                subtitle: '账号和密码已自动填好。请在这个页面完成滑块或验证码验证，进入任务列表后点击「阅卷」。',
+                badge: '等待完成验证'
+              });
+            } catch (e) {}
             if (openAttempt !== wsOpenAttempt) return;
-            if ($('wsLoginHint')) $('wsLoginHint').textContent = '已填好账号密码，请在网站窗口完成验证后继续';
-            toast('请在网站窗口完成验证码');
+            if ($('wsLoginHint')) $('wsLoginHint').textContent = '已填好账号密码，请在阅卷网站（内嵌页面或右下角查看）完成验证后继续';
+            toast('请在阅卷网站页面完成验证码');
             return;
           }
           const st = await siteStatusLite();
@@ -11960,7 +12021,7 @@ async function finishWorkspaceLogin(r, auto) {
     siteAwaitTeacherStart = false;
     siteRecovering = false;
     if (takeoverConfirmed) {
-      // 网站是独立窗口，接管完成后把网站窗口收起；老师主动查看时仍由老师自己关闭。
+      // 接管完成后把内嵌网站收起显示；网页不销毁，老师可用右下角「查看网站」随时再看。
       try { await window.api.siteHideWindow(); } catch (e) {}
       siteConfirmCanceled = false;
       siteAutoTakeoverDone = true;
@@ -11979,18 +12040,18 @@ async function finishWorkspaceLogin(r, auto) {
       toast('已确认阅卷信息并接管网站，请在第二步核对后点「信息无误」');
       return;
     }
-    // 老师点了「信息有误」：网站窗口先留着供对照，可关闭窗口或切回工作台第 2 步修改。
+    // 老师点了「信息有误」：内嵌网站先留着供对照，可点提示栏「收起网站」或切回工作台第 2 步修改。
     siteConfirmCanceled = true;
     wsLoggedIn = true;
     wsInfoConfirmed = false;
     try { switchView('workspace'); } catch (e) {}
     showWorkspaceStep(2);
-    toast('信息有误：网站窗口保持打开，可关闭窗口或切回工作台在第 2 步修改', true);
+    toast('信息有误：已保留内嵌网站供对照，可点「收起网站」或切回工作台在第 2 步修改', true);
     return;
   }
   // 其他 siteRecovering（受控窗口自动恢复等）仍不弹确认框，避免后台恢复被模态框卡住。
   if (siteRecovering) {
-    // 网站是独立窗口，接管完成后把网站窗口收起。
+    // 接管完成后收起内嵌视图（只隐藏，不销毁网页）。
     try { await window.api.siteHideWindow(); } catch (e) {}
     siteAutoTakeoverDone = true;
     siteAwaitTeacherStart = false;
@@ -12021,8 +12082,8 @@ async function finishWorkspaceLogin(r, auto) {
     try { await window.api.siteHideWindow(); } catch (e) {}
     toast(auto ? '已接管阅卷网站，进入第 2 步' : '已连接阅卷网站，进入第 2 步');
   } else {
-    // 老师认为信息有误：网站窗口保持打开，方便对照修改；第 2 步可直接改题号/份数
-    toast('信息有误：网站窗口保持打开，请在第 2 步修改题目和份数', true);
+  // 老师认为信息有误：内嵌网站先保持显示，方便对照修改；第 2 步可直接改题号/份数
+    toast('信息有误：已保留内嵌网站供对照，请在第 2 步修改题目和份数', true);
   }
   showWorkspaceStep(2);
 }
@@ -12129,7 +12190,7 @@ async function watchSiteLogin() {
       if (r && r.ok && r.ready) { await finishWorkspaceLogin(r, true); return; }
       if (r && r.ok && r.loginPage && $('wsLoginHint')) {
         $('wsLoginHint').textContent = currentSiteAdapter()
-          ? '已填好账号密码，请在网站窗口完成验证后继续'
+          ? '已填好账号密码，请在阅卷网站（内嵌页面或右下角查看）完成验证后继续'
           : '正在登录页自动填入账号密码…';
       }
       // 智学网登录后会先到教师首页；由站点适配器进入「考试阅卷」任务列表，后续再按现有流程接管。
@@ -12155,10 +12216,23 @@ async function watchSiteLogin() {
           renderWorkspace();
           try { await window.api.siteSetSilent(false); } catch (e) {}
           if (openAttempt !== wsOpenAttempt || token !== wsLoginWatcher) return;
-          try { await window.api.siteShowWindow(); } catch (e) {}
+          let shown = null;
+          try {
+            shown = await siteEmbedShowInFlow({
+              reason: 'tasklist',
+              title: '已到任务列表，请点击「阅卷」',
+              subtitle: `请在这个页面点击「${taskStartWord}」（或「开始阅卷」）。软件会先请你核对题目和份数；确认后自动收起网站。`,
+              badge: '等待老师点击'
+            });
+          } catch (e) {}
           if (openAttempt !== wsOpenAttempt || token !== wsLoginWatcher) return;
-          if ($('wsLoginHint')) $('wsLoginHint').textContent = `已到任务列表，请在网站点「${taskStartWord}」，软件会先弹确认框再接管`;
-          toast(`已到任务列表，请在网站点「${taskStartWord}」，接管前会请你核对信息`);
+          const canSee = siteDisplayMode === 'embed' || siteDisplayMode === 'float' || !!(shown && shown.ok);
+          if ($('wsLoginHint')) $('wsLoginHint').textContent = canSee
+            ? `已到任务列表，请在内嵌页面点「${taskStartWord}」，软件会先请你核对信息再接管`
+            : `已到任务列表。网站显示已收起，点右下角「查看网站」后点「${taskStartWord}」，软件会先请你核对信息`;
+          toast(canSee
+            ? `已到任务列表，请在内嵌页面点「${taskStartWord}」，接管前会请你核对题目和份数`
+            : `已到任务列表，请点右下角「查看网站」后点「${taskStartWord}」`);
         } else {
           const clicked = await siteClickTaskForCurrent().catch(() => null);
           if (openAttempt !== wsOpenAttempt || token !== wsLoginWatcher) return;
@@ -12189,19 +12263,28 @@ async function workspaceCheckLogin() {
   else toast('还没识别到答题卡，请确认已登录并显示试卷页', true);
 }
 
-// 第 2 步「重新读取」：把网站窗口调出来给老师对照，再读当前页
+// 第 2 步「重新读取」：老师明确要对照，用内嵌页面显示网站（不用悬浮查看窗），再读当前页
 async function workspaceRereadWithSite() {
-  // 老师要求对照网站：退出静默模式后再显示窗口
+  // 老师要求对照网站：本轮允许内嵌显示（若之前手动收起过，这里重新打开）
+  siteEmbedDismissed = false;
   try { if (window.api.siteSetSilent) await window.api.siteSetSilent(false); } catch (e) {}
-  try { await window.api.siteShowWindow(); } catch (e) {}
+  try {
+    await siteEmbedShowInFlow({
+      reason: 'reread',
+      title: '请对照网站核对题目和份数',
+      subtitle: '请在这个页面查看当前阅卷任务信息；软件会同时重新读取题目和份数。',
+      badge: '对照核对'
+    });
+  } catch (e) {}
   await workspaceReread();
-  toast('已打开阅卷网站，请对照核对题目和份数');
+  toast('已在软件内显示阅卷网站，请对照核对题目和份数');
 }
 
 // 右下角悬浮按钮“查看网站”：随时把受控阅卷网站调出来给老师看。
-// 后台静默批改时也能打开，且不改静默状态、不打断自动流程；
-// 老师关闭独立网站窗口即回到工作台；自动流程的隐藏请求收不走老师正在查看的窗口。
+// 这是唯一会以悬浮窗口显示网站的入口；后台静默批改时也能打开，且不改静默状态、不打断自动流程；
+// 关闭悬浮窗只收起显示、不销毁网页，后台操作照常；自动流程的隐藏请求收不走老师正在查看的悬浮窗。
 async function openSiteForTeacherView() {
+  let wasDismissed = null;
   try {
     let st = null;
     try { st = await window.api.siteWindowStatus(); } catch (e) {}
@@ -12211,9 +12294,18 @@ async function openSiteForTeacherView() {
       const opened = await window.api.openGradingSite(url);
       if (opened && opened.ok === false) { toast(opened.error || '打开阅卷网站失败', true); return; }
     }
+    // 老师主动选了悬浮查看：关闭后不再自动抢回内嵌，直到下一轮主动连接或老师再次要求对照。
+    wasDismissed = siteEmbedDismissed;
+    siteEmbedDismissed = true;
     const r = await window.api.siteShowWindow({ manual: true });
-    if (!r || !r.ok) { toast((r && r.error) || '暂时无法打开阅卷网站，请稍后重试', true); return; }
+    if (!r || !r.ok) {
+      siteEmbedDismissed = wasDismissed;
+      toast((r && r.error) || '暂时无法打开阅卷网站，请稍后重试', true);
+      return;
+    }
+    toast('已打开悬浮查看窗；关闭窗口只收起显示，后台批改照常进行');
   } catch (e) {
+    if (wasDismissed !== null) siteEmbedDismissed = wasDismissed;
     toast('打开阅卷网站失败：' + ((e && e.message) || e), true);
   }
 }
@@ -13069,6 +13161,7 @@ function bindAll() {
     });
   } catch (e) {}
   if ($('btnSiteFloat')) $('btnSiteFloat').onclick = () => openSiteForTeacherView();
+  if ($('siteEmbedHide')) $('siteEmbedHide').onclick = () => siteEmbedHideByTeacher();
   // 换网址：清空上一个网址的密码和账号名，只加载新网址的历史账号名与“是否已保存凭据”。
   // 不能只等 blur 的 change：新建任务会清空下拉，重新输入/粘贴网址或由浏览器填值时
   // 也要按当前网址重新载入历史账号，否则账号框看起来还是空的、无法下拉选择。
@@ -13172,6 +13265,7 @@ function bindAll() {
     // 让主进程销毁旧页面并清空整块登录存储（Cookie/localStorage/IndexedDB/缓存）。
     wsOpenAttempt++;
     wsLoginWatcher++;                 // 停旧轮询与密码捕获（不用 siteAutoTakeoverDone 一标志两用）
+    siteEmbedDismissed = false;        // 新建任务：新一轮允许内嵌提示（登录/验证/选任务）
     wsAuthEpoch = null;
     if ($('wsAccount')) $('wsAccount').value = '';
     if ($('wsPassword')) $('wsPassword').value = '';
@@ -13190,7 +13284,9 @@ function bindAll() {
           return;
         }
         wsAuthEpoch = reset.epoch != null ? reset.epoch : null;
-        try { await window.api.siteSetSilent(false); await window.api.siteShowWindow({ manual: true }); } catch (e) {}
+        // 新建任务先留在第 1 步填网站/账号/密码；网站只在后台清旧登录态，不自动弹到表单上。
+        // 老师随后点「开始改卷」时，需要登录/验证/选任务会按流程用主界面内嵌页面提示。
+        try { await window.api.siteHideWindow(); } catch (e) {}
       }
     } catch (e) {
       wsSetCredHint('未能清除旧登录状态，请重试');
@@ -13753,6 +13849,20 @@ function bindAll() {
 
 async function init() {
   if (!window.api) { toast('运行环境异常：预加载接口不可用', true); return; }
+  // 阅卷网站显示状态：页面重载/打开后先听主进程推送，再取一次当前状态恢复提示栏。
+  // 网页本体在主进程的受控视图里；渲染进程只根据 site-embed-state 显示/隐藏提示层。
+  try {
+    if (window.api.onSiteEmbedState) {
+      window.api.onSiteEmbedState(p => { try { applySiteEmbedState(p || {}); } catch (e) {} });
+    }
+    try {
+      const sw = await window.api.siteWindowStatus();
+      if (sw && sw.ok && sw.mode) {
+        if (sw.mode === 'embed' && sw.embed) applySiteEmbedState(Object.assign({}, sw.embed, { visible: true, mode: 'embed' }));
+        else applySiteEmbedState({ visible: false, mode: sw.mode });
+      }
+    } catch (e) {}
+  } catch (e) {}
   cfg = await window.api.readConfig();
   fillConfigForm();
   fillWorkspaceForm();

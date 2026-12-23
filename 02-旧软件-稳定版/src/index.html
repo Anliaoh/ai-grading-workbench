@@ -39,7 +39,7 @@
 
       <div class="ws-flow">
         <div class="ws-card ws-step-card" id="wsCard1">
-          <div class="ws-head"><span class="ws-no">1</span><div><b>登录账号</b><p>在受控窗口里用你自己的账号登录阅卷网站</p></div><span class="ws-status" id="wsLoginState">未登录</span></div>
+          <div class="ws-head"><span class="ws-no">1</span><div><b>登录账号</b><p>在工作台内嵌的阅卷网站里，用你自己的账号登录</p></div><span class="ws-status" id="wsLoginState">未登录</span></div>
           <div class="ws-body">
             <div class="ws-cred" id="wsCredBox">
               <div class="ws-cred-body">
@@ -50,7 +50,7 @@
                 <div class="ws-actions"><span class="hint-inline" id="wsCredState">密码仅保存在本机且不回显。输入过一次就会记住；下次选中历史账号即可使用</span></div>
               </div>
             </div>
-            <div class="ws-actions"><button class="btn primary" id="btnWsOpenSite">自动登录到任务列表</button><span class="hint-inline" id="wsLoginHint">登录后会显示网站，请点「开始改卷」再接管</span></div>
+            <div class="ws-actions"><button class="btn primary" id="btnWsOpenSite">自动登录到任务列表</button><span class="hint-inline" id="wsLoginHint">需要你操作时，网站会显示在工作台内；登录后请点「开始改卷」再接管</span></div>
           </div>
         </div>
 
@@ -333,7 +333,7 @@
             <div class="row"><label>总份数（自动识别）</label><input id="totalPapers" type="number" value="0" placeholder="点下方按钮自动读取"></div>
           </div>
           <div class="row"><label></label><button class="btn" id="btnReadSite">打开网站并读取题目</button><span class="hint-inline" id="siteReadState"></span></div>
-          <p class="hint">点「打开网站并读取题目」后，软件会自动识别总份数并填好，不用手填；识别不到再手动填。老师本人需在受控窗口登录，软件不保存账号密码。</p>
+          <p class="hint">点「打开网站并读取题目」后，软件会自动识别总份数并填好，不用手填；识别不到再手动填。老师本人在软件内嵌的阅卷网站里登录。</p>
         </div>
       </div>
 
@@ -516,7 +516,7 @@
         <div class="panel-head"><h2>二、每次改卷：五步固定流程</h2></div>
         <div class="guide">
           <ol>
-            <li><b>任务与网站</b>：填科目、阅卷网址（老师可不填）；点「打开网站并读取题目」，软件会自动识别总份数，老师本人在受控窗口登录。换网站时改网址后重新读取。</li>
+            <li><b>任务与网站</b>：填科目、阅卷网址（老师可不填）；点「打开网站并读取题目」，软件会自动识别总份数，老师本人在软件内嵌的阅卷网站里登录。换网站时改网址后重新读取。</li>
             <li><b>上传材料</b>：原题、参考答案、评分标准各传一份，也可以直接粘贴文字。评分标准最重要，逐得分点写清分值。</li>
             <li><b>确认题目</b>：核对软件读到的题号、题目、满分；不对就改，缺题就加。勾选“我已核对”后才能下一步。</li>
             <li><b>试阅抽检</b>：默认试阅 100 份、抽 20 份；正式批改每 50 份抽 8 份。可按需要改。</li>
@@ -556,7 +556,7 @@
         <div class="guide">
           <dl>
             <dt>打不开阅卷网站？</dt>
-            <dd>确认网址完整；在受控窗口里先登录。软件不保存账号密码。</dd>
+            <dd>确认网址完整；在工作台内嵌的阅卷网站里先登录，需要时也可点右下角「查看网站」放大查看。</dd>
             <dt>读不到题目？</dt>
             <dd>确认页面已进入阅卷任务且题目已展开；也可在第 3 步手动添加题目。</dd>
             <dt>分数一直不变化？</dt>
@@ -879,8 +879,23 @@
     </div>
   </div>
 </div>
-<!-- 右下角悬浮：随时查看被软件控制的阅卷网站窗口（后台静默批改时也可打开） -->
-<button class="site-float" id="btnSiteFloat" type="button" title="随时查看被软件控制的阅卷网站窗口" aria-label="查看被软件控制的阅卷网站窗口">
+<!-- 内嵌阅卷网站：顶部提示栏属于工作台，下方 88px 以下由主进程的 WebContentsView 覆盖显示真实网站。 -->
+<div id="siteEmbedShell" class="site-embed-shell" hidden>
+  <div class="site-embed-bar">
+    <span class="site-embed-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3M3 9h18"/></svg>
+    </span>
+    <div class="site-embed-copy">
+      <div class="site-embed-title" id="siteEmbedTitle">阅卷网站</div>
+      <div class="site-embed-sub" id="siteEmbedSub">请在此页面完成操作；软件会在后台继续运行。</div>
+    </div>
+    <span class="site-embed-badge" id="siteEmbedBadge"></span>
+    <button class="site-embed-hide" id="siteEmbedHide" type="button" title="只收起网站显示，后台操作不受影响；可随时点右下角「查看网站」再打开">收起网站</button>
+  </div>
+  <div class="site-embed-body" aria-hidden="true"><span>阅卷网站加载中…</span></div>
+</div>
+<!-- 右下角悬浮：随时查看被软件控制的阅卷网站（后台隐藏运行时也可打开；关闭悬浮窗只收起显示，不影响后台操作） -->
+<button class="site-float" id="btnSiteFloat" type="button" title="显示或收起阅卷网站；关闭悬浮窗只隐藏显示，后台操作不受影响" aria-label="显示或收起阅卷网站">
   <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.6"/></svg>
   <span>查看网站</span>
 </button>

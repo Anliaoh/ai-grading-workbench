@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Tray, Menu, nativeImage, screen, session } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, dialog, clipboard, shell, Tray, Menu, nativeImage, screen, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -20,6 +20,11 @@ let gradingSilent = false;
 // 老师用右下角悬浮按钮主动打开查看网站：保持原静默状态不变，
 // 自动流程的隐藏请求不打断老师查看，点顶部“返回工作台”才收起。
 let gradingTeacherView = false;
+// 网站视图的显示方式：hidden=只后台运行；embed=内嵌在主窗口顶部提示栏下方；
+// float=老师点右下角悬浮按钮后，在独立查看窗里临时显示。
+let gradingViewMode = 'hidden';
+let gradingEmbedInfo = null;
+let gradingViewerWin = null;
 let tray = null;
 let quitting = false;
 
@@ -29,6 +34,8 @@ const IS_TEST_MODE = process.argv.includes('--test') || process.env.JY_TEST === 
 // 阅卷网站单独用一个持久分区。新建/换号时只清这个分区，既能连跨域登录页的
 // Cookie + localStorage/IndexedDB 一起清干净，又不会动工作台自身或其它站点。
 const GRADING_SESSION_PARTITION = 'persist:ai-grading-site';
+// 必须与 src/styles.css 里 .site-embed-bar 的高度一致；网站视图从这条提示栏下方开始铺满主窗口。
+const GRADING_EMBED_BAR_HEIGHT = 88;
 
 // 站点适配：旧站点继续走原来的内联脚本；独立适配的站点（如智学网）由
 // src/site-adapters 里的模块接管。只在对应站点命中时调用，不影响旧站流程。
@@ -318,7 +325,7 @@ function currentArchived() {
 const ARCHIVE_BLOCKED_CHANNELS = new Set([
   // 阅卷网站：开、读、换卷、填分、提交、回评、后台对齐，一律不许
   'open-grading-site', 'site-autofill-login', 'site-capture-credentials',
-  'site-hide-window', 'site-show-window', 'site-peek', 'site-read-paper',
+  'site-hide-window', 'site-show-window', 'site-embed-show', 'site-peek', 'site-read-paper',
   'site-read-status', 'site-click-task', 'site-goto-paper', 'site-read-assignment',
   // 归档只读时仍要看原卷，所以 session-image 只读取本地图片，不在封锁名单里。
   'site-image', 'site-sync-tasklist', 'site-eval', 'site-capture',
@@ -2829,6 +2836,11 @@ function createWindow() {
   mainWindow.setMenu(null);
   Menu.setApplicationMenu(null);
   mainWindow.loadFile(path.join(__dirname, 'src', 'index.html'));
+  // 网站视图始终挂在本窗口内运行；窗口重建后重新挂上，隐藏/内嵌显示都跟着主窗口尺寸走。
+  try { attachGradingViewToMainWindow(); } catch (e) {}
+  for (const evt of ['resize', 'maximize', 'unmaximize', 'restore', 'show']) {
+    try { mainWindow.on(evt, () => { try { layoutGradingView(); } catch (e) {} }); } catch (e) {}
+  }
   // 点关闭只收进托盘；有未改完的卷时先确认
   mainWindow.on('close', e => {
     if (quitting) return;
@@ -12494,8 +12506,13 @@ ipcMain.handle('session-archive', () => {
   s.archiveCleared = { ...cleared, undecided };
   saveSession(s);
   // 归档后立刻断开受控窗口与后台任务页窗口：留着也读不到新分数了。
+  try { if (gradingViewerWin) closeGradingViewerShell(false); } catch (e) {}
   try { if (gradingWin && !gradingWin.isDestroyed()) gradingWin.destroy(); } catch (e) {}
   gradingWin = null;
+  gradingViewMode = 'hidden';
+  gradingEmbedInfo = null;
+  gradingTeacherView = false;
+  try { notifySiteEmbedState(); } catch (e) {}
   try { if (bgTaskWin && !bgTaskWin.isDestroyed()) bgTaskWin.destroy(); } catch (e) {}
   bgTaskWin = null;
   try {
@@ -12510,54 +12527,285 @@ ipcMain.handle('session-archive', () => {
   return { ok: true, view: buildView(s), cleared: s.archiveCleared, backup: file + '.bak-archive-' + stamp };
 });
 
-// ---------- 阅卷网站受控窗口 ----------
-// 网站是独立的 BrowserWindow，不再嵌进主窗口。
-// gradingWin 现在就是 BrowserWindow 本身，原生提供 webContents / hide / show /
-// isVisible / isMinimized / restore / destroy / setAlwaysOnTop 等接口，site-* 调用无需换接口。
+// ---------- 阅卷网站受控视图 ----------
+// 网站运行在一个 WebContentsView 里，不再自动创建可见的独立 BrowserWindow：
+//   * 后台静默：视图隐藏挂在主窗口，页面脚本、CDP、网络继续运行；
+//   * 内嵌显示：同一个视图铺在主窗口提示栏下方，像工作台自身的一个页面；
+//   * 悬浮查看：只有老师点右下角「查看网站」才临时放进独立查看窗；
+//   * 收起只 setVisible(false)，绝不销毁页面，不打断登录、批改或等待老师操作。
+function gradingMainViewBounds(embedded) {
+  let width = 1180, height = 820;
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      const sz = mainWindow.getContentSize();
+      width = sz[0]; height = sz[1];
+    }
+  } catch (e) {}
+  if (!embedded) return { x: 0, y: 0, width: Math.max(1, width), height: Math.max(1, height) };
+  return { x: 0, y: GRADING_EMBED_BAR_HEIGHT, width: Math.max(1, width), height: Math.max(1, height - GRADING_EMBED_BAR_HEIGHT) };
+}
+
+// gradingWin 现在是这个轻量包装对象（保留 webContents / isDestroyed / isVisible /
+// isMinimized / restore / destroy / loadURL / setAlwaysOnTop / focus 等原有调用面）。
+class GradingSiteView {
+  constructor() {
+    this.view = new WebContentsView({
+      webPreferences: { contextIsolation: false, nodeIntegration: false, backgroundThrottling: false, partition: GRADING_SESSION_PARTITION }
+    });
+    this.webContents = this.view.webContents;
+    this._ownerWin = null;
+    this._visible = false;
+    this._destroyed = false;
+    try { this.view.setBackgroundColor('#ffffff'); } catch (e) {}
+    try { this.view.setVisible(false); } catch (e) {}
+    try { this.webContents.setBackgroundThrottling(false); } catch (e) {}
+    // F205：网站原生 alert 会堵住受控页面，自动确认所有原生弹窗。
+    try {
+      this.webContents.on('dialog', (event) => { try { event.preventDefault(); } catch (e) {} });
+    } catch (e) {}
+    this.webContents.once('destroyed', () => {
+      this._destroyed = true;
+      this._visible = false;
+      if (gradingWin === this) {
+        gradingWin = null;
+        if (gradingViewerWin) closeGradingViewerShell(false);
+        if (gradingViewMode !== 'hidden') {
+          gradingViewMode = 'hidden';
+          gradingEmbedInfo = null;
+          gradingTeacherView = false;
+          notifySiteEmbedState();
+        }
+      }
+    });
+  }
+  isDestroyed() { return this._destroyed || !this.webContents || this.webContents.isDestroyed(); }
+  isVisible() { return !this.isDestroyed() && this._visible; }
+  isMinimized() { return false; }
+  restore() {}
+  setAlwaysOnTop() {}
+  focus() { try { this.webContents.focus(); } catch (e) {} }
+  loadURL(url) { return this.webContents.loadURL(url); }
+  detach() {
+    const owner = this._ownerWin;
+    this._ownerWin = null;
+    if (owner && !owner.isDestroyed()) {
+      try { owner.contentView.removeChildView(this.view); } catch (e) {}
+    }
+  }
+  attachTo(owner) {
+    if (this.isDestroyed() || !owner || owner.isDestroyed()) return false;
+    if (this._ownerWin === owner) return true;
+    this.detach();
+    try {
+      owner.contentView.addChildView(this.view);
+      this._ownerWin = owner;
+      return true;
+    } catch (e) { return false; }
+  }
+  hideInPlace() {
+    this._visible = false;
+    try { this.view.setVisible(false); } catch (e) {}
+  }
+  placeHiddenInMain() {
+    this.hideInPlace();
+    if (!mainWindow || mainWindow.isDestroyed()) { this.detach(); return false; }
+    if (!this.attachTo(mainWindow)) return false;
+    try { this.view.setBounds(gradingMainViewBounds(false)); } catch (e) {}
+    return true;
+  }
+  placeEmbeddedInMain() {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    if (!this.attachTo(mainWindow)) return false;
+    try {
+      this.view.setBounds(gradingMainViewBounds(true));
+      this.view.setVisible(true);
+    } catch (e) { return false; }
+    this._visible = true;
+    return true;
+  }
+  placeFloatingIn(owner) {
+    if (!owner || owner.isDestroyed() || !this.attachTo(owner)) return false;
+    try {
+      const sz = owner.getContentSize();
+      this.view.setBounds({ x: 0, y: 0, width: Math.max(1, sz[0]), height: Math.max(1, sz[1]) });
+      this.view.setVisible(true);
+    } catch (e) { return false; }
+    this._visible = true;
+    return true;
+  }
+  destroy() {
+    if (this._destroyed) return;
+    this._destroyed = true;
+    this._visible = false;
+    try { this.view.setVisible(false); } catch (e) {}
+    this.detach();
+    try {
+      if (this.webContents && !this.webContents.isDestroyed()) this.webContents.close({ waitForBeforeUnload: false });
+    } catch (e) {}
+  }
+}
+
+function closeGradingViewerShell(hideView) {
+  const v = gradingViewerWin;
+  gradingViewerWin = null;
+  if (hideView && gradingWin && !gradingWin.isDestroyed()) {
+    try { gradingWin.view.setVisible(false); } catch (e) {}
+    try { gradingWin.detach(); } catch (e) {}
+  }
+  if (v && !v.isDestroyed()) {
+    try { v.destroy(); } catch (e) {}
+  }
+}
+
+function siteEmbedStatePayload() {
+  const info = gradingEmbedInfo || {};
+  return {
+    visible: gradingViewMode === 'embed', mode: gradingViewMode,
+    reason: info.reason || '', title: info.title || '', subtitle: info.subtitle || '', badge: info.badge || ''
+  };
+}
+function notifySiteEmbedState() {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('site-embed-state', siteEmbedStatePayload());
+  } catch (e) {}
+}
+
+function attachGradingViewToMainWindow() {
+  if (!gradingWin || gradingWin.isDestroyed() || !mainWindow || mainWindow.isDestroyed()) return;
+  if (gradingViewMode === 'float') return;
+  if (gradingViewMode === 'embed') gradingWin.placeEmbeddedInMain();
+  else gradingWin.placeHiddenInMain();
+  notifySiteEmbedState();
+}
+
+function layoutGradingView() {
+  if (!gradingWin || gradingWin.isDestroyed()) return;
+  if (gradingViewMode === 'embed' && gradingWin._ownerWin === mainWindow) {
+    try { gradingWin.view.setBounds(gradingMainViewBounds(true)); } catch (e) {}
+  } else if (gradingViewMode === 'hidden' && gradingWin._ownerWin === mainWindow) {
+    try { gradingWin.view.setBounds(gradingMainViewBounds(false)); } catch (e) {}
+  } else if (gradingViewMode === 'float' && gradingViewerWin && !gradingViewerWin.isDestroyed() && gradingWin._ownerWin === gradingViewerWin) {
+    try {
+      const sz = gradingViewerWin.getContentSize();
+      gradingWin.view.setBounds({ x: 0, y: 0, width: Math.max(1, sz[0]), height: Math.max(1, sz[1]) });
+    } catch (e) {}
+  }
+}
+
+// 收起显示但保留页面：视图回到主窗口里隐藏运行。
+function hideGradingViewDisplay() {
+  if (gradingViewMode === 'float') closeGradingViewerShell(true);
+  gradingViewMode = 'hidden';
+  gradingEmbedInfo = null;
+  if (gradingWin && !gradingWin.isDestroyed()) {
+    try { gradingWin.placeHiddenInMain(); } catch (e) {}
+  }
+  notifySiteEmbedState();
+}
+
+// 悬停查看窗被老师关掉：只收起显示，后台页面继续运行。
+function exitGradingFloatView() {
+  const wasFloat = gradingViewMode === 'float';
+  gradingTeacherView = false;
+  hideGradingViewDisplay();
+  if (wasFloat && !quitting) { try { bringMainWindowToFront(250); } catch (e) {} }
+}
+
+// 主窗口内嵌显示（登录验证、等老师点阅卷、第2步对照重新读取）。
+function showGradingSiteEmbed(opts) {
+  if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, error: '主窗口未打开' };
+  const w = ensureGradingWin();
+  if (!w || w.isDestroyed()) return { ok: false, error: '受控视图未创建' };
+  const already = gradingViewMode === 'embed' && w._ownerWin === mainWindow && w.isVisible();
+  if (gradingViewMode === 'float') closeGradingViewerShell(true);
+  gradingTeacherView = false;
+  if (!w.placeEmbeddedInMain()) return { ok: false, error: '无法在主窗口内显示阅卷网站' };
+  const p = opts || {};
+  gradingViewMode = 'embed';
+  gradingEmbedInfo = {
+    reason: String(p.reason || 'login'), title: String(p.title || '').slice(0, 200),
+    subtitle: String(p.subtitle || '').slice(0, 400), badge: String(p.badge || '').slice(0, 80), at: Date.now()
+  };
+  try {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    if (!mainWindow.isVisible()) mainWindow.show();
+    if (!already) mainWindow.focus();
+  } catch (e) {}
+  if (!already) { try { w.focus(); } catch (e) {} }
+  notifySiteEmbedState();
+  return Object.assign({ ok: true }, siteEmbedStatePayload());
+}
+
+// 只有老师点右下角「查看网站」才走这里：临时放进独立查看窗，关闭只收起显示。
+function showGradingSiteFloat() {
+  if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, error: '主窗口未打开' };
+  const w = ensureGradingWin();
+  if (!w || w.isDestroyed()) return { ok: false, error: '受控视图未创建' };
+  if (gradingViewMode === 'embed') { try { w.view.setVisible(false); } catch (e) {} }
+  if (!gradingViewerWin || gradingViewerWin.isDestroyed()) {
+    const viewer = new BrowserWindow({
+      width: 1180, height: 860, minWidth: 900, minHeight: 640, center: true,
+      show: false, autoHideMenuBar: true, backgroundColor: '#ffffff', title: 'AI阅卷工作台 · 阅卷网站'
+    });
+    gradingViewerWin = viewer;
+    try { viewer.setMenu(null); } catch (e) {}
+    // 点查看窗的 × 只隐藏显示、不销毁网站页面；登录/批改/等待操作都继续。
+    viewer.on('close', e => {
+      if (quitting || gradingViewerWin !== viewer) return;
+      e.preventDefault();
+      exitGradingFloatView();
+    });
+    viewer.on('closed', () => { if (gradingViewerWin === viewer) gradingViewerWin = null; });
+    for (const evt of ['resize', 'maximize', 'unmaximize', 'restore', 'show']) {
+      try { viewer.on(evt, () => { try { layoutGradingView(); } catch (e) {} }); } catch (e) {}
+    }
+  }
+  const viewer = gradingViewerWin;
+  gradingViewMode = 'float';
+  gradingEmbedInfo = null;
+  gradingTeacherView = true;
+  if (!w.placeFloatingIn(viewer)) {
+    gradingViewMode = 'hidden';
+    gradingTeacherView = false;
+    closeGradingViewerShell(true);
+    try { w.placeHiddenInMain(); } catch (e) {}
+    notifySiteEmbedState();
+    return { ok: false, error: '无法显示阅卷网站视图' };
+  }
+  try {
+    viewer.show();
+    viewer.focus();
+    w.focus();
+  } catch (err) {
+    gradingViewMode = 'hidden';
+    gradingTeacherView = false;
+    closeGradingViewerShell(true);
+    try { w.placeHiddenInMain(); } catch (e) {}
+    notifySiteEmbedState();
+    return { ok: false, error: String(err && err.message || err) };
+  }
+  notifySiteEmbedState();
+  return { ok: true, visible: true, mode: 'float' };
+}
+
 function ensureGradingWin() {
-  // 「已经登录过一次」= 恢复窗口不该再被老师看见。
-  // 这个默认值必须落在**建视图这一刻**：继续批改、自动接管、回评恢复……哪条路先进来都算。
+  // 「已经登录过一次」= 恢复时不该再被老师看见。
   if (!gradingSilent) {
     try { if (readJson(CONFIG_FILE, {}).siteLoggedOnce) gradingSilent = true; } catch (e) {}
   }
   if (gradingWin && !gradingWin.isDestroyed()) {
     return gradingWin;
   }
-  const win = new BrowserWindow({
-    width: 1180, height: 860, minWidth: 900, minHeight: 640, center: true,
-    show: false, autoHideMenuBar: true, backgroundColor: '#ffffff',
-    title: 'AI阅卷工作台 · 阅卷网站',
-    webPreferences: { contextIsolation: false, nodeIntegration: false, backgroundThrottling: false, partition: GRADING_SESSION_PARTITION }
-  });
+  if (gradingViewerWin) closeGradingViewerShell(false);
+  gradingViewMode = 'hidden';
+  gradingEmbedInfo = null;
+  gradingTeacherView = false;
+  const win = new GradingSiteView();
   gradingWin = win;
-  try { win.setMenu(null); } catch (e) {}
-  try { win.webContents.setBackgroundThrottling(false); } catch (e) {}
-  // 点网站窗口的 × 只隐藏、不销毁：回到工作台；已登录/批改中的页面保留，随时可再点“查看网站”。
-  win.on('close', e => {
-    if (quitting) return;
-    e.preventDefault();
-    gradingTeacherView = false;
-    try { win.hide(); } catch (err) {}
-    bringMainWindowToFront(250);
-  });
-  win.on('closed', () => {
-    if (gradingWin === win) gradingWin = null;
-    gradingTeacherView = false;
-  });
-  // F205（老师截图「验证失败啦，请重新登录」原生 alert 弹窗）：网站原生 alert 会堵住整个
-  // CDP 受控窗口，siteEval/dismissSiteTips 全挂住、主循环跟着卡死。自动确认所有原生弹窗，
-  // 让脚本能继续跑；登录态真失效时，登录页识别会自动走重新登录流程（siteRememberLogged）。
-  try {
-    win.webContents.on('dialog', (event) => {
-      try { event.preventDefault(); } catch (e) {}
-    });
-    tailDiag('dialog-handler-installed', { at: new Date().toISOString() });
-  } catch (e) {}
-  // 非静默（老师主动要看）就显示独立窗口；静默批改只建隐藏窗口，页面仍能在后台跑脚本。
-  if (!gradingSilent) {
-    try { win.show(); win.focus(); } catch (e) {}
-  }
-  // 页面每次导航都触发：可靠地识别任务页/阅卷页，不依赖轮询定时器
+  try { tailDiag('dialog-handler-installed', { at: new Date().toISOString() }); } catch (e) {}
+  // 建视图时不自动显示：显示只由“内嵌提示栏”或老师点悬浮按钮触发。
+  win.placeHiddenInMain();
+  // 页面每次导航都触发：可靠地识别任务页/阅卷页，不依赖轮询定时器。
   win.webContents.on('did-navigate', (e, url) => { onGradingNavigate(url, win); });
   win.webContents.on('did-navigate-in-page', (e, url) => { onGradingNavigate(url, win); });
   return win;
@@ -12586,9 +12834,8 @@ function onGradingNavigate(url, sourceWin) {
     navTaskShown = true;
     try {
       if (gradingWin && !gradingWin.isDestroyed()) {
-        // 导航到任务列表只允许「隐藏」，绝不允许 show/focus：
-        // 批改过程中网站自己跳回任务列表时弹窗，是老师说的「网页有时会自己跳出来」的主因之一。
-        if (gradingSilent && !gradingTeacherView) { gradingWin.setAlwaysOnTop(false); gradingWin.hide(); }
+        // 受控视图不再自动显示/隐藏：内嵌提示栏由老师收起，悬浮查看窗由老师关闭。
+        // 网站自己跳回任务列表时只更新导航状态，不抢焦点、不覆盖老师正在看的页面。
       }
     } catch (e) {}
     // 稍等页面渲染完再读任务信息：内联代码，不依赖后面才定义的 SITE_STATUS_CODE
@@ -12644,6 +12891,7 @@ async function clearGradingSiteLogin(reason) {
   gradingAuthResetInProgress = true;
   gradingAuthEpoch++;
   if (gradingWin) {
+    try { if (gradingViewerWin) closeGradingViewerShell(false); } catch (e) {}
     const old = gradingWin;
     gradingWin = null;
     try { if (!old.isDestroyed()) old.destroy(); } catch (e) {}
@@ -12658,6 +12906,9 @@ async function clearGradingSiteLogin(reason) {
   navTaskShown = false;
   navTakeoverSent = false;
   gradingTeacherView = false;
+  gradingViewMode = 'hidden';
+  gradingEmbedInfo = null;
+  notifySiteEmbedState();
   gradingSilent = true;
   try { fs.unlinkSync(path.join(USER_DIR, 'task-info.json')); } catch (e) {}
   try {
@@ -12722,74 +12973,35 @@ ipcMain.handle('site-remember-logged', (e, epoch) => {
 // 静默模式开关：开启后受控窗口在后台运行，不显示、不抢焦点
 ipcMain.handle('site-set-silent', (e, on) => {
   gradingSilent = !!on;
-  if (gradingSilent && !gradingTeacherView && gradingWin && !gradingWin.isDestroyed()) {
-    gradingWin.setAlwaysOnTop(false);
-    gradingWin.hide();
-  }
+  // 静默只影响自动流程是否展示；内嵌页面正由老师操作/查看时不能被自动收走。
+  if (gradingSilent && !gradingTeacherView && gradingViewMode !== 'embed') hideGradingViewDisplay();
   return { ok: true, silent: gradingSilent };
 });
 
 ipcMain.handle('site-hide-window', (e, opts) => {
   const manual = !!(opts && opts.manual);
-  // 自动流程在后台批改时仍会反复调用 site-hide-window；老师主动查看期间不能被它收走。
+  // 自动流程在后台批改时仍会反复调用 site-hide-window；老师手动打开的悬浮查看窗不能被它收走。
   if (gradingTeacherView && !manual) return { ok: true, kept: true };
   if (gradingTeacherView) gradingTeacherView = false;
-  if (gradingWin && !gradingWin.isDestroyed()) {
-    gradingWin.setAlwaysOnTop(false);
-    gradingWin.hide();
-  }
-  // 受控窗口退场后，把主软件窗口带回最前面
+  // 只收起显示：内嵌页面回到主窗口里隐藏运行，不销毁 webContents、不打断登录/批改。
+  hideGradingViewDisplay();
+  // 受控视图退场后，把主软件窗口带回最前面
   bringMainWindowToFront(6000);
-  return { ok: true };
+  return { ok: true, mode: gradingViewMode };
 });
 
-// 短暂「瞄一眼」受控窗口：换卷卡住、零分确认点不掉时，页面在隐藏状态下 DOM 度量可能不可靠，
-// 露一下能绕过这一类问题。关键区别：**不抢焦点、几秒后自动收回、不改静默状态**。
-// 以前这里调的是 site-show-window + site-set-silent(false)，而那份「非静默」永远不会恢复，
-// 于是批改过程中网站会时不时跳到老师脸上——老师 2026-11-30 说的就是这件事。
-ipcMain.handle('site-peek', (e, p) => {
-  const ms = Math.max(500, Math.min(20000, Number(p && p.ms) || 4000));
-  if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
-  try {
-    if (gradingWin.isMinimized()) gradingWin.restore();
-    gradingWin.setAlwaysOnTop(false);
-    try { gradingWin.showInactive(); } catch (err) { gradingWin.show(); }
-  } catch (err) { return { ok: false, error: String(err && err.message || err) }; }
-  setTimeout(() => {
-    try {
-      // 只收回「本来就是静默」的窗口；老师自己打开看的那种不收
-      if (gradingSilent && !gradingTeacherView && gradingWin && !gradingWin.isDestroyed()) gradingWin.hide();
-    } catch (err) {}
-  }, ms);
-  return { ok: true, ms };
-});
+// 不再为了 DOM 度量把网站「瞄一眼」闪到老师脸上：内嵌/隐藏的 WebContentsView 始终有布局尺寸，
+// 页面留在原先的内嵌、悬浮或隐藏状态，绝不自动弹窗，也不抢焦点。
+ipcMain.handle('site-peek', () => ({ ok: true, ms: 0, skipped: true, reason: 'no-auto-show', mode: gradingViewMode }));
 
+// 新流程统一走内嵌显示（登录、验证码、任务列表等待、重新读取对照）；绝不新建独立窗口。
+ipcMain.handle('site-embed-show', (e, opts) => showGradingSiteEmbed(opts || {}));
+
+// 仅保留给右下角「查看网站」悬浮按钮（manual=true）：临时放进独立查看窗，关闭只收起显示。
 ipcMain.handle('site-show-window', (e, opts) => {
   const manual = !!(opts && opts.manual);
-  // 继续任务硬静默：任何路径都别把受控网站窗口显示出来
-  if (gradingSilent && !manual) {
-    if (gradingWin && !gradingWin.isDestroyed()) {
-      try { gradingWin.setAlwaysOnTop(false); gradingWin.hide(); } catch (e) {}
-    }
-    return { ok: false, silent: true };
-  }
-  const w = ensureGradingWin();
-  if (!w || w.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
-  // ensureGradingWin 会因 siteLoggedOnce=true 把窗口重新静默化并 hide。
-  // 能走到这里说明是老师主动要看网站：新建任务登录到任务列表（点「开始改卷」）、
-  // 或第 2 步「重新读取」对照。这两条路必须真显示，否则只弹提示、看不到网站。
-  // 继续任务硬静默不会走这个 channel（它走 siteClickTask），所以这里恢复非静默是安全的。
-  // 悬浮按钮（manual=true）不同：只临时把网站视图露出来给老师看，
-  // 不改 gradingSilent，自动流程的隐藏请求在老师点“返回工作台”前也不会收走它。
-  if (manual) gradingTeacherView = true;
-  else gradingSilent = false;
-  try {
-    w.setAlwaysOnTop(false);
-    if (w.isMinimized()) w.restore();
-    w.show();
-    w.focus();
-  } catch (err) { return { ok: false, error: String(err && err.message || err) }; }
-  return { ok: true, visible: true };
+  if (!manual) return { ok: false, embeddedOnly: true, error: '阅卷网站只在工作台内嵌显示' };
+  return showGradingSiteFloat();
 });
 
 // 接管前请老师核对读到的信息，避免题号/份数识别错了还继续批改。
@@ -12818,7 +13030,7 @@ ipcMain.handle('confirm-grading-info', (e, payload) => {
     type: 'question',
     title: '接管前请确认',
     message: '已读取本次阅卷信息，请核对是否正确',
-    detail: lines.join('\n') + '\n\n确认无误后软件会接管网站并进入下一步；若有误请点「信息有误」，网站窗口会保持打开供你核对。',
+    detail: lines.join('\n') + '\n\n确认无误后软件会接管网站并进入下一步；若有误请点「信息有误」，内嵌网站会保留供你核对。',
     buttons: ['信息无误，继续', '信息有误，我要核对'],
     defaultId: 0,
     cancelId: 1,
@@ -13562,7 +13774,12 @@ ipcMain.handle('site-window-status', () => {
   const ok = !!(gradingWin && !gradingWin.isDestroyed());
   let visible = false;
   try { visible = !!(ok && gradingWin.isVisible()); } catch (e) {}
-  return { ok, visible, silent: !!gradingSilent, teacherView: !!gradingTeacherView, loggedOnce: !!readJson(CONFIG_FILE, {}).siteLoggedOnce, error: ok ? null : '受控窗口未打开' };
+  return {
+    ok, visible, silent: !!gradingSilent, teacherView: !!gradingTeacherView, loggedOnce: !!readJson(CONFIG_FILE, {}).siteLoggedOnce,
+    mode: gradingViewMode, embedded: gradingViewMode === 'embed',
+    embed: gradingEmbedInfo ? Object.assign({}, gradingEmbedInfo) : null,
+    error: ok ? null : '受控窗口未打开'
+  };
 });
 
 ipcMain.handle('site-eval', async (e, code) => {
