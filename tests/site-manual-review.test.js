@@ -5,6 +5,7 @@ const manual = require('../02-旧软件-稳定版/src/site-manual-review.js');
 
 const idA = { id: 'record-aaaa', userCode: '27001234' };
 const idB = { id: 'record-bbbb', userCode: '27005678' };
+const idC = { id: 'record-cccc', userCode: '27009012' };
 const rows = [
   { id: idA.id, userCode: idA.userCode, rowNo: 1, totalScore: 1 },
   { id: idB.id, userCode: idB.userCode, rowNo: 2, totalScore: 0.5 }
@@ -122,4 +123,71 @@ test('已入账身份集合保留历史外部基线，并防止更正待确认�
   // 同一身份再次核对/重新入账都不重复加。
   manual.putRecord(s, { identity: idA, score: 0.5, maxScore: 12, status: manual.VERIFIED, externalCounted: true });
   assert.equal(manual.syncExternalReadCount(s), 5);
+});
+
+test('旧版已入账标量升级为身份集合时不重复增加外部已读数', () => {
+  const s = blank();
+  s.config.siteExternalRead = 4;
+  s.config.siteManualExternalApplied = 1;
+  s.siteManualReviews = [
+    { identity: idA, score: 1, maxScore: 12, status: 'verified', verifiedAt: '2026-12-23T00:00:00.000Z' }
+  ];
+  assert.equal(manual.syncExternalReadCount(s), 4);
+  assert.deepEqual(s.config.siteManualExternalAppliedKeys, [manual.rowKey(idA)]);
+  assert.equal(manual.find(s, idA).externalCounted, true);
+  // 老师同分确认或更正成功，都只是在确认旧身份，不能再加。
+  manual.putRecord(s, { identity: idA, score: 0.5, maxScore: 12, status: manual.SUBMITTING, externalCounted: true });
+  assert.equal(manual.syncExternalReadCount(s), 4);
+  manual.putRecord(s, { identity: idA, score: 0.5, maxScore: 12, status: manual.VERIFIED, externalCounted: true });
+  assert.equal(manual.syncExternalReadCount(s), 4);
+  // 升级后真正新增的一条才计入。
+  manual.putRecord(s, { identity: idB, score: 0.5, maxScore: 12, status: manual.VERIFIED, externalCounted: true });
+  assert.equal(manual.syncExternalReadCount(s), 5);
+});
+
+test('旧版标量覆盖的已有但待确认身份在升级时被识别，不因恢复成功重复加', () => {
+  const s = blank();
+  s.config.siteExternalRead = 6;
+  s.config.siteManualExternalApplied = 2;
+  s.siteManualReviews = [
+    { identity: idA, score: 0.5, maxScore: 12, status: 'submitting' },
+    { identity: idB, score: 1, maxScore: 12, status: 'verified', verifiedAt: '2026-12-23T00:00:00.000Z' }
+  ];
+  assert.equal(manual.syncExternalReadCount(s), 6);
+  assert.equal(manual.find(s, idA).externalCounted, true);
+  assert.equal(manual.find(s, idB).externalCounted, true);
+  manual.putRecord(s, { identity: idA, score: 0.5, maxScore: 12, status: manual.VERIFIED, externalCounted: true });
+  assert.equal(manual.syncExternalReadCount(s), 6);
+});
+
+test('升级后首次操作直接确认新身份，迁移同一次调用仍计入新增一份', () => {
+  const s = blank();
+  s.config.siteExternalRead = 4;
+  s.config.siteManualExternalApplied = 1;
+  s.siteManualReviews = [
+    { identity: idA, score: 1, maxScore: 12, status: 'verified' }
+  ];
+  // 老师还没重新确认A，先去核对了真正新增的B；生产路径只在这里调用一次sync。
+  manual.putRecord(s, { identity: idB, score: 0.5, maxScore: 12, status: manual.VERIFIED, externalCounted: true });
+  assert.equal(manual.syncExternalReadCount(s), 5);
+  assert.deepEqual(s.config.siteManualExternalAppliedKeys.sort(), [manual.rowKey(idA), manual.rowKey(idB)].sort());
+  assert.equal(manual.syncExternalReadCount(s), 5);
+});
+
+test('旧标量含旧待确认身份且首次直接新增成功：新标记不占旧额度、只新增一份', () => {
+  const s = blank();
+  s.config.siteExternalRead = 6;
+  s.config.siteManualExternalApplied = 2;
+  s.siteManualReviews = [
+    { identity: idA, score: 0.5, maxScore: 12, status: 'submitting' },
+    { identity: idB, score: 1, maxScore: 12, status: 'verified' },
+    { identity: idC, score: 0.5, maxScore: 12, status: manual.VERIFIED, externalCounted: true }
+  ];
+  assert.equal(manual.syncExternalReadCount(s), 7);
+  const keys = s.config.siteManualExternalAppliedKeys.slice().sort();
+  assert.deepEqual(keys, [manual.rowKey(idA), manual.rowKey(idB), manual.rowKey(idC)].sort());
+  assert.equal(manual.find(s, idA).externalCounted, true);
+  assert.equal(manual.find(s, idB).externalCounted, true);
+  assert.equal(manual.find(s, idC).externalCounted, true);
+  assert.equal(manual.syncExternalReadCount(s), 7);
 });

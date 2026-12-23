@@ -137,11 +137,37 @@
   function syncExternalReadCount(session) {
     if (!session || typeof session !== 'object') return 0;
     if (!session.config || typeof session.config !== 'object') session.config = {};
-    var appliedKeys = Array.isArray(session.config.siteManualExternalAppliedKeys)
-      ? session.config.siteManualExternalAppliedKeys.map(text).filter(Boolean) : [];
+    var hasAppliedKeys = Array.isArray(session.config.siteManualExternalAppliedKeys);
+    var appliedKeys = hasAppliedKeys ? session.config.siteManualExternalAppliedKeys.map(text).filter(Boolean) : [];
     var applied = {};
     appliedKeys.forEach(function (key) { applied[key] = true; });
     var previous = Math.max(0, Math.floor(Number(session.config.siteExternalRead) || 0));
+    var legacyApplied = !hasAppliedKeys ? Math.max(0, Math.floor(Number(session.config.siteManualExternalApplied) || 0)) : 0;
+    if (!hasAppliedKeys && legacyApplied > 0) {
+      // 旧版只记一个“已入账条数”的标量，旧 VERIFIED 已经算进了 siteExternalRead。
+      // 升级时一次性把被这个标量覆盖的身份转成集合成员，只建立集合，不再加任何份数。
+      var existing = records(session);
+      var seeded = [];
+      function seed(rec) {
+        var key = rowKey(rec);
+        if (!key || applied[key] || seeded.length >= legacyApplied) return;
+        applied[key] = true; seeded.push(key); appliedKeys.push(key);
+      }
+      // externalCounted:true 是升级后本次成功写入才带的新标记，不占旧标量的额度。
+      // 当前仍为 VERIFIED 的最确定是旧标量覆盖的身份；有历史确认痕迹的优先。
+      existing.filter(function (r) { return r.status === VERIFIED && r.externalCounted !== true; }).forEach(seed);
+      existing.filter(function (r) { return r.status !== VERIFIED && r.externalCounted !== true && (r.verifiedAt || r.verifiedScore != null); }).forEach(seed);
+      // 极旧记录在更正时被整条覆盖，可能没留下确认痕迹；用旧标量剩余额度把已有身份补齐。
+      // 只迁移已有身份，不用额度虚增已阅份数；后续真正的新身份才允许增加。
+      existing.filter(function (r) { return r.status !== VERIFIED && r.externalCounted !== true; }).forEach(seed);
+      if (seeded.length && Array.isArray(session.siteManualReviews)) {
+        session.siteManualReviews.forEach(function (raw) {
+          var rec = normalizeRecord(raw);
+          if (rec && applied[rowKey(rec)]) raw.externalCounted = true;
+        });
+      }
+      session.config.siteManualExternalAppliedKeys = appliedKeys;
+    }
     var added = 0;
     records(session).forEach(function (rec) {
       if (rec.status !== VERIFIED || rec.externalCounted !== true) return;
