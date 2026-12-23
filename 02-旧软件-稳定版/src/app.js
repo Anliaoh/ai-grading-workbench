@@ -1326,8 +1326,11 @@ function pulseNum(el) {
   void el.offsetWidth;   // 强制重排，动画才能重放
   el.classList.add('num-pulse');
 }
-// 实时数字的视图适配器：只把主进程快照写到现有数字/文字。调度、单飞和与重统计的互斥
-// 由 live-stats/controller.js 独立管理；这里不读会话文件、不写成绩、不重绘记录/图片。
+// 批内回写只更新轻量进度文字，以前的卡片/副标题要等整轮结束才 refreshStats，
+// 会长时间停在旧数字。这里每秒向主进程要一份新的统计快照，只改数字和文字，
+// 不重载 session、不重绘记录/图片，也不触发复核、预判等重活。
+let liveStatsBusy = false;
+let fullStatsInFlight = false;
 function applyLiveStats(st) {
   if (!st || !st.ok || !currentView || currentView.archived) return;
   noteDoneSample(st.speedDone != null ? st.speedDone : st.done);
@@ -1414,14 +1417,14 @@ function applyLiveStats(st) {
   }
   updateStartButton();
 }
-const liveStatsController = window.LiveStatsController.create({
-  intervalMs: 1000,
-  fetchStats: () => window.api.sessionStats(),
-  apply: st => applyLiveStats(st),
-  canUse: () => !!(window.api.sessionStats && currentView && !currentView.archived && !document.hidden
-    && (running || recheckRunning || Number((currentView.canonical || {}).awaitingRescore || 0) > 0))
-});
-window.__liveStatsSync = liveStatsController; // 只读诊断：状态/最近耗时/成功失败次数
+async function syncLiveStats() {
+  if (liveStatsBusy || fullStatsInFlight || !window.api.sessionStats || !currentView || currentView.archived || document.hidden) return;
+  liveStatsBusy = true;
+  try {
+    const st = await window.api.sessionStats();
+    if (st && st.ok) applyLiveStats(st);
+  } catch (e) {} finally { liveStatsBusy = false; }
+}
 
 async function refreshStatsInner(force) {
   if (!window.api.sessionStats) return null;
@@ -1603,7 +1606,9 @@ async function refreshStatsInner(force) {
 }
 
 async function refreshStats(force) {
-  return await liveStatsController.runExclusive(() => refreshStatsInner(force));
+  if (liveStatsBusy || fullStatsInFlight) return null;
+  fullStatsInFlight = true;
+  try { return await refreshStatsInner(force); } finally { fullStatsInFlight = false; }
 }
 
 // 回写期间的后台数字刷新：同一时刻只留一个统计任务，期间再有新分也只补跑一轮。
@@ -14040,11 +14045,12 @@ registerStageJob({
 });
 setInterval(() => { stageDispatcherTick().catch(() => {}); }, 500);
 // 批改/回写在跑时，卡片与副标题跟随主进程的轻量快照（约 1 秒）；切回前台立即补一次。
-liveStatsController.start();
+setInterval(() => {
+  if (running || offlineOn() || recheckRunning) syncLiveStats();
+}, 1000);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) liveStatsController.tick();
+  if (!document.hidden && (running || offlineOn() || recheckRunning)) syncLiveStats();
 });
-window.addEventListener('beforeunload', () => liveStatsController.stop());
 // 调试探针：只读查看当前阶段和注册模块，不参与业务流程。
 window.__stageDebug = () => ({
   stage: pipelineStageName(),
