@@ -9,6 +9,7 @@ const crypto = require('crypto');
 const SiteControlReview = require('./src/site-control/review.js');
 const RecheckState = require('./src/recheck/state.js');
 const GradingState = require('./src/grading/state.js');
+const GradingMachine = require('./src/grading/machine.js');
 const RecordsPackage = require('./src/records/package.js');
 const SiteAdapters = require('./src/site-adapters/index.js');
 
@@ -5553,15 +5554,12 @@ ipcMain.handle('session-recheck-apply', (e, p) => {
     // 伪装成一份刚判完的离线卷，并进主循环的 offline-rescore-plan 批量回评，
     // 不另开回评窗口（原来只有 classifyRecheck 走这条，现在所有一评阶段的 AI 卷都走）。
     const now = new Date().toISOString();
-    rec.offlineState = OFFLINE_GRADED;
-    rec.offlineScore = score;
+    // 复核改分：分数已变，状态机进入待回写并递增代号；旧分的写回证明失效。
+    GradingMachine.apply(rec, { type: 'require-writeback', score, at: now });
     rec.offlineAt = now;
     rec.offlineQueuedAt = rec.offlineQueuedAt || now;
     rec.offlineResolvedBy = p && p.classifyRecheck ? '同类卷复核' : '一评复核改分';
     if (p && p.classifyRecheck) rec.classifyRecheckAuto = true;
-    // 这次改分还没有回写网站。旧分的 offlineRescoredAt/siteSubmitState 只能代表旧提交，
-    // 不能继续冒充新分的成功凭据，否则统计会提前结账，旧结果重放也会把它改回 rescored。
-    delete rec.offlineRescoredAt;
     rec.classifyRecheckSynced = false;
   }
   // 老师 2026-12-03 21:17：按判例改的同类卷打标注——老师在同类卷里能看到
@@ -5687,8 +5685,7 @@ function applyThirdOpinions(s, p) {
     rec.siteSyncPending = false;
     {
       const now = new Date().toISOString();
-      rec.offlineState = OFFLINE_GRADED;
-      rec.offlineScore = winner;
+      GradingMachine.apply(rec, { type: 'require-writeback', score: winner, at: now });
       rec.offlineAt = now;
       rec.offlineQueuedAt = rec.offlineQueuedAt || now;
       rec.offlineResolvedBy = '三评多数决';
@@ -6598,7 +6595,7 @@ function runOfflineDispatch() {
       points: pts.length ? pts.map(x => ({ id: x.id, max: x.max, got: x.got })) : undefined
     };
     if (!appendJsonl(OFFLINE_INDEX, row)) continue;
-    r.offlineState = OFFLINE_SENT;
+    GradingMachine.apply(r, { type: 'dispatch', at });
     r.offlineLane = part;
     r.offlineSentAt = at;
     sent++;
@@ -6659,7 +6656,7 @@ function applyOfflineResult(s, byNo, x, max) {
       r.hardRoutedAt = null;
       // F116：难卷路复评仍判不了 → 这时才正式算难卷（进难卷数/列表、等老师定分）。
       // 一评判不了时的 hard-review 独立池不算难卷，只有走到这里才标 hard+undecided。
-      r.offlineState = OFFLINE_UNDECIDED;
+      GradingMachine.apply(r, { type: 'ai-undecidable', state: OFFLINE_UNDECIDED, at: new Date().toISOString() });
       r.hard = true;
       r.pendingReview = true;
       r.source = '待教师批改';
@@ -6682,8 +6679,8 @@ function applyOfflineResult(s, byNo, x, max) {
       return 0;
     }
     const score = Math.max(0, Number.isFinite(max) && max > 0 ? Math.min(max, hs) : hs);
-    r.offlineState = OFFLINE_GRADED;
-    r.offlineScore = score;
+    const hardAt = new Date().toISOString();
+    GradingMachine.apply(r, { type: 'ai-scored', score, at: hardAt });
     r.offlineWhy = String(x.why || '难卷单点快判').slice(0, 300);
     r.offlineRawPoints = normPoints(x && x.points);
     r.ruleKey = String(x.ruleKey || '').slice(0, 200);
@@ -6696,7 +6693,7 @@ function applyOfflineResult(s, byNo, x, max) {
     r.recheckState = '';
     r.pendingReview = false;
     r.score = null;
-    r.offlineAt = new Date().toISOString();
+    r.offlineAt = hardAt;
     return 1;
   }
   if (x && String(x.kind || '') === 'reason') {
@@ -6740,22 +6737,35 @@ function applyOfflineResult(s, byNo, x, max) {
   // 它当成已提交。复核改分后 siteSubmitState 仍是上一次旧分的 submitted，
   // 旧代码据此强制改回 rescored 并沿用旧 offlineRescoredAt，造成“已写回”的假象。
   if (first && first.offlineState === OFFLINE_GRADED) return 0;
-  // F121：已提交网站的真分卷不许被"另一路判不了"的旧行打成 undecided（重启重放会触发）。
-  // 直接归一化回去、跳过后续所有改状态的分支，和下面 r 路径的守卫同一口径。
-  if (first && first.siteSubmitState === 'submitted' && first.offlineScore != null
-      && Number.isFinite(Number(first.offlineScore))) {
-    if (first.offlineState !== OFFLINE_RESCORED || first.score == null) {
-      first.offlineState = OFFLINE_RESCORED;
-      first.score = Number(first.offlineScore);
-      try { saveSession(s); } catch (e) {}
-    }
-    return 0;
-  }
+  // 旧版这里用 siteSubmitState==='submitted' + offlineScore 把旧分"恢复"成 rescored。
+  // 那只能证明旧分曾提交，不能证明当前分数已写回；已由状态机删除，不再恢复。
   // 自动归一化：同卷重复分数行、迟到理由行不进复核队列，只记可追溯日志。
   const autoFixFile = path.join(OFFLINE_ROOT, 'auto-fix.jsonl');
   const autoFix = (action, detail) => {
     try { appendJsonl(autoFixFile, { at: new Date().toISOString(), no, action, detail: String(detail || '').slice(0, 160) }); } catch (e) {}
   };
+  // 已写回的终态（rescored）只受理冲突记录与复核标记，任何重放的 AI 结论都不能改分改态。
+  if (first && first.offlineState === OFFLINE_RESCORED) {
+    const incR = x && x.decidable === false ? null : (x && x.score == null ? NaN : Number(x.score));
+    const curR = Number(first.offlineScore);
+    const conflictR = (incR === null) || !Number.isFinite(incR) || Math.abs(incR - curR) > 1e-9;
+    if (conflictR) {
+      const noteR = `已写回 ${Number.isFinite(curR) ? curR + ' 分' : '真分'}后又读到不同结论：`
+        + (incR === null || !Number.isFinite(incR) ? '另一路判不了' : `另一路判 ${incR} 分`);
+      first.offlineConflict = noteR.slice(0, 300);
+      autoFix('conflict-recorded', noteR);
+      // 有依据时自动复核，不交老师；真分不动，复核改分必须走 require-writeback 重新回写。
+      if (!/^教师/.test(String(first.source || ''))) {
+        first.needsRecheck = true;
+        first.recheckState = '';
+        first.recheckDoubt = noteR.slice(0, 200);
+        first.allReviewed = false;
+      }
+      return 1;
+    }
+    autoFix('duplicate-score-ignored', `已写回 ${curR} 分，迟到同分或重放`);
+    return 0;
+  }
   if (first && Number.isFinite(Number(first.offlineScore)) && first.offlineState !== OFFLINE_UNDECIDED) {
     // 但「两路结论不一样」不能悄悄吞掉（实测 414577956：一路判 0 分、一路判不了，
     // 0 分赢了并且已经回评到网站，老师根本不知道有人反对）。
@@ -6773,7 +6783,7 @@ function applyOfflineResult(s, byNo, x, max) {
       if (Number.isFinite(inc) && inc === cur) return 0;
       autoFix('same-lane-rescore', `原 ${cur} 分 → ${String(inc)} 分`);
       if (!Number.isFinite(inc) || inc === null) {
-        first.offlineState = OFFLINE_UNDECIDED;
+        GradingMachine.apply(first, { type: 'ai-undecidable', state: OFFLINE_UNDECIDED, at: new Date().toISOString() });
         first.offlineDoubt = String((x && (x.doubt || x.why)) || '同路改判为判不了').slice(0, 200);
         first.offlinePlaceholder = true;
         first.hard = true;
@@ -6784,8 +6794,9 @@ function applyOfflineResult(s, byNo, x, max) {
         first.recheckWhy = first.offlineDoubt;
         first.needsRecheck = true;
       } else {
-        first.offlineScore = inc;
-        first.score = inc;
+        // 同路改判：新分必须重新回写网站；旧分写回证明随之失效（代号递增）。
+        GradingMachine.apply(first, { type: 'ai-scored', score: inc, at: new Date().toISOString() });
+        first.score = null;
         first.offlineWhy = String((x && (x.why || x.doubt)) || '').slice(0, 300);
         if (Array.isArray(x && x.points) && x.points.length) first.offlineRawPoints = normPoints(x.points);
         first.offlineConflict = '';
@@ -6805,7 +6816,7 @@ function applyOfflineResult(s, byNo, x, max) {
       const note = `两路判定不一致：先到 ${cur} 分（${String(first.offlineWhy || '').slice(0, 60)}）；${other}`
         + `（${String((x && (x.doubt || x.why)) || '').slice(0, 60)}）`;
       if (first.offlineState !== OFFLINE_RESCORED) {
-        first.offlineState = OFFLINE_UNDECIDED;
+        GradingMachine.apply(first, { type: 'ai-undecidable', state: OFFLINE_UNDECIDED, at: new Date().toISOString() });
         first.offlineDoubt = note.slice(0, 200);
         first.offlinePlaceholder = true;
         first.hard = true;
@@ -6835,19 +6846,8 @@ function applyOfflineResult(s, byNo, x, max) {
   }
   const r = byNo.get(no);
   if (!r || r.offlineState === OFFLINE_RESCORED) return 0;
-  // F121（2026-12-07 22:15，老师定）：真分已交网站的卷绝不许被重放的旧结果打回。
-  // 实测软件重启后 result.jsonl 旧行重放，把 21 份 site=submitted/offlineScore 有值的卷
-  // 从 rescored 打成 graded/undecided 且清空 score（done 959→938）。这里统一硬守卫：
-  // 已提交网站 + 有真分 = 事实上的 rescored，任何旧行都不能改它的状态和分数。
-  if (r.siteSubmitState === 'submitted' && r.offlineScore != null
-      && Number.isFinite(Number(r.offlineScore)) && !r.offlineResolvedBy) {
-    if (r.offlineState !== OFFLINE_RESCORED || r.score == null || !Number.isFinite(Number(r.score))) {
-      r.offlineState = OFFLINE_RESCORED;
-      r.score = Number(r.offlineScore);
-      try { saveSession(s); } catch (e) {}
-    }
-    return 0;
-  }
+  // 旧版 F121 用 siteSubmitState==='submitted' + offlineScore 强行判成事实上的 rescored。
+  // 那只是旧提交痕迹，新分改判后同样为真，会把待回写的卷误认成已写回；已交给状态机，不再恢复。
   const at = new Date().toISOString();
   r.offlineAt = at;
   r.offlineWhy = String((x && x.why) || '').slice(0, 300);
@@ -6874,7 +6874,7 @@ function applyOfflineResult(s, byNo, x, max) {
     // F116（2026-12-07 21:21，老师定口径）：一评价子判不了 ≠ 难卷。
     // 只写快判卡交给难卷路复评，卷进独立池 hard-review——不算难卷数、不进难卷列表、不等老师定分。
     // 只有难卷路复评后仍判不了（hard-result 的 decidable=false 分支），才标 hard+undecided 进难卷列表。
-    r.offlineState = OFFLINE_HARD_REVIEW;
+    GradingMachine.apply(r, { type: 'ai-undecidable', state: OFFLINE_HARD_REVIEW, at });
     r.offlineDoubt = String((x && (x.doubt || x.why)) || '离线子代理判不了').slice(0, 200);
     r.offlinePlaceholder = true;
     r.hard = false;                 // 一评不算难卷
@@ -6887,7 +6887,7 @@ function applyOfflineResult(s, byNo, x, max) {
     // 静态 8+2 路没有动态难卷路：一评判不了就直接进难卷/待教师定分，
     // 留到尾卷期由老师逐份给分，再走回评写网站（老师 2026-12-16 定）。
     if (s && s.offlinePhase) {
-      r.offlineState = OFFLINE_UNDECIDED;
+      GradingMachine.apply(r, { type: 'ai-undecidable', state: OFFLINE_UNDECIDED, at });
       r.hard = true;
       r.pendingReview = true;
       r.source = '待教师批改';
@@ -6905,8 +6905,7 @@ function applyOfflineResult(s, byNo, x, max) {
   score = Math.max(0, score);
   // 同一份被重复读到：同一个分不算「新判」，否则进度条会越走越多
   const same = r.offlineState === OFFLINE_GRADED && Number(r.offlineScore) === score;
-  r.offlineState = OFFLINE_GRADED;
-  r.offlineScore = score;
+  GradingMachine.apply(r, { type: 'ai-scored', score, at });
   // 回查 old result.jsonl 时，这条结论不一定来自原先派活的 offlineLane。
   // 记住实际来源路，之后同路改判才能按“最后一条为准”，不会误判成两路冲突。
   const resultLane = Number(x && x.__lane);
@@ -7474,7 +7473,7 @@ function rescueDeadLaneWork(s) {
       if (r.offlineState !== OFFLINE_SENT) continue;
       const sentAt = r.offlineSentAt ? Date.parse(r.offlineSentAt) : NaN;
       if (Number.isFinite(sentAt) && nowMs - sentAt < 4 * 60 * 1000) continue;  // 4分钟内可能还在判
-      r.offlineState = OFFLINE_WAIT;
+      GradingMachine.apply(r, { type: 'requeue', at: new Date().toISOString() });
       r.offlineLane = null;
       r.offlineSentAt = null;
       r.offlineRescueRequeued = new Date().toISOString();
@@ -7783,7 +7782,7 @@ function runOfflinePoll() {
   for (const r of offlineRecs(s)) {
     if (r.offlineState !== OFFLINE_SENT) continue;
     if (indexed.has(String(r.no))) continue;
-    r.offlineState = OFFLINE_WAIT;
+    GradingMachine.apply(r, { type: 'requeue', at: new Date().toISOString() });
     r.offlineLane = null;
     r.offlineSentAt = null;
     recovered++;
@@ -8105,44 +8104,54 @@ ipcMain.handle('offline-rescue-fake-submitted', () => {
   // 误退回 graded/unknown。tailSubmitProofAt 是成功提交时独立回读后才落盘的证据：
   // 有它就直接恢复“已提交”，不重新提交，也不让普通回评再碰尾卷。
   for (const r of s.records) {
-    if (!r || !r.tailDirect || r.siteSubmitted || !r.tailSubmitProofAt) continue;
-    r.siteSubmitted = true;
-    r.siteSubmitState = 'submitted';
-    r.offlineState = OFFLINE_RESCORED;
-    r.offlineRescoredAt = r.offlineRescoredAt || r.tailSubmitProofAt;
+    if (!r || !r.tailDirect || !r.tailSubmitProofAt) continue;
+    if (GradingMachine.validProof(r)) continue;
+    // 独立回读证明 tailSubmitProofAt → 尾卷直交的合法凭证（kind=tail-direct），
+    // 即使旧版本漏写 offlineRescoredAt 或 siteSubmitted 也能由状态机恢复。
+    const proofAt = (typeof r.tailSubmitProofAt === 'string' && Number.isFinite(Date.parse(r.tailSubmitProofAt)))
+      ? r.tailSubmitProofAt : new Date().toISOString();
+    const tailScore = (r.score !== null && r.score !== undefined && r.score !== '' && Number.isFinite(Number(r.score)))
+      ? Number(r.score) : undefined;
+    const restored = GradingMachine.apply(r, {
+      type: 'teacher-direct',
+      score: tailScore,
+      kind: 'tail-direct',
+      at: proofAt,
+      by: '教师'
+    });
+    if (!restored.ok) continue;
     r.offlineResolvedBy = r.offlineResolvedBy || '教师';
-    r.submittedAt = r.submittedAt || r.tailSubmitProofAt;
+    r.submittedAt = r.submittedAt || proofAt;
     recovered++;
   }
   if (recovered) saveSession(s);
+  // 兼容归一化：只有具备有效证明的 rescored 才保留。历史假成功（没有成功时间戳、
+  // 旧分提交标记残留、同类卷复核新分尚未回写）由状态机退回待回写 graded；
+  // siteSubmitState==='submitted' 或旧 offlineScore 再也不能把任何卷恢复成 rescored。
+  const fixAt = new Date().toISOString();
+  let normalized = 0;
   for (const r of s.records) {
-    if (r && (r.tailDirect || r.tailPred || r.tailConfirm)) continue; // 尾卷有独立提交证据，不归普通回评假成功修复管
-    if (!r || r.offlineState !== OFFLINE_RESCORED) continue;
-    // 复核改分的新分尚未回写：旧提交留下的 submitted/offlineRescoredAt 不是新分的证据。
-    // 恢复为待回写，后续必须经严格回评成功后由 session-offline-score 结账。
-    if (r.classifyRecheckAuto && !r.classifyRecheckSynced) {
-      r.offlineState = OFFLINE_GRADED;
-      delete r.offlineRescoredAt;
-      if (!r.offlineAt) r.offlineAt = new Date().toISOString();
-      fixed++;
-      continue;
+    if (!r) continue;
+    const wasRescored = r.offlineState === OFFLINE_RESCORED;
+    const wasAutoUnsynced = !!(r.classifyRecheckAuto && !r.classifyRecheckSynced);
+    const gmCompat = GradingMachine.apply(r, { type: 'compat', at: fixAt });
+    if (gmCompat.changed) normalized++;
+    if (!wasRescored || r.offlineState === OFFLINE_RESCORED) continue;
+    if (r.tailDirect || r.tailPred || r.tailConfirm) continue; // 尾卷有独立提交证据，不归普通回评假成功修复管
+    // 复核改分的新分尚未回写：退回待回写，后续必须经严格回评成功后由 session-offline-score 结账。
+    if (!wasAutoUnsynced && (/教师/.test(String(r.source || '')) || r.offlineResolvedBy === '教师')) {
+      // 老师定分的历史假成功不再静默跳过：上面已由状态机退回 graded 重新回写，
+      // 保留原分等待严格回评结账，这里只记录不再恢复成 rescored。
+      skipped.push(String(r.no));
     }
-    const sc = r.score != null ? r.score : r.offlineScore;
-    if (!Number.isFinite(Number(sc))) continue;              // 没真分不碰
-    if (r.offlineRescoredAt) continue;                        // 有回评成功时间戳=真成功，不动
-    if (/教师/.test(String(r.source || '')) || r.offlineResolvedBy === '教师') { skipped.push(String(r.no)); continue; } // 老师定分不碰
-    r.offlineState = OFFLINE_GRADED;
-    r.offlineScore = Number(sc);                              // 保住真分，重回评要用
-    r.siteSubmitted = false;
-    r.siteSubmitState = 'unknown';
-    delete r.submittedAt;
-    delete r.offlineRescoredAt;
-    r.offlineAt = new Date().toISOString();                    // 让 rescore-plan 按等待时间排序能捞到
-    delete r.reviewNote; delete r.reviewNoteAt;               // 清掉旧的误报失败记录
+    if (!r.offlineAt || !wasAutoUnsynced) r.offlineAt = fixAt; // 让 rescore-plan 按等待时间排序能捞到
+    delete r.reviewNote; delete r.reviewNoteAt;                 // 清掉旧的误报失败记录
     fixed++;
   }
-  if (fixed) saveSession(s);
-  return { ok: true, fixed, recovered, skipped: skipped.length, view: buildView(s) };
+  // compat 也可能只清理了残留在非 rescored 记录上的旧证明/非法代号，或把尾卷假成功退回
+  // graded；这些归一化同样必须落盘，否则每次读档都会重新坏一遍。
+  if (fixed || normalized) saveSession(s);
+  return { ok: true, fixed, recovered, normalized, skipped: skipped.length, view: buildView(s) };
 });
 
 ipcMain.handle('offline-rescore-plan', () => {
@@ -8201,6 +8210,7 @@ ipcMain.handle('offline-rescore-plan', () => {
     items: graded.map(r => ({
       no: String(r.no),
       score: Number(r.offlineScore),
+      generation: GradingMachine.generation(r),
       paperSecret: String(r.paperSecret || ''),
       submittedAt: String(r.submittedAt || ''),
       createdAt: String(r.createdAt || '')
@@ -8219,22 +8229,34 @@ ipcMain.handle('session-offline-score', (e, p) => {
   const no = String((p && p.no) || '');
   const rec = (s.records || []).find(r => String(r.no) === no);
   if (!rec) return { ok: false, error: '未找到该答卷' };
-  // 回评没写进去时，把原因落到记录上（不改分、不改状态）。
+  // 回评没写进去时，把原因落到记录上（不改分）。
   // 只弹一条「N 份没写进去」的 toast 是不够的：老师一转身就找不到是哪几份、为什么，
   // 而这类卷恰恰要老师手工去网站补提交（大多是当初 0 分没交上，压根不在回评列表里）。
   if (p && p.failNote) {
-    rec.reviewNote = String(p.failNote).slice(0, 200);
-    rec.reviewNoteAt = new Date().toISOString();
-    // 不再把假成功标记留在记录上；必须重新进入待回写队列。
-    if (rec.offlineState === OFFLINE_RESCORED) {
-      rec.offlineState = OFFLINE_GRADED;
-      delete rec.offlineRescoredAt;
+    const failAt = new Date().toISOString();
+    // 回写失败：仅当这份卷仍处于待回写 graded 且代号匹配时，状态机才清掉证明、递增代号；
+    // 已凭有效证明结案的 rescored 或已被新一次改分重排的卷，迟到的失败回执直接忽略且不记误报。
+    const marked = GradingMachine.apply(rec, { type: 'writeback-failed', generation: p.generation, at: failAt });
+    if (marked.ok) {
+      rec.reviewNote = String(p.failNote).slice(0, 200);
+      rec.reviewNoteAt = failAt;
+      saveSession(s);
+      return { ok: true, noted: true };
     }
-    saveSession(s);
-    return { ok: true, noted: true };
+    return { ok: true, noted: false, stale: true, reason: marked.reason || 'ignored' };
   }
   const score = Number(p && p.score);
   if (!Number.isFinite(score)) return { ok: false, error: '分数不合法' };
+  // 回写成功结账必须带当前代号：同一份卷改分/失败退回后，迟到的旧回写结果不能冒充新分已写回。
+  if (rec.offlineState === OFFLINE_GRADED && !(p && Number.isFinite(Number(p.generation)))) {
+    return { ok: false, error: '缺少回写代号，已拒绝结账，请重新回评', code: 'generation-required' };
+  }
+  const settleAt = new Date().toISOString();
+  const settled = GradingMachine.apply(rec, { type: 'writeback-success', score, generation: p && p.generation, at: settleAt });
+  if (!settled.ok) {
+    saveSession(s);
+    return { ok: false, error: '回写结果已过期或与当前分数不一致，已拒绝结账，请重新回评', code: settled.reason || 'stale-writeback' };
+  }
   const pts = normPoints(rec.offlineRawPoints);
   const teacherDecided = rec.offlineResolvedBy === '教师' || /教师/.test(String(rec.source || ''));
   rec.aiScore = score;
@@ -8261,10 +8283,7 @@ ipcMain.handle('session-offline-score', (e, p) => {
   // 保留来源既为速度/统计如实归属，也防止复核逻辑把教师分当成AI分再处理。
   rec.source = teacherDecided ? '教师回评' : OFFLINE_DONE_SRC;
   rec.pendingReview = false;
-  rec.siteSubmitted = true;
-  rec.siteSubmitState = 'submitted';
-  rec.offlineState = OFFLINE_RESCORED;
-  rec.offlineRescoredAt = new Date().toISOString();
+  // 状态、终分、写回证明（kind=writeback，绑定本次代号）已由状态机写入。
   delete rec.reviewNote;
   delete rec.reviewNoteAt;
   // 这一步就是「回评写成功之后结账」：分数已经在网站上了，待同步标记必须在这里结掉。
@@ -8392,7 +8411,7 @@ ipcMain.handle('offline-reset', () => {
     } else {
       r.offlineDoubt = '老师关掉了离线并行批改，这份要人工看';
     }
-    r.offlineState = OFFLINE_UNDECIDED;
+    GradingMachine.apply(r, { type: 'reset', at });
     r.score = null;
     r.hard = true;
     r.pendingReview = true;
@@ -9402,13 +9421,16 @@ function repairOfflineFlags(s) {
       changed = true;
     }
     if (!r.offlineState) continue;
+    // 每次读会话时兼容归一化：失效的写回证明（老假成功、旧分提交残留、同类卷未同步新分）退回待回写。
+    const gmCompat = GradingMachine.apply(r, { type: 'compat' });
+    if (gmCompat.changed) changed = true;
     if (r.offlineState !== OFFLINE_UNDECIDED && r.pendingReview && !r.hard && !r.zeroSubmit) {
       r.pendingReview = false;
       changed = true;
     }
     if (r.offlineState === OFFLINE_GRADED && !Number.isFinite(Number(r.offlineScore))) {
-      r.offlineState = OFFLINE_SENT;
-      changed = true;
+      const gmRepair = GradingMachine.apply(r, { type: 'repair-no-score-sent' });
+      if (gmRepair.ok) changed = true;
     }
   }
   return changed;
@@ -10666,7 +10688,9 @@ ipcMain.handle('collect-prepare-dispatch', () => {
       if (!appendJsonl(OFFLINE_INDEX, row)) continue;
       // F284：设回 wait（待派）而不是 sent——让随后的 offlineDispatch 真正生成 dispatch.json 任务。
       // 之前设 sent 导致 runOfflineDispatch 认为已派过、sent=0、dispatch 任务空，子代理认不到活。
-      r.offlineState = 'wait'; r.offlineLane = part; r.offlineSentAt = at;
+      // 新收集的卷进入状态机 wait（已存在的状态不重初始化；旧记录缺代号由状态机兼容补 0）。
+      if (!r.offlineState) GradingMachine.apply(r, { type: 'init', state: OFFLINE_WAIT, at });
+      r.offlineLane = part; r.offlineSentAt = at;
     }
     saveSession(s);
     // F288（老师 12-15「红框和分类单独派一路一直跑」）：2期派活指令必须齐全——
@@ -10723,11 +10747,18 @@ ipcMain.handle('session-record', (e, p) => {
         dup.image = String(p.image || dup.image || '');
         dup.paperUrl = String(p.paperUrl || dup.paperUrl || '');
         dup.paperTitle = String(p.paperTitle || dup.paperTitle || '');
+        const dupAt = new Date().toISOString();
         dup.siteSubmitted = false;
         dup.siteSubmitState = 'unknown';
         dup.submittedAt = null;
-        if (dup.offlineState === OFFLINE_RESCORED) dup.offlineState = OFFLINE_GRADED;
-        else if (dup.offlineState === OFFLINE_SENT || dup.offlineState === OFFLINE_WAIT) dup.offlineState = OFFLINE_GRADED;
+        // 网站又把同一份发下来（上次 0 分没落地）：有分的一律进待回写重新回评，
+        // 旧写回证明作废、代号递增；状态机不允许把已写回的新分静默降级。
+        if (dup.offlineState === OFFLINE_RESCORED || dup.offlineState === OFFLINE_SENT || dup.offlineState === OFFLINE_WAIT) {
+          const scoreOf = v => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v))) ? Number(v) : NaN;
+          const dupScore = Number.isFinite(scoreOf(dup.offlineScore)) ? scoreOf(dup.offlineScore) : scoreOf(dup.score);
+          if (Number.isFinite(dupScore)) GradingMachine.apply(dup, { type: 'require-writeback', score: dupScore, at: dupAt });
+          else GradingMachine.apply(dup, { type: 'compat', at: dupAt });
+        }
         dup.offlinePlaceholder = true;
         saveSession(s);
         return { ok: true, dup: true, record: dup, view: buildView(s) };
@@ -10764,13 +10795,14 @@ ipcMain.handle('session-record', (e, p) => {
     tailPred: !!p.tailPred || undefined,
     tailConfirm: !!p.tailConfirm || undefined,
     // 离线队列状态机（见 offline-* 一节）：这份卷过完卷就等一路子代理来接
-    offlineState: offlineWait ? OFFLINE_WAIT : undefined,
     offlineQueuedAt: offlineWait ? new Date().toISOString() : undefined,
     siteSubmitted: false,
     siteSubmitState: 'unknown',
     createdAt: new Date().toISOString()
   };
   s.records.push(rec);
+  // 离线占位卷初始状态由状态机写入（wait，代号=1）；非离线卷不进入离线状态机。
+  if (offlineWait) GradingMachine.apply(rec, { type: 'init', state: OFFLINE_WAIT, at: rec.createdAt });
   s.counters.totalDone++;
   // 离线过卷这一遍先不动闸门计数：这时候记录上的分还是占位的 0 分，
   // 拿它去抽检等于让老师看一堆「0 分」的假结论。等真分回评写回来再算（session-offline-score）。
@@ -11031,7 +11063,6 @@ ipcMain.handle('tail-direct-fetch', async () => {
       no,
       score: null, aiScore: null,
       reason: '', offlineWhy: '',
-      offlineState: 'undecided',
       source: '尾卷待老师判',
       tailDirect: true, tailPred: true,
       image: r.dataURL,
@@ -11044,6 +11075,8 @@ ipcMain.handle('tail-direct-fetch', async () => {
       createdAt: new Date().toISOString()
     };
     (s.records || (s.records = [])).push(rec);
+    // 尾卷直判新建即 undecided（手写分待老师定）；由状态机初始化，代号=1。
+    GradingMachine.apply(rec, { type: 'init', state: OFFLINE_UNDECIDED, at: rec.createdAt });
     saveSession(s);
     return { ok: true, no, image: r.dataURL, reused: false, record: rec };
   } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
@@ -11091,23 +11124,19 @@ ipcMain.handle('tail-direct-submit', async (e, p) => {
     return { ok: false, unverified: true, error: (proof && proof.error) || '提交后未能确认网站收分，本地没有记为已提交' };
   }
   tailDiag('submit-proof', { no, by: proof.by, readCount: proof.status && proof.status.readCount, pathname: proof.status && proof.status.pathname });
-  rec.score = score;
+  const tailAt = new Date().toISOString();
   rec.aiScore = null;
   rec.reason = String((p && p.reason) || '').slice(0, 300);
-  rec.offlineState = 'rescored';
-  rec.offlineScore = score;
   rec.tailDirect = true;
   rec.tailConfirm = true;
-  rec.siteSubmitted = true;
-  rec.siteSubmitState = 'submitted';
-  rec.submittedAt = new Date().toISOString();
-  // 尾卷成功也必须记下回评完成时间：否则 offline-rescue-fake-submitted 会把它当作
-  // “假成功”退回 graded 并清掉 siteSubmitted，老师就会反复看到同一份“已确认待交”。
-  rec.offlineRescoredAt = rec.submittedAt;
-  rec.offlineResolvedBy = '教师';
+  rec.submittedAt = tailAt;
   rec.tailSubmitProof = proof.by;
-  rec.tailSubmitProofAt = rec.submittedAt;
+  rec.tailSubmitProofAt = tailAt;
   rec.source = '老师直接判尾卷';
+  // 尾卷直交成功：这次已拿到网站独立回读证明（proof.by），由状态机写入终态与
+  // 带 tail-direct 证明的 offlineProof（绑定当前代号）；不再手写 offlineRescoredAt/siteSubmitState。
+  GradingMachine.apply(rec, { type: 'teacher-direct', kind: 'tail-direct', score, at: tailAt, by: '教师' });
+  rec.offlineResolvedBy = '教师';
   // F179：AI 同步跟进——老师判分就是这个卷的权威口径，AI 立刻按它补三件事，不用老师再操作：
   // ① 红框：按老师分数画（queueTailAnnotate 会按 score 补得分点、写 tail-tasks 给红框路）
   // ② 分类：唤醒唯一分类 agent，把这份按老师分数归到同类卷组
@@ -11956,10 +11985,13 @@ ipcMain.handle('session-correct', (e, p) => {
   rec.hard = false;
   rec.siteSubmitted = false; // 老师填完分后，软件继续时先把这份提交到网站，网站才会换下一卷
   rec.siteSubmitState = 'unknown';
-  // 离线队列里的卷，老师一旦亲手定了分就当场结案（见 session-review-score 同样处理）
-  if (rec.offlineState === OFFLINE_UNDECIDED || rec.offlineState === OFFLINE_GRADED) {
-    rec.offlineState = OFFLINE_RESCORED;
-    rec.offlineRescoredAt = new Date().toISOString();
+  // 离线队列里的卷，老师亲手定分后必须重新回写网站（本地定分不等于网站已写回）。
+  // 走状态机 require-writeback：进入 graded 待回写、清掉旧证明、代号递增，
+  // 由 offline-rescore-plan 捞进回评队列；写回成功结账后才算 rescored。
+  // （撤回旧逻辑：之前直接标 rescored 会跳过回评，网站上的 0 分从未改掉。）
+  if (rec.offlineState) {
+    const teacherAt = new Date().toISOString();
+    GradingMachine.apply(rec, { type: 'require-writeback', score, at: teacherAt });
     rec.offlineResolvedBy = '教师';
   }
   if (p.reason) rec.teacherReason = String(p.reason);
@@ -12000,39 +12032,44 @@ ipcMain.handle('session-review-score', (e, p) => {
   rec.score = score;
   rec.source = '教师回评';
   rec.pendingReview = false;
-  // 尾卷这份的分**还没交到网站**（软件要等老师核对放行后才提交）：这里不能标成已提交，
-  // 否则主循环的 pendingTeacher 会认为「已经交过了」直接跳过，网站上的 0 分永远换不掉。
-  if (rec.tailPred || rec.tailConfirm) {
+  // 离线队列里的卷，老师定分后的去向全部由状态机决定：
+  //  · 核对页确实已在网站完成回评（p.siteReviewed）→ teacher-direct 证明（teacher-site-reviewed），rescored；
+  //  · 否则一律 require-writeback 进 graded 待回写（清旧证明、代号递增），由 offline-rescore-plan
+  //    捞进回评队列，网站回读成功、session-offline-score 结账后才算 rescored。
+  // 撤回旧逻辑：本地定分直接标 rescored / 手写 submitted 会跳过回评，网站上的 0 分从未改掉（§21.3①）。
+  const teacherAt = new Date().toISOString();
+  const queuedAfterTeacherScore = rec.offlineState === OFFLINE_UNDECIDED || rec.offlineState === OFFLINE_HARD_REVIEW;
+  if (rec.offlineState) {
+    if (p && p.siteReviewed) {
+      GradingMachine.apply(rec, { type: 'teacher-direct', kind: 'teacher-site-reviewed', score, at: teacherAt, by: '教师' });
+      rec.offlineResolvedBy = '教师';
+    } else {
+      GradingMachine.apply(rec, { type: 'require-writeback', score, at: teacherAt });
+      rec.offlineResolvedBy = '教师';
+      // 新分还没写回：网站提交标记必须收回，不能沿用上一轮的 submitted。
+      rec.siteSubmitted = false;
+      rec.siteSubmitState = 'unknown';
+      delete rec.submittedAt;
+      if (queuedAfterTeacherScore) {
+        rec.offlineWhy = String(p && p.reason || '教师看原卷后核定');
+        delete rec.offlinePlaceholder;
+        delete rec.reviewNoteAt;      // 之前若因回评失败晾着过，老师定分后立刻重试
+        delete rec.reviewNote;
+        // 标记「教师已定分」的占位卷，回评写真分之前必须保住 GRADED，
+        // 不能被迟到的子代理结论改回 undecided（§21.3③）。
+        rec.pendingReview = false;
+        rec.recheckState = 'teacher';
+        rec.needsRecheck = false;
+      }
+    }
+  } else if (rec.tailPred || rec.tailConfirm) {
+    // 尾卷这份的分**还没交到网站**（软件要等老师核对放行后才提交）：这里不能标成已提交，
+    // 否则主循环的 pendingTeacher 会认为「已经交过了」直接跳过，网站上的 0 分永远换不掉。
     rec.siteSubmitted = false;
     rec.siteSubmitState = 'unknown';
   } else {
     rec.siteSubmitted = true;
     rec.siteSubmitState = 'submitted';
-  }
-  // 离线并行批改里「判不了、交回老师」的那几份：老师定完分**不能**直接标 rescored。
-  // 之前这么做会跳过回评，网站上的 0 分一分没改，老师以为定了分其实分丢了（§21.3①）。
-  // 正确做法：落到 GRADED + offlineScore，让 offline-rescore-plan 把它捞进回评队列，
-  // 主循环把真分写回网站、session-offline-score 结案后，才算这一份走完。
-  const queuedAfterTeacherScore = rec.offlineState === OFFLINE_UNDECIDED || rec.offlineState === OFFLINE_HARD_REVIEW;
-  if (queuedAfterTeacherScore && p && p.siteReviewed) {
-    // 核对页已经走完网站回评，直接结案
-    rec.offlineState = OFFLINE_RESCORED;
-    rec.offlineRescoredAt = new Date().toISOString();
-    rec.offlineResolvedBy = '教师';
-  } else if (queuedAfterTeacherScore) {
-    rec.offlineState = OFFLINE_GRADED;
-    rec.offlineScore = score;
-    rec.offlineResolvedBy = '教师';
-    rec.offlineRescoredAt = null;
-    rec.offlineWhy = String(p && p.reason || '教师看原卷后核定');
-    delete rec.offlinePlaceholder;
-    delete rec.reviewNoteAt;      // 之前若因回评失败晾着过，老师定分后立刻重试
-    delete rec.reviewNote;
-    // 标记「教师已定分」的占位卷，回评写真分之前必须保住 GRADED，
-    // 不能被迟到的子代理结论改回 undecided（§21.3③）。
-    rec.pendingReview = false;
-    rec.recheckState = 'teacher';
-    rec.needsRecheck = false;
   }
   // 老师这个分是软件刚用网站回评写上去的，待同步标记必须一起清掉，
   // 否则「把改过分的 N 份同步回评」会把同一份再写一遍网站。
@@ -12231,9 +12268,11 @@ ipcMain.handle('second-build-form', async (e, p) => {
           if (!no || (s.records || []).some(r => String(r && r.no) === no)) continue;
           const rec = { no, aiScore: null, score: null, source: '二评表单(本地补图)',
             imageFile: fn, reason: '二评：过卷时已下载图但本地没记录，从 images 补进一评表',
-            offlineState: OFFLINE_HARD_REVIEW, hard: true, siteSubmitted: false,
+            hard: true, siteSubmitted: false,
             createdAt: new Date().toISOString() };
           (s.records || []).push(rec);
+          // 本地补图的新记录进入 hard-review（一评判不了、等复评）；状态机初始化。
+          GradingMachine.apply(rec, { type: 'init', state: OFFLINE_HARD_REVIEW, at: rec.createdAt });
           usedImgs.add(fn);
           form.push({ secret: '', no, siteScore: null, localScore: null,
             score: false, image: true, record: true, ready: true, fromLocalImg: true });
@@ -12276,14 +12315,16 @@ ipcMain.handle('second-build-form', async (e, p) => {
       // 本地没有：用前端抓的图 + 网站成绩新建记录（三要素落本地）
       if (!img) continue;   // 没图就不能进表单（原图缺失）
       const no = '回评-' + secret.slice(0, 10);
+      const importAt = new Date().toISOString();
       rec = {
         no, aiScore: null, score: siteScore, source: '二评表单(回评补全)',
         image: img, paperSecret: secret, reason: '二评表单：从回评表补齐本地没有的卷',
-        externalScored: true, offlineState: OFFLINE_RESCORED, offlineScore: siteScore,
-        siteSubmitted: true, siteSubmitState: 'submitted',
-        createdAt: new Date().toISOString(), submittedAt: new Date().toISOString()
+        externalScored: true,
+        createdAt: importAt, submittedAt: importAt
       };
       (s.records || []).push(rec);
+      // 外部分数直接读自网站（外部卷）：import-scored 写入 rescored + site-import 证明。
+      GradingMachine.apply(rec, { type: 'import-scored', at: importAt });
       bySecret.set(secret, rec);
       added++;
     }

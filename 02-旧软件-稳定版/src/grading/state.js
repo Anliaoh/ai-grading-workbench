@@ -34,7 +34,20 @@
     if (!r.offlineState) return true;
     if (r.offlineState !== 'rescored') return false;
     if (r.classifyRecheckAuto && r.classifyRecheckSynced === false) return false;
-    return Number.isFinite(Date.parse(r.offlineRescoredAt || ''));
+    if (!Number.isFinite(Date.parse(r.offlineRescoredAt || ''))) return false;
+    // 新记录由状态机写入 offlineProof；证明的代号必须和当前 offlineGeneration 一致，
+    // 旧代号写回的“迟到成功”不能把新排队的记录重新标成已写回。旧记录没有 proof 时沿用时间戳口径。
+    if (r.offlineProof != null) {
+      const p = r.offlineProof;
+      if (typeof p !== 'object') return false;
+      if (['writeback', 'teacher-site-reviewed', 'teacher-direct', 'tail-direct', 'site-import'].indexOf(p.kind) < 0) return false;
+      if (!Number.isFinite(Date.parse(p.at || '')) || Date.parse(p.at) !== Date.parse(r.offlineRescoredAt)) return false;
+      if (p.generation != null) {
+        const cur = Number.isInteger(Number(r.offlineGeneration)) ? Number(r.offlineGeneration) : 0;
+        if (Number(p.generation) !== cur) return false;
+      }
+    }
+    return true;
   }
 
   /**
