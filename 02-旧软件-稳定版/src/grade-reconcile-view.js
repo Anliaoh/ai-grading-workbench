@@ -78,7 +78,7 @@
       if (!key) { ownership = 'invalid'; ownerLabel = '身份不完整'; action = 'none'; }
       else if (localKeys.has(key)) { ownership = 'local'; ownerLabel = '本机已绑定'; action = 'none'; }
       else if (manual && manual.status === 'verified') { ownership = 'manual-verified'; ownerLabel = '老师已核'; action = 'manual-correct'; }
-      else if (manual) { ownership = 'manual-locked'; ownerLabel = '结果待确认·已锁定'; action = 'manual-view-locked'; }
+      else if (manual) { ownership = 'manual-locked'; ownerLabel = '待核对确认'; action = 'manual-view-locked'; }
       return {
         rowNo: Number.isFinite(Number(r.rowNo)) && Number(r.rowNo) > 0 ? Math.floor(Number(r.rowNo)) : '—',
         userCode: fullUserCode || '—',

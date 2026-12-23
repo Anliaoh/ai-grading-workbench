@@ -65,7 +65,7 @@ test('回写 IPC 在定位/提交前核对本地记录与入账口径，教师�
   const handler = main.slice(begin, end);
   const check = handler.indexOf('validateRecordScoreContract(rec, session.config || {})');
   const bound = handler.indexOf('SiteReviewIdentity.identityOf(rec && rec.siteIdentity)');
-  const submit = handler.indexOf('const submitted = await submitScoreToSite({ score, review: true })');
+  const submit = handler.indexOf('const submitted = await submitScoreToSite({ score, review: true, identity: bound })');
   assert.ok(check > 0 && check < bound && bound < submit);
   assert.ok(handler.indexOf('score-record-mismatch') > 0);
   assert.match(handler, /if \(!isTrustedTeacherScore\(rec\)\) \{[\s\S]{0,480}validateRecordScoreContract/);

@@ -11663,7 +11663,8 @@ async function openSiteExceptions() {
 }
 
 // 成绩差异核对：读取两本账；只有没有本机归属的网站旧记录才允许老师看原卷后手动给分。
-// 教师核对记录独立于本机 AI 记录保存，不按分数/行号认领，也不自动解除网站差异保护。
+// 教师核对记录独立于本机 AI 记录保存，不按分数/行号认领。只有老师逐条核对并确认的归属才计入已核对；
+// 差异未全部核清前主流程保持暂停，全部归属清楚后才解除保护。
 let gradeReconcileTicket = 0;
 let lastGradeReconcileModel = null;
 let gradeManualDraft = null;
@@ -11690,11 +11691,9 @@ function resetGradeManualDraft() {
 }
 
 function syncGradeManualControls() {
-  const existing = gradeManualDraft && gradeManualDraft.existing;
-  const locked = !!(existing && existing.status !== 'verified');
   ['gradeReconcileClose', 'gradeManualBack', 'gradeManualCancel'].forEach(id => { if ($(id)) $(id).disabled = gradeManualBusy; });
-  if ($('gradeManualScore')) $('gradeManualScore').disabled = gradeManualBusy || locked;
-  if ($('gradeManualSave')) $('gradeManualSave').disabled = gradeManualBusy || locked;
+  if ($('gradeManualScore')) $('gradeManualScore').disabled = gradeManualBusy;
+  if ($('gradeManualSave')) $('gradeManualSave').disabled = gradeManualBusy;
   if ($('gradeReconcileRefresh')) $('gradeReconcileRefresh').disabled = gradeManualBusy;
   document.querySelectorAll('#gradeReconcileSite .reconcile-act').forEach(b => { b.disabled = gradeManualBusy; });
 }
@@ -11719,7 +11718,7 @@ function paintGradeReconcile(inventory, statusText, statusKind) {
       + model.local.map(r => `<tr><td>${r.order}</td><td>${esc(r.no)}</td><td class="num">${esc(r.score)}</td><td>${esc(r.state)}</td></tr>`).join('')
       + '</tbody></table>'
     : empty;
-  const actionLabel = r => ({ 'manual-grade': '看原卷给分', 'manual-correct': '查看 / 更正给分', 'manual-view-locked': '查看原卷（已锁定）' })[r.action] || '';
+  const actionLabel = r => ({ 'manual-grade': '看原卷给分', 'manual-correct': '查看 / 更正给分', 'manual-view-locked': '核对结果 / 恢复处理' })[r.action] || '';
   const siteTable = model.inventoryOk
     ? (model.site.length
       ? '<table class="reconcile-table"><thead><tr><th>网站行号</th><th>考生编号 / 记录 ID</th><th class="num">网站得分</th><th>归属</th><th>操作</th></tr></thead><tbody>'
@@ -11825,7 +11824,7 @@ async function openGradeManualReviewForSite(index) {
   if ($('gradeManualCurrentScore')) $('gradeManualCurrentScore').textContent = window.GradeReconcileView.scoreLabel(ev.currentScore) + ' / ' + ev.maxScore + ' 分';
   if ($('gradeManualMax')) $('gradeManualMax').textContent = '满分 ' + ev.maxScore + ' 分 · 步长 ' + ev.scoreStep + ' 分';
   const input = $('gradeManualScore');
-  if (input) { input.max = String(ev.maxScore); input.step = String(ev.scoreStep); input.value = existing && existing.status === 'verified' ? String(existing.score) : ''; }
+  if (input) { input.max = String(ev.maxScore); input.step = String(ev.scoreStep); input.value = existing && existing.status === 'verified' ? String(existing.score) : (Number.isFinite(Number(ev.currentScore)) ? String(ev.currentScore) : ''); }
   const prior = $('gradeManualPrior');
   const result = $('gradeManualResult');
   if (result) { result.textContent = ''; result.className = 'reconcile-status'; }
@@ -11834,9 +11833,9 @@ async function openGradeManualReviewForSite(index) {
     if ($('gradeManualHint')) $('gradeManualHint').textContent = '请再次对照网站原卷和考生，确认或更正分数。保存时会重新确认当前原卷与本次所见一致，写入后重新打开回读并全表核对。';
     if ($('gradeManualSave')) $('gradeManualSave').textContent = '保存老师给分更正';
   } else if (existing) {
-    if (prior) { prior.hidden = false; prior.className = 'manual-prior locked'; prior.textContent = '上次提交后的结果尚未确认，这条老师核对已锁定，不会自动再次写入。网站当前显示 ' + window.GradeReconcileView.scoreLabel(ev.currentScore) + ' 分；请先到网站阅卷记录核实实际分数后再处理。'; }
-    if ($('gradeManualHint')) $('gradeManualHint').textContent = '原卷仅供查看；锁定状态禁止在此提交或覆盖分数。';
-    if ($('gradeManualSave')) $('gradeManualSave').textContent = '结果待确认，已锁定';
+    if (prior) { prior.hidden = false; prior.className = 'manual-prior locked'; prior.textContent = '上次提交后的结果尚未确认，自动流程已暂停，不会自行重试。网站当前显示 ' + window.GradeReconcileView.scoreLabel(ev.currentScore) + ' 分。请核对网站阅卷记录和原卷：若网站已是老师给分，可直接确认保存；若尚未生效或需要更正，可填写正确的老师给分后由你明确提交。'; }
+    if ($('gradeManualHint')) $('gradeManualHint').textContent = '本次由老师明确确认恢复处理，不是自动重试。若输入的分数与网站当前分数相同，只登记老师核对结果，不重复提交；不同才会重新提交并回读全表核对。';
+    if ($('gradeManualSave')) $('gradeManualSave').textContent = '核对后由老师确认保存';
   } else {
     if (prior) { prior.hidden = true; prior.textContent = ''; prior.className = 'manual-prior'; }
     if ($('gradeManualHint')) $('gradeManualHint').textContent = '请只按网站显示的这名考生的原卷给分，不要用本地 AI 分数代替老师判断。保存时会写入网站这名学生，并重新打开回读；无法确认只改了该学生就立即锁定。';
@@ -11872,11 +11871,17 @@ async function saveGradeManualReview() {
   catch (e) { resp = { ok: false, error: (e && e.message) || String(e) }; }
   gradeManualBusy = false;
   if (!resp || !resp.ok) {
+    if (currentSession && resp && Array.isArray(resp.manualReviews)) currentSession.siteManualReviews = resp.manualReviews;
     if (resp && resp.record) gradeManualDraft.existing = resp.record;
     syncGradeManualControls();
     const msg = (resp && resp.error) || (resp && resp.quarantined ? '提交结果尚未确认，已锁定，不会自动重试。' : '保存失败，请重试。');
     if (result) { result.textContent = msg; result.className = 'reconcile-status error'; }
     setGradeReconcileStatus(msg, 'error');
+    // 列表与详情同步到主进程刚写入的状态；返回名单时不再把已暂停的记录当作未处理。
+    if (resp && resp.record && $('gradeManualPrior')) {
+      $('gradeManualPrior').className = 'manual-prior locked';
+      $('gradeManualPrior').textContent = '主进程已暂停这条记录，自动流程不会自行重试。请核对网站实际分数与原卷后，再决定确认已有结果或更正后提交。';
+    }
     return;
   }
   if (currentSession && Array.isArray(resp.manualReviews)) currentSession.siteManualReviews = resp.manualReviews;
@@ -11885,8 +11890,8 @@ async function saveGradeManualReview() {
     if (currentSession && currentSession.config) currentSession.config.siteExternalRead = Number(resp.externalRead);
   }
   const successText = resp.skipped
-    ? '网站原本已是老师给分 ' + resp.verifiedScore + ' 分，未重复提交；已保存老师核对记录并回读确认。'
-    : '已保存老师给分 ' + resp.verifiedScore + ' 分，并重新打开回读、全表核对通过。';
+    ? '网站该生原本已是老师给分 ' + resp.verifiedScore + ' 分，未重复提交；已登记老师的核对结果。'
+    : '已保存老师给分 ' + resp.verifiedScore + ' 分，重新打开回读和全表核对均通过。';
   gradeReconcileTicket++;
   resetGradeManualDraft();
   syncGradeManualControls();

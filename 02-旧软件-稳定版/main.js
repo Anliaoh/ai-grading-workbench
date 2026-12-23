@@ -14279,7 +14279,7 @@ async function zhixueReviewRescore(payload) {
       return { handled: true, ok: true, reviewed: true, skipped: true, verifiedScore: Number(sel.currentScore), row, verifiedBy: 'bound-identity-stable' };
     }
     postSubmitStarted = true;
-    const submitted = await submitScoreToSite({ score, review: true });
+    const submitted = await submitScoreToSite({ score, review: true, identity: bound });
     if (!submitted || !submitted.ok) {
       return quarantine('review-submit-unconfirmed', '智学网回评提交结果不确定：' + ((submitted && submitted.error) || '未知错误'), { row });
     }
@@ -14346,10 +14346,19 @@ function zhixueManualGuard() {
   if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, code: 'site-window-closed', error: '受控网站窗口未打开' };
   const adapter = gradingSiteAdapter();
   if (!adapter || adapter.id !== 'zhixue') return { ok: false, code: 'site-adapter-unavailable', error: '当前不是智学网阅卷站点' };
+  let host = '';
+  try { host = new URL(gradingWin.webContents.getURL()).hostname.toLowerCase(); } catch (e) {}
+  if (!(host === 'zhixue.com' || host.endsWith('.zhixue.com'))) return { ok: false, code: 'site-page-mismatch', error: '受控网站当前不在智学网页面，已停止读取或写入' };
   return { ok: true };
 }
 
+function manualSessionUnchanged(session) {
+  const cur = readJson(CURRENT_FILE, null);
+  return !!(session && session.id && cur && cur.id === session.id);
+}
+
 async function readZhixueReviewImage(imageUrl) {
+  const maxBytes = 8 * 1024 * 1024;
   try {
     const raw = String(imageUrl || '').trim();
     let bytes = null;
@@ -14357,21 +14366,37 @@ async function readZhixueReviewImage(imageUrl) {
     if (/^data:image\/[a-zA-Z0-9.+-]+;base64,/i.test(raw)) {
       const m = raw.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/i);
       if (!m) return { ok: false, code: 'evidence-image-invalid', error: '原卷图片数据格式无效' };
+      if (m[2].length > Math.ceil(maxBytes * 4 / 3) + 1024) return { ok: false, code: 'evidence-image-too-large', error: '原卷图片超过 8MB，未显示' };
       mime = m[1].toLowerCase();
       bytes = Buffer.from(m[2], 'base64');
-    } else if (/^https?:\/\//i.test(raw)) {
+    } else if (/^https:\/\//i.test(raw)) {
       if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, code: 'site-window-closed', error: '读取原卷时网站窗口已关闭' };
+      let target;
+      try { target = new URL(raw); } catch (e) { return { ok: false, code: 'evidence-image-url-invalid', error: '原卷图片地址无效，请重新定位这份记录' }; }
+      const host = target.hostname.toLowerCase();
+      // 原卷可能由智学或它使用的阿里云OSS签名地址提供；不得用带登录态的会话去抓页面指定的任意网站。
+      const allowedHost = host === 'zhixue.com' || host.endsWith('.zhixue.com') || host === 'aliyuncs.com' || host.endsWith('.aliyuncs.com');
+      if (target.protocol !== 'https:' || !allowedHost) return { ok: false, code: 'evidence-image-host-rejected', error: '原卷图片地址不是可信的智学图片源，未读取' };
       // 使用阅卷分区自己的会话抓取，凭据不走渲染层；只接受真正的图片响应。
-      const resp = await gradingWin.webContents.session.fetch(raw, { method: 'GET', cache: 'no-store' });
-      if (!resp || !resp.ok) return { ok: false, code: 'evidence-image-fetch-failed', error: '原卷图片读取失败（HTTP ' + (resp ? resp.status : '无响应') + '）' };
-      const type = String(resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-      if (!/^image\/(png|jpeg|jpg|webp|bmp|gif)$/.test(type)) return { ok: false, code: 'evidence-image-not-image', error: '网站返回的不是可识别的原卷图片' };
-      mime = type === 'image/jpg' ? 'image/jpeg' : type;
-      const buf = Buffer.from(await resp.arrayBuffer());
-      if (buf.length > 8 * 1024 * 1024) return { ok: false, code: 'evidence-image-too-large', error: '原卷图片超过 8MB，未显示' };
-      bytes = buf;
+      const controller = new AbortController();
+      const timer = setTimeout(() => { try { controller.abort(); } catch (e) {} }, 12000);
+      try {
+        const resp = await gradingWin.webContents.session.fetch(target.href, { method: 'GET', cache: 'no-store', signal: controller.signal });
+        if (!resp || !resp.ok) return { ok: false, code: 'evidence-image-fetch-failed', error: '原卷图片读取失败（HTTP ' + (resp ? resp.status : '无响应') + '）' };
+        const type = String(resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        if (!/^image\/(png|jpeg|jpg|webp|bmp|gif)$/.test(type)) return { ok: false, code: 'evidence-image-not-image', error: '网站返回的不是可识别的原卷图片' };
+        const declared = Number(resp.headers.get('content-length') || 0);
+        if (Number.isFinite(declared) && declared > maxBytes) { try { if (resp.body && resp.body.cancel) resp.body.cancel().catch(() => {}); } catch (e) {} return { ok: false, code: 'evidence-image-too-large', error: '原卷图片超过 8MB，未显示' }; }
+        mime = type === 'image/jpg' ? 'image/jpeg' : type;
+        const buf = Buffer.from(await resp.arrayBuffer());
+        if (buf.length > maxBytes) return { ok: false, code: 'evidence-image-too-large', error: '原卷图片超过 8MB，未显示' };
+        bytes = buf;
+      } catch (e) {
+        if (e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')))) return { ok: false, code: 'evidence-image-timeout', error: '读取原卷图片超过 12 秒，请重试' };
+        throw e;
+      } finally { clearTimeout(timer); }
     } else return { ok: false, code: 'evidence-image-url-invalid', error: '原卷图片地址无效，请重新定位这份记录' };
-    if (!bytes || !bytes.length || bytes.length > 8 * 1024 * 1024) return { ok: false, code: 'evidence-image-invalid', error: '原卷图片为空或过大，无法核对' };
+    if (!bytes || !bytes.length || bytes.length > maxBytes) return { ok: false, code: 'evidence-image-invalid', error: '原卷图片为空或过大，无法核对' };
     const probe = nativeImage.createFromBuffer(bytes);
     const size = probe && !probe.isEmpty() ? probe.getSize() : null;
     if (!size || !(size.width > 0) || !(size.height > 0)) return { ok: false, code: 'evidence-image-invalid', error: '原卷图片无法解码，未显示' };
@@ -14389,20 +14414,27 @@ async function zhixueManualReviewEvidence(payload) {
   const p = payload || {};
   const session = currentSession();
   if (!session) return { ok: false, code: 'session-missing', error: '当前没有可核对的阅卷任务' };
+  const sessionId = session.id;
+  const stillCurrent = () => manualSessionUnchanged(session);
+  const switched = () => ({ ok: false, code: 'session-changed', error: '任务已切换，本次操作已停止；没有把结果保存到另一个任务' });
   const identity = SiteManualReview.identityOf(p.identity);
   if (!identity) return { ok: false, code: 'manual-identity-unbound', error: '缺少网站记录的完整稳定身份，不能打开原卷' };
   const inv = await readZhixueReviewInventory();
   if (!inv.ok) return { ok: false, code: inv.code || 'review-inventory-failed', error: inv.error || '无法读取网站阅卷记录，未打开原卷' };
+  if (!stillCurrent()) return switched();
   const allowed = SiteManualReview.authorize(session, session.records || [], inv.rows, identity, { forEvidence: true });
   if (!allowed.ok) return allowed;
-  const sel = await siteAdapterEval('reviewSelect', { row: allowed.row.rowNo, identity }, 60000);
+  const sel = await siteAdapterEval('reviewSelect', { row: allowed.row.rowNo, identity, requireImage: true }, 60000);
   if (!sel || !sel.ok || sel.scoreStable !== true) return { ok: false, code: (sel && sel.code) || 'review-select-failed', error: (sel && sel.error) || '未能稳定选中这名学生的阅卷记录，请重试' };
+  if (!stillCurrent()) return switched();
   const desc = await siteAdapterEval('reviewImage', { identity }, 20000);
   if (!desc || !desc.ok) return { ok: false, code: (desc && desc.code) || 'review-image-unavailable', error: (desc && desc.error) || '未读取到当前学生的原卷图片' };
+  if (!stillCurrent()) return switched();
   const img = await readZhixueReviewImage(desc.imageUrl);
   if (!img.ok) return img;
+  if (!stillCurrent()) return switched();
   return { ok: true, evidence: {
-    identity, rowNo: desc.row, currentScore: Number(desc.score), maxScore: Number((session.config || {}).maxScore),
+    sessionId, identity, rowNo: desc.row, currentScore: Number(desc.score), maxScore: Number((session.config || {}).maxScore),
     scoreStep: Number((session.config || {}).scoreStep) || 0.5,
     imageDataUrl: 'data:' + img.mime + ';base64,' + img.bytes.toString('base64'),
     sha256: img.sha256, mime: img.mime, bytes: img.bytes.length, width: img.width, height: img.height,
@@ -14417,6 +14449,8 @@ async function zhixueManualReviewGrade(payload) {
   const p = payload || {};
   const session = currentSession();
   if (!session) return { ok: false, code: 'session-missing', error: '当前没有可核对的阅卷任务' };
+  const stillCurrent = () => manualSessionUnchanged(session);
+  const switched = () => ({ ok: false, code: 'session-changed', error: '任务已切换，本次操作已停止；没有把结果保存到另一个任务' });
   const identity = SiteManualReview.identityOf(p.identity);
   if (!identity) return { ok: false, code: 'manual-identity-unbound', error: '缺少网站记录的完整稳定身份，不能给分' };
   const cfg = session.config || {};
@@ -14429,25 +14463,33 @@ async function zhixueManualReviewGrade(payload) {
   if (!/^[a-f0-9]{64}$/.test(suppliedEvidence)) return { ok: false, code: 'manual-evidence-required', error: '请先在核对页查看这名学生的原卷，再填写老师给分；没有原卷核对证据不能写入' };
   let inv = await readZhixueReviewInventory();
   if (!inv.ok) return { ok: false, code: inv.code || 'review-inventory-failed', error: inv.error || '无法读取网站阅卷记录，未提交' };
-  let allowed = SiteManualReview.authorize(session, session.records || [], inv.rows, identity);
+  if (!stillCurrent()) return switched();
+  // 老师已在原卷页明确提交。SUBMITTING/UNCERTAIN 不允许自动重试，但允许老师重新看原卷、核对分数后显式处理。
+  let allowed = SiteManualReview.authorize(session, session.records || [], inv.rows, identity, { recoverLocked: true });
   if (!allowed.ok) return allowed;
-  let sel = await siteAdapterEval('reviewSelect', { row: allowed.row.rowNo, identity }, 60000);
+  let sel = await siteAdapterEval('reviewSelect', { row: allowed.row.rowNo, identity, requireImage: true }, 60000);
   if (!sel || !sel.ok || sel.scoreStable !== true) return { ok: false, code: (sel && sel.code) || 'review-select-failed', error: (sel && sel.error) || '未能稳定定位这名学生的阅卷记录，未提交' };
+  if (!stillCurrent()) return switched();
   // 老师看到的原卷与提交前网站当前原卷必须是同一张（按内容哈希核对）。
   const desc = await siteAdapterEval('reviewImage', { identity }, 20000);
   if (!desc || !desc.ok) return { ok: false, code: (desc && desc.code) || 'review-image-unavailable', error: (desc && desc.error) || '提交前无法重新核对当前原卷' };
+  if (!stillCurrent()) return switched();
   const seen = await readZhixueReviewImage(desc.imageUrl);
   if (!seen.ok) return seen;
   if (seen.sha256 !== suppliedEvidence) return { ok: false, code: 'manual-evidence-changed', error: '当前网站原卷与刚才核对时看到的图片不一致，请重新点“看原卷给分”确认后再保存' };
+  if (!stillCurrent()) return switched();
   const beforeReview = inv.rows;
   const reviewedAt = new Date().toISOString();
-  const base = { identity, score, maxScore, source: 'teacher-original-paper', reviewedAt,
+  const recovered = !!(allowed.existing && allowed.existing.status !== SiteManualReview.VERIFIED);
+  const base = { identity, score, maxScore, scoreStep: step, source: 'teacher-original-paper', reviewedAt,
+    externalCounted: !!(allowed.existing && allowed.existing.externalCounted === true), recovered,
     evidenceSha256: seen.sha256, evidenceMime: seen.mime, verifiedBy: 'teacher-original-evidence' };
   if (Math.abs(Number(sel.currentScore) - score) < 0.001) {
     const closed = await siteAdapterEval('reviewClose', {}, 20000);
     if (!closed || !closed.ok) return { ok: false, code: 'review-close-failed', error: '分数已核对一致，但退出阅卷记录表失败：' + ((closed && closed.error) || '未知错误') };
+    if (!stillCurrent()) return switched();
     const verifiedScore = Number(sel.currentScore);
-    const rec = { ...base, status: SiteManualReview.VERIFIED, skipped: true, verifiedAt: new Date().toISOString(), verifiedScore, verifiedBy: 'teacher-original-evidence-same-score' };
+    const rec = { ...base, status: SiteManualReview.VERIFIED, externalCounted: true, skipped: true, verifiedAt: new Date().toISOString(), verifiedScore, verifiedBy: 'teacher-original-evidence-same-score' };
     const put = SiteManualReview.putRecord(session, rec);
     if (!put.ok) return put;
     const externalRead = SiteManualReview.syncExternalReadCount(session);
@@ -14455,6 +14497,7 @@ async function zhixueManualReviewGrade(payload) {
     return { ok: true, manualReview: true, reviewed: true, skipped: true, verifiedScore, row: desc.row, verifiedBy: rec.verifiedBy, record: put.record, manualReviews: SiteManualReview.records(session), externalRead };
   }
   // 写前日志：先落盘“提交中”并使该行暂停再次写入；崩溃后不会把不确定结果当成功或自动重试。
+  if (!stillCurrent()) return switched();
   const putSubmitting = SiteManualReview.putRecord(session, { ...base, status: SiteManualReview.SUBMITTING, at: reviewedAt });
   if (!putSubmitting.ok) return putSubmitting;
   saveSession(session);
@@ -14463,13 +14506,17 @@ async function zhixueManualReviewGrade(payload) {
     const rec = { ...base, status: SiteManualReview.UNCERTAIN, at: reviewedAt, lastCheckedAt: new Date().toISOString(),
       failureCode: String(code || 'manual-submit-unverified'), failureMessage: String(why || '').slice(0, 500) };
     const put = SiteManualReview.putRecord(session, rec);
-    try { saveSession(session); } catch (e) {}
+    try {
+      // 任务若已切换，只更新旧会话自己的文件，绝不能把旧对象写回 CURRENT_FILE 抢回当前任务。
+      if (stillCurrent()) saveSession(session); else writeJson(sessionPath(session.id), sessionForDisk(session));
+    } catch (e) {}
     return { ok: false, manualReview: true, quarantined: true, locked: true, code: rec.failureCode,
       error: '提交后未能确认网站只改了这名学生。这条记录已锁定，不会自动再次写入；请先查看网站阅卷记录的实际分数再处理。原因：' + why,
       record: put.record || rec, manualReviews: SiteManualReview.records(session), ...(extra || {}) };
   };
   try {
-    const submitted = await submitScoreToSite({ score, review: true });
+    const submitted = await submitScoreToSite({ score, review: true, identity });
+    if (!stillCurrent()) return markUncertain('manual-review-session-changed', '提交过程中任务发生切换，无法继续核对，原任务已暂停在这条记录', { row: desc.row });
     if (!submitted || !submitted.ok) return markUncertain('manual-review-submit-unconfirmed', '老师给分提交结果不确定：' + ((submitted && submitted.error) || '未知错误'), { row: desc.row });
     const confirmTimeoutMs = WritebackRetryPolicy.confirmTimeoutMs({ retry: false });
     const confirm = await siteAdapterEval('reviewConfirm', { row: desc.row, score, identity, timeoutMs: confirmTimeoutMs }, 30000);
@@ -14477,9 +14524,12 @@ async function zhixueManualReviewGrade(payload) {
     if (!confirm) confirmProblem = { code: 'manual-review-confirm-timeout', error: '提交后等待界面回读超时' };
     else if (!confirm.ok) confirmProblem = { code: confirm.code || 'manual-review-confirm-failed', error: confirm.error || '提交后界面回读失败' };
     else if (Math.abs(Number(confirm.score) - score) >= 0.001) confirmProblem = { code: 'manual-review-confirm-score-mismatch', error: '提交后界面回读值与老师给分不一致' };
+    if (!stillCurrent()) return markUncertain('manual-review-session-changed', '提交后的核对过程中任务发生切换，无法继续确认，原任务已暂停在这条记录', { row: desc.row });
     const closed = await siteAdapterEval('reviewClose', {}, 20000);
     if (!closed || !closed.ok) return markUncertain(confirmProblem ? confirmProblem.code : 'manual-review-close-failed', '提交后无法关闭记录表做全量核对：' + ((closed && closed.error) || '未知错误') + (confirmProblem ? '；界面回读：' + confirmProblem.error : ''), { row: desc.row });
+    if (!stillCurrent()) return markUncertain('manual-review-session-changed', '提交后的全表核对前任务发生切换，无法继续确认，原任务已暂停在这条记录', { row: desc.row });
     inv = await readZhixueReviewInventory();
+    if (!stillCurrent()) return markUncertain('manual-review-session-changed', '提交后的全表核对中任务发生切换，无法继续确认，原任务已暂停在这条记录', { row: desc.row });
     if (!inv.ok) return markUncertain(inv.code || 'review-inventory-failed', '提交后重新盘点失败：' + (inv.error || '未知错误') + (confirmProblem ? '；界面回读：' + confirmProblem.error : ''), { row: desc.row });
     const outcome = SiteReviewIdentity.verifyReviewOutcome(beforeReview, inv.rows, identity, score);
     if (!outcome.ok) return markUncertain(outcome.code, '提交后全表核对未通过：' + outcome.error + '（未记为成功' + (outcome.changed ? '；受影响的其他人 ' + outcome.changed.length + ' 条' : '') + '）', { row: desc.row, ...(outcome.score != null ? { verifiedScore: outcome.score } : {}) });
@@ -14487,14 +14537,16 @@ async function zhixueManualReviewGrade(payload) {
     if (!(rowNow > 0)) return markUncertain('manual-review-row-location-missing', '提交后全表盘点缺少这名学生的有效行号', { row: desc.row });
     // 关闭后换一个稳定回读窗口重新打开；二次确认当前目标行仍同一学生且分数是老师给分。
     const reread = await siteAdapterEval('reviewSelect', { row: rowNow, identity, stableMs: 2100 }, 60000);
+    if (!stillCurrent()) return markUncertain('manual-review-session-changed', '提交后的回读确认中任务发生切换，无法继续确认，原任务已暂停在这条记录', { row: rowNow });
     const verifiedScore = Number(reread && reread.currentScore);
     if (!reread || !reread.ok || reread.scoreStable !== true || !Number.isFinite(verifiedScore) || Math.abs(verifiedScore - score) >= 0.001) {
       return markUncertain('manual-review-reread-mismatch', '提交后重新打开记录表仍未稳定读到老师给分 ' + score + '，实际 ' + (Number.isFinite(verifiedScore) ? verifiedScore : '未知') + (confirmProblem ? '；界面回读：' + confirmProblem.error : ''), { row: rowNow, verifiedScore: Number.isFinite(verifiedScore) ? verifiedScore : null });
     }
     const closedAgain = await siteAdapterEval('reviewClose', {}, 20000);
     if (!closedAgain || !closedAgain.ok) return markUncertain('manual-review-close-after-reread-failed', '分数已稳定回读正确，但退出阅卷记录表失败：' + ((closedAgain && closedAgain.error) || '未知错误'), { row: rowNow, verifiedScore });
+    if (!stillCurrent()) return markUncertain('manual-review-session-changed', '提交结果已回读，但保存前任务发生切换，原任务已暂停在这条记录', { row: rowNow, verifiedScore });
     const verifiedBy = confirmProblem ? 'teacher-original-evidence-inventory-reread' : 'teacher-original-evidence-reread';
-    const rec = { ...base, status: SiteManualReview.VERIFIED, at: reviewedAt, verifiedAt: new Date().toISOString(), verifiedScore, verifiedBy, skipped: false };
+    const rec = { ...base, status: SiteManualReview.VERIFIED, externalCounted: true, at: reviewedAt, verifiedAt: new Date().toISOString(), verifiedScore, verifiedBy, skipped: false };
     const put = SiteManualReview.putRecord(session, rec);
     if (!put.ok) return put;
     const externalRead = SiteManualReview.syncExternalReadCount(session);
@@ -14508,7 +14560,7 @@ async function zhixueManualReviewGrade(payload) {
   }
 }
 
-ipcMain.handle('site-zhixue-review', async (e, payload) => zhixueReviewRescore(payload));
+ipcMain.handle('site-zhixue-review', async (e, payload) => withSiteManualReviewLock(() => zhixueReviewRescore(payload)));
 ipcMain.handle('site-review-evidence', async (e, payload) => withSiteManualReviewLock(() => zhixueManualReviewEvidence(payload)));
 ipcMain.handle('site-review-manual-grade', async (e, payload) => withSiteManualReviewLock(() => zhixueManualReviewGrade(payload)));
 ipcMain.handle('site-review-inventory', async () => {
@@ -14539,7 +14591,7 @@ ipcMain.handle('session-bind-site-review-row', (e, p) => {
   saveSession(s);
   return { ok: true, identity };
 });
-ipcMain.handle('site-submit-score', async (e, payload) => submitScoreToSite(payload));
+ipcMain.handle('site-submit-score', async (e, payload) => withSiteManualReviewLock(() => submitScoreToSite(payload)));
 
 ipcMain.handle('site-wait-next', async (e, oldNo, timeout) => {
   if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, error: '受控窗口未打开' };

@@ -36,13 +36,14 @@ test('只有当前网站里唯一且未绑定本机记录的旧行可以进入�
   assert.equal(manual.authorize(s, s.records, rows, {}).code, 'manual-identity-unbound');
 });
 
-test('提交中或不确定的老师记录锁定再次写入，仅允许只读重新看原卷', () => {
+test('提交中或不确定的老师记录禁止自动重试，但老师看原卷后可显式核对恢复', () => {
   for (const status of [manual.SUBMITTING, manual.UNCERTAIN]) {
     const s = blank();
     const put = manual.putRecord(s, { identity: idA, score: 1, maxScore: 12, status });
     assert.equal(put.ok, true);
     assert.equal(manual.authorize(s, s.records, rows, idA).code, 'manual-review-locked');
     assert.equal(manual.authorize(s, s.records, rows, idA, { forEvidence: true }).ok, true);
+    assert.equal(manual.authorize(s, s.records, rows, idA, { recoverLocked: true }).ok, true);
   }
   const s = blank();
   manual.putRecord(s, { identity: idA, score: 1, maxScore: 12, status: manual.VERIFIED });
@@ -76,13 +77,49 @@ test('只有 verified 老师记录计入外部已阅，保留旧基线并只增�
   manual.putRecord(s, { identity: idA, score: 0.5, maxScore: 12, status: manual.UNCERTAIN });
   assert.equal(manual.syncExternalReadCount(s), 3);
   manual.putRecord(s, { identity: idA, score: 1, maxScore: 12, status: manual.VERIFIED });
+  manual.putRecord(s, { identity: idA, score: 1, maxScore: 12, status: manual.VERIFIED, externalCounted: true });
   assert.equal(manual.syncExternalReadCount(s), 4);
   assert.equal(manual.syncExternalReadCount(s), 4);
   // 更正同一学生分数不是新增一份，不能再次加外部已阅。
   manual.putRecord(s, { identity: idA, score: 0.5, maxScore: 12, status: manual.VERIFIED });
   assert.equal(manual.syncExternalReadCount(s), 4);
-  manual.putRecord(s, { identity: idB, score: 0, maxScore: 12, status: manual.VERIFIED });
+  // 已核对入账的A若正在更正、结果待确认，不得抹掉已入账身份或让新增的B漏计。
+  manual.putRecord(s, { identity: idB, score: 0, maxScore: 12, status: manual.SUBMITTING });
+  assert.equal(manual.syncExternalReadCount(s), 4);
+  manual.putRecord(s, { identity: idB, score: 0, maxScore: 12, status: manual.VERIFIED, externalCounted: true });
   assert.equal(manual.syncExternalReadCount(s), 5);
   assert.equal(manual.verifiedCount(s), 2);
   assert.equal(s.config.siteExternalRead, 5);
+});
+
+test('老师给分与持久化沿用任务步长，不把其他合法步长静默当成0.5分制', () => {
+  const s = blank();
+  const a = manual.putRecord(s, { identity: idA, score: 0.3, maxScore: 12, scoreStep: 0.1, status: manual.VERIFIED, externalCounted: true });
+  assert.equal(a.ok, true);
+  assert.equal(a.record.score, 0.3);
+  assert.equal(a.record.scoreStep, 0.1);
+  const b = manual.putRecord(s, { identity: idB, score: 0.25, maxScore: 1, scoreStep: 0.25, status: manual.SUBMITTING });
+  assert.equal(b.ok, true);
+  assert.equal(manual.find(s, idB).score, 0.25);
+  assert.equal(manual.records(s).length, 2);
+  assert.equal(manual.normalizeRecord({ identity: idA, score: 0.3, maxScore: 12, scoreStep: 0.1, status: 'verified' }).scoreStep, 0.1);
+  assert.equal(manual.normalizeRecord({ identity: idA, score: 0.3, maxScore: 12, scoreStep: 0.25, status: 'verified' }), null);
+  assert.equal(manual.normalizeRecord({ identity: idA, score: 0.5, status: 'verified' }), null);
+});
+
+test('已入账身份集合保留历史外部基线，并防止更正待确认与新行并发时重复或漏计', () => {
+  const s = blank();
+  s.config.siteExternalRead = 3;
+  manual.putRecord(s, { identity: idA, score: 1, maxScore: 12, status: manual.VERIFIED, externalCounted: true });
+  assert.equal(manual.syncExternalReadCount(s), 4);
+  // A已成功过，后来更正在提交中：仍保留其已入账身份。
+  manual.putRecord(s, { identity: idA, score: 0.5, maxScore: 12, status: manual.SUBMITTING, externalCounted: true });
+  assert.equal(manual.syncExternalReadCount(s), 4);
+  // 此时B也首次成功，必须新增一份。
+  manual.putRecord(s, { identity: idB, score: 0.5, maxScore: 12, status: manual.VERIFIED, externalCounted: true });
+  assert.equal(manual.syncExternalReadCount(s), 5);
+  assert.equal(manual.syncExternalReadCount(s), 5);
+  // 同一身份再次核对/重新入账都不重复加。
+  manual.putRecord(s, { identity: idA, score: 0.5, maxScore: 12, status: manual.VERIFIED, externalCounted: true });
+  assert.equal(manual.syncExternalReadCount(s), 5);
 });

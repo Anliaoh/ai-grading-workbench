@@ -21,7 +21,7 @@ test('post-submit unknown outcomes persist quarantine and cannot be retried as g
   assert.ok(guard > 0 && skip > guard, '入口隔离必须早于旧的同分跳过分支');
   assert.match(main, /rec\.writebackQuarantine = entry;[\s\S]{0,160}saveSession\(session\)/);
   const start = main.indexOf('postSubmitStarted = true');
-  const submit = main.indexOf('const submitted = await submitScoreToSite({ score, review: true })');
+  const submit = main.indexOf('const submitted = await submitScoreToSite({ score, review: true, identity: bound })');
   assert.ok(start > 0 && submit > start, '提交调用开始前即进入不可自动重试阶段');
   for (const code of ['review-submit-unconfirmed', 'review-close-failed', 'review-inventory-failed',
     'review-row-location-missing', 'review-reread-failed', 'review-reread-mismatch',

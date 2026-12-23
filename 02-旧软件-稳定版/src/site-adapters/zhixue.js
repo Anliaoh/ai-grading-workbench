@@ -433,12 +433,30 @@
       const val = arg && typeof arg === 'object' ? arg.score : arg;
       const v = String(val == null ? '' : val);
       const isReview = !!(arg && typeof arg === 'object' && arg.review === true);
+      // 老师手动路径带 identity：写入前在页面内再次确认选中行仍是这名学生，避免读图/保存期间页面换行。
+      let guardedIdentity = null;
+      if (isReview && arg && typeof arg === 'object' && arg.identity) {
+        guardedIdentity = reviewIdentityWant(arg.identity);
+        if (!guardedIdentity) return { ok: false, code: 'identity-unbound', error: '提交缺少绑定身份，拒绝写入' };
+        const cur = qa('li[name="reMarkTopic"]').find(el => el.classList && el.classList.contains('cur'));
+        const hit = reviewPageHasIdentity(guardedIdentity);
+        if (!cur || !hit.ok || hit.rowNo !== Number(reviewRowNo(cur))) return { ok: false, code: 'review-selection-changed', error: '提交前网站选中行已不是老师核对的考生，已停止写入' };
+      }
       try {
         const setter = Object.getOwnPropertyDescriptor(W.HTMLInputElement.prototype, 'value').set;
         setter.call(inp, v);
       } catch (e) { inp.value = v; }
       for (const ev of ['input', 'change', 'blur']) { try { inp.dispatchEvent(new W.Event(ev, { bubbles: true })); } catch (e) {} }
       await sleep(40);
+      if (guardedIdentity) {
+        refresh();
+        const curNow = qa('li[name="reMarkTopic"]').find(el => el.classList && el.classList.contains('cur'));
+        const hitNow = reviewPageHasIdentity(guardedIdentity);
+        const inpNow = questionInput();
+        if (!curNow || !hitNow.ok || hitNow.rowNo !== Number(reviewRowNo(curNow)) || !inpNow || Math.abs(Number(inpNow.value) - Number(v)) > 0.001) {
+          return { ok: false, code: 'review-selection-changed', error: '提交前网站选中行或分数输入发生变化，已停止写入' };
+        }
+      }
       const btn = q('#bnt_save') || qa('button').find(b => txt(b).replace(/\s+/g, '') === '提交分数');
       if (!btn) return { ok: false, error: '未找到智学网「提交分数」按钮' };
       const beforeSubmitKey = paperKey();
@@ -672,6 +690,11 @@
         if (checked.rowNo !== rowNo) return { ok: false, code: 'identity-mismatch', error: '回评行号与绑定身份不一致（行号已移动），拒绝提交' };
       }
       const beforeScore = reviewRowScore(li);
+      const requireImage = !!(arg && arg.requireImage === true);
+      const previousSelected = qa('li[name="reMarkTopic"]').find(el => el.classList && el.classList.contains('cur'));
+      const previousImage = q('img.marking-answer-image');
+      const alreadyOnTarget = !!(previousSelected && reviewRowNo(previousSelected) === String(rowNo));
+      const previousSrc = previousImage ? String(previousImage.currentSrc || previousImage.getAttribute('src') || previousImage.src || '').trim() : '';
       try { li.click(); } catch (e) { return { ok: false, error: '点击回评记录失败：' + (e && e.message) }; }
       // 点行后，Vue 异步把输入框、当前卷和提交用的行索引一起切换。输入框串值一次
       // 绝不能算就绪：旧版用 `i >= 7` 兜底，约半秒就带着未稳定的选中状态去提交，
@@ -694,12 +717,18 @@
         const inputScore = selected ? Number(String(input.value == null ? '' : input.value).trim()) : NaN;
         const valueMatches = selected && rowScore != null && Number.isFinite(inputScore) && Math.abs(inputScore - Number(rowScore)) < 0.001;
         const identityMatches = !wantIdentity || (selected && reviewPageHasIdentity(wantIdentity).rowNo === rowNo);
-        const readyForFinal = valueMatches && identityMatches && !reviewLoading();
+        const answerImage = q('img.marking-answer-image');
+        const answerSrc = answerImage ? String(answerImage.currentSrc || answerImage.getAttribute('src') || answerImage.src || '').trim() : '';
+        // 手动看原卷必须确认图片已经加载，且切换到另一行后地址确实换成该行图片，绝不沿用旧图作身份证据。
+        const imageReady = !requireImage || !!(selected && answerImage && answerImage.complete && Number(answerImage.naturalWidth) > 0
+          && answerSrc && (alreadyOnTarget || answerSrc !== previousSrc));
+        const readyForFinal = valueMatches && identityMatches && !reviewLoading() && imageReady;
         if (readyForFinal) scoreReadyStreak++; else scoreReadyStreak = 0;
         if (readyForFinal && scoreReadyStreak >= stableNeed) {
           return { ok: true, row: rowNo, page: targetPage, questionNo: currentQuestionNo(),
             beforeScore: beforeScore, currentScore: reviewRowScore(current),
             inputId: String(input.id || ''), scoreStable: true, stableMs: scoreReadyStreak * 70,
+            imageUrl: answerSrc || undefined,
             boundIdentity: wantIdentity || undefined };
         }
       }
@@ -718,7 +747,7 @@
         const checked = rowNow ? reviewPageHasIdentity(wantIdentity) : { ok: false };
         const img = q('img.marking-answer-image');
         const src = img ? String(img.currentSrc || img.getAttribute('src') || img.src || '').trim() : '';
-        if (checked.ok && checked.rowNo === Number(rowNow) && input && src) {
+        if (checked.ok && checked.rowNo === Number(rowNow) && input && src && img.complete && Number(img.naturalWidth) > 0) {
           return { ok: true, imageUrl: src, row: checked.rowNo, page: checked.page, score: reviewRowScore(current),
             naturalWidth: Number(img.naturalWidth) || 0, naturalHeight: Number(img.naturalHeight) || 0,
             identity: wantIdentity };

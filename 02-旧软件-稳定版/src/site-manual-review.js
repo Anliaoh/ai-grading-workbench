@@ -48,8 +48,10 @@
     if (!raw || typeof raw !== 'object') return null;
     var identity = identityOf(raw);
     var maxScore = Number(raw.maxScore);
-    if (!Number.isFinite(maxScore) || maxScore <= 0) maxScore = 12;
-    var scoreCheck = normalizeScore(raw.score, maxScore, 0.5);
+    if (!Number.isFinite(maxScore) || maxScore <= 0) return null;
+    var scoreStep = Number(raw.scoreStep);
+    if (!Number.isFinite(scoreStep) || scoreStep <= 0) scoreStep = 0.5; // 旧记录没有存步长时按历史0.5分步长兼容
+    var scoreCheck = normalizeScore(raw.score, maxScore, scoreStep);
     if (!identity || !scoreCheck.ok) return null;
     var status = text(raw.status);
     if (status !== VERIFIED && status !== SUBMITTING && status !== UNCERTAIN) return null;
@@ -57,6 +59,7 @@
       identity: identity,
       score: scoreCheck.score,
       maxScore: maxScore,
+      scoreStep: scoreStep,
       status: status,
       source: 'teacher-original-paper'
     };
@@ -66,6 +69,8 @@
     });
     if (raw.verifiedScore != null && Number.isFinite(Number(raw.verifiedScore))) out.verifiedScore = Number(raw.verifiedScore);
     if (raw.skipped === true) out.skipped = true;
+    // 已经成功入账过的身份即使后来更正待确认，也不能被当成新增外部份数再加一次。
+    if (raw.externalCounted === true) out.externalCounted = true;
     return out;
   }
 
@@ -107,8 +112,9 @@
       return { ok: false, code: 'manual-target-owned', error: '这条网站记录已经绑定本机 AI 记录，不能走无主旧记录老师给分通道' };
     }
     var existing = find(session, wanted);
-    if (existing && existing.status !== VERIFIED && !(options && options.forEvidence === true)) {
-      return { ok: false, code: 'manual-review-locked', error: '这条记录上次提交后的结果尚未确认，已锁定，不能自动再次写入；请先到网站核对实际成绩', existing: existing };
+    // 自动流程绝不能重试 SUBMITTING/UNCERTAIN；只有老师重新看原卷并明确提交时才允许核对后解除。
+    if (existing && existing.status !== VERIFIED && !(options && (options.forEvidence === true || options.recoverLocked === true))) {
+      return { ok: false, code: 'manual-review-locked', error: '这条记录上次提交后的结果尚未确认，已暂停自动写入；请重新查看原卷、核对网站实际分数后由老师确认处理', existing: existing };
     }
     return { ok: true, identity: wanted, row: hits[0], existing: existing || null };
   }
@@ -125,18 +131,26 @@
     return { ok: true, record: rec };
   }
 
-  /* 成功的老师核对份数只由 verified 回执决定；submitting/uncertain 绝不提前入账。
-   * siteExternalRead 可能已有别处形成的外部基线，所以按“已入账的老师核对 verified 条数”只增加差额，
-   * 不能直接用老师核对总数覆盖基线，也不能重复入账同一份。 */
+  /* 成功的老师核对份数只由 verified 回执决定；submitting/uncertain 绝不提前首次入账。
+   * siteExternalRead 可能已有别处形成的外部基线。用已入账身份的集合只增加新身份，
+   * 更正同一身份（即使中途待确认）不会重复加，也不会挤掉其他已核对身份。 */
   function syncExternalReadCount(session) {
     if (!session || typeof session !== 'object') return 0;
     if (!session.config || typeof session.config !== 'object') session.config = {};
-    var verified = verifiedCount(session);
-    var applied = Math.max(0, Math.floor(Number(session.config.siteManualExternalApplied) || 0));
+    var appliedKeys = Array.isArray(session.config.siteManualExternalAppliedKeys)
+      ? session.config.siteManualExternalAppliedKeys.map(text).filter(Boolean) : [];
+    var applied = {};
+    appliedKeys.forEach(function (key) { applied[key] = true; });
     var previous = Math.max(0, Math.floor(Number(session.config.siteExternalRead) || 0));
-    if (verified > applied) {
-      session.config.siteExternalRead = previous + (verified - applied);
-      session.config.siteManualExternalApplied = verified;
+    var added = 0;
+    records(session).forEach(function (rec) {
+      if (rec.status !== VERIFIED || rec.externalCounted !== true) return;
+      var key = rowKey(rec);
+      if (key && !applied[key]) { applied[key] = true; appliedKeys.push(key); added++; }
+    });
+    if (added > 0 || !Array.isArray(session.config.siteManualExternalAppliedKeys)) {
+      session.config.siteExternalRead = previous + added;
+      session.config.siteManualExternalAppliedKeys = appliedKeys;
     }
     return Math.max(0, Math.floor(Number(session.config.siteExternalRead) || 0));
   }
