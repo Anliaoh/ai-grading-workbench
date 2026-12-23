@@ -9010,7 +9010,10 @@ async function offlineRescoreBatchImpl(limit) {
     }
     st.consecutiveFail = 0;
     // 回写下一份不用等界面数字查询完；统计在后台合并更新，批次结束等齐后再整包刷新。
-    progressJobs.push(scheduleBackgroundStats());
+    // 统计本身要读会话/站点状态并重绘列表，不能在每成功一份后连续空转抢占主线程
+    // （写入间隔只有几百毫秒时，上一轮统计还没结束，下一轮就又排上，录入反而被拖出停顿）。
+    // 第一份后让界面尽快显示“已开始入账”，之后每 4 份校准一次；批次末尾 refreshSession 兜底。
+    if (st.done === 1 || st.done % 4 === 0) progressJobs.push(scheduleBackgroundStats());
   }
   await Promise.allSettled(progressJobs);
   await refreshSession();

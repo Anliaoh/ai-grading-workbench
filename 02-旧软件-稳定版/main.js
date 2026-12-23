@@ -13618,11 +13618,9 @@ async function zhixueReviewRescore(payload) {
     if (sel.currentScore != null && Math.abs(Number(sel.currentScore) - score) < 0.001) {
       return { handled: true, ok: true, reviewed: true, skipped: true, verifiedScore: Number(sel.currentScore), row };
     }
-    // 点击阅卷记录行后，智学网会异步加载该行试卷并把分数输入框重置为行分数；
-    // 必须等这次渲染落稳再填分/提交，否则输入值会被旧行重渲染覆盖成 0。
-    // 回评行点击后的渲染通常百毫秒级完成；这里不再固定等 800ms。
-    // submitScore 会重新聚焦/写值并等 40ms，仍能覆盖旧行重绘；若异常后面还有回读校验兜底。
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    // reviewSelect 已等到选中行和输入框都反映原行分数并连续稳定两次；
+    // 只有走旧兜底（4次采样仍没采到稳定值）才在这里补一小段让出时间，不再每份固定睡300ms。
+    if (sel.scoreStable === false) await new Promise((resolve) => setTimeout(resolve, 120));
     const submitted = await submitScoreToSite({ score, review: true });
     if (!submitted || !submitted.ok) {
       return { handled: true, ok: false, error: '智学网回评提交失败：' + ((submitted && submitted.error) || '未知错误') };

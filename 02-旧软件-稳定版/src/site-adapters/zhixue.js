@@ -387,8 +387,8 @@
       // 本来就会等待异步回读并点“继续重阅”。这里回评只让出很短的一次 DOM 更新，
       // 把后续等待/确认统一交给 reviewConfirm，避免每份多花近 0.9 秒。
       if (isReview) {
-        await sleep(80);
-        refresh();
+        // 点击已经发出。紧接着的 reviewConfirm 会轮询记录行并点“继续重阅”，
+        // 这里不再固定让出 80ms；否则每份都白等，而该等的结果仍由 reviewConfirm 校验。
         return { ok: true, done: true, review: true, questionNo: currentQuestionNo(), paperId: markingPaperId(),
           message: qa('.el-message, .el-message-box, .el-notification').map(txt).filter(Boolean).join(' | ') };
       }
@@ -514,15 +514,24 @@
       if (!li) return { ok: false, error: '回评记录第' + targetPage + '页没有编号' + rowNo };
       const beforeScore = reviewRowScore(li);
       try { li.click(); } catch (e) { return { ok: false, error: '点击回评记录失败：' + (e && e.message) }; }
+      // 点行后，Vue 异步把输入框重置为该行原分。旧流程在这里一看到 input 就返回，
+      // 主进程又固定等 300ms 赌它稳定；现在直接等“选中行+输入框已反映本行原分”
+      // 连续两次 60ms 采样，一般约 120–180ms 即可提交；4 次采样仍不稳定则兜底放行。
+      let scoreReadyStreak = 0;
       for (let i = 0; i < 250; i++) {
         await sleep(60);
         refresh();
         const current = qa('li[name="reMarkTopic"]').find(el => el.classList && el.classList.contains('cur'));
         const input = qa('input[id^="txt_marking_"]').find(visible) || q('input[id^="txt_marking_"]');
-        if (current && reviewRowNo(current) === String(rowNo) && input) {
+        const selected = !!(current && reviewRowNo(current) === String(rowNo) && input);
+        const rowScore = selected ? reviewRowScore(current) : null;
+        const inputScore = selected ? Number(String(input.value == null ? '' : input.value).trim()) : NaN;
+        const valueMatches = selected && rowScore != null && Number.isFinite(inputScore) && Math.abs(inputScore - Number(rowScore)) < 0.001;
+        if (valueMatches) scoreReadyStreak++; else scoreReadyStreak = 0;
+        if (selected && (scoreReadyStreak >= 2 || i >= 3)) {
           return { ok: true, row: rowNo, page: targetPage, questionNo: currentQuestionNo(),
             beforeScore: beforeScore, currentScore: reviewRowScore(current),
-            inputId: String(input.id || '') };
+            inputId: String(input.id || ''), scoreStable: scoreReadyStreak >= 2 };
         }
       }
       return { ok: false, error: '定位回评记录失败：点击第' + rowNo + '行后没有切换到该卷' };
