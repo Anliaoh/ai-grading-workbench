@@ -516,12 +516,14 @@
       if (!li) return { ok: false, error: '回评记录第' + targetPage + '页没有编号' + rowNo };
       const beforeScore = reviewRowScore(li);
       try { li.click(); } catch (e) { return { ok: false, error: '点击回评记录失败：' + (e && e.message) }; }
-      // 点行后，Vue 异步把输入框、当前卷和提交用的行索引一起切换。只测输入框值很快出现仍可能
-      // 点到旧行数据，真站连续几份后就会出现“提交了但记录仍是0”。恢复原流程的约300ms稳定窗口：
-      // 连续5次(约300ms)读到“选中行+输入框为本行原分”才提前返回；异常最长约600ms兜底。
+      // 点行后，Vue 异步把输入框、当前卷和提交用的行索引一起切换。输入框串值一次
+      // 绝不能算就绪：旧版用 `i >= 7` 兜底，约半秒就带着未稳定的选中状态去提交，
+      // 真实考试出现过写到邻行、没有落库却先读到旧值。现在只接受连续稳定观察到
+      // “选中行=目标行，输入值=该行原分”，绝不降级放行。
+      const stableNeed = 10;
       let scoreReadyStreak = 0;
       for (let i = 0; i < 250; i++) {
-        await sleep(60);
+        await sleep(70);
         refresh();
         const current = qa('li[name="reMarkTopic"]').find(el => el.classList && el.classList.contains('cur'));
         const input = qa('input[id^="txt_marking_"]').find(visible) || q('input[id^="txt_marking_"]');
@@ -530,13 +532,13 @@
         const inputScore = selected ? Number(String(input.value == null ? '' : input.value).trim()) : NaN;
         const valueMatches = selected && rowScore != null && Number.isFinite(inputScore) && Math.abs(inputScore - Number(rowScore)) < 0.001;
         if (valueMatches) scoreReadyStreak++; else scoreReadyStreak = 0;
-        if (selected && (scoreReadyStreak >= 5 || i >= 7)) {
+        if (valueMatches && scoreReadyStreak >= stableNeed) {
           return { ok: true, row: rowNo, page: targetPage, questionNo: currentQuestionNo(),
             beforeScore: beforeScore, currentScore: reviewRowScore(current),
-            inputId: String(input.id || ''), scoreStable: scoreReadyStreak >= 2 };
+            inputId: String(input.id || ''), scoreStable: true, stableMs: scoreReadyStreak * 70 };
         }
       }
-      return { ok: false, error: '定位回评记录失败：点击第' + rowNo + '行后没有切换到该卷' };
+      return { ok: false, error: '定位回评记录失败：点击第' + rowNo + '行后选中状态/分数输入未稳定，未提交' };
     }
     if (op === 'reviewConfirm') {
       // arg: { row: 编号, score: 期望在列表回读到的分数 }
@@ -544,18 +546,28 @@
       const want = Number(arg && arg.score);
       if (!Number.isFinite(rowNo) || !Number.isFinite(want)) return { ok: false, error: '智学网回评确认参数无效' };
       // 提交后网站有时先弹确认框；一旦出现就点“继续重阅”，然后再读回列表分数。
-      for (let i = 0; i < 220; i++) {
+      // 网站会先乐观改写列表再等待服务端结果，旧版第一次读到目标值就结账，真实出现过
+      // “本地记为成功、网站后来回到 0/旧分”。要求加载结束且目标分数连续不变 2 秒才算确认。
+      const holdMs = 2000;
+      let matchedAt = 0;
+      let lastGot = null;
+      for (let i = 0; i < 360; i++) {
         refresh();
         continueRecheck();
+        const loading = qa('.change_content').some(el => visible(el) && /数据获取中/.test(String(el.textContent || '')));
         const li = reviewRows().find(el => reviewRowNo(el) === String(rowNo));
         const got = reviewRowScore(li);
-        if (got != null && Math.abs(got - want) < 0.001) return { ok: true, row: rowNo, score: got };
+        lastGot = got == null ? null : got;
+        if (!loading && got != null && Math.abs(got - want) < 0.001) {
+          if (!matchedAt) matchedAt = Date.now();
+          if (Date.now() - matchedAt >= holdMs) return { ok: true, row: rowNo, score: got, stableMs: Date.now() - matchedAt };
+        } else matchedAt = 0;
         await sleep(70);
       }
       refresh();
       const li = reviewRows().find(el => reviewRowNo(el) === String(rowNo));
-      const got = reviewRowScore(li);
-      return { ok: false, error: '回评后记录表没有回读到目标分数 ' + want + '，当前 ' + (got == null ? '未知' : got), row: rowNo, currentScore: got };
+      const got = reviewRowScore(li) ?? lastGot;
+      return { ok: false, error: '回评后未能稳定回读到目标分数 ' + want + '，当前 ' + (got == null ? '未知' : got) + '（未记为成功）', row: rowNo, currentScore: got };
     }
     if (op === 'reviewClose') {
       refresh();

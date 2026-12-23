@@ -8113,19 +8113,11 @@ ipcMain.handle('offline-rescore-plan', () => {
   if (!s) return { ok: false, error: '没有进行中的会话' };
   const cfg = s.config || {};
   const size = offlineBatchSize(cfg);
-  // AI 判 0 分、网站占位本来就是 0 分：分数已经一致，不需要再回评一遍。
-  // 旧实现没人把它翻成 rescored，inflight 永远差 1，主循环等满 5 分钟报
-  //「离线队列还剩 1 份没人判」然后 offlineReset 收工（§21.3②）。
-  let settledZero = 0;
-  for (const r of offlineRecs(s)) {
-    if (r.offlineState !== OFFLINE_GRADED || Number(r.offlineScore) !== 0) continue;
-    if (!(r.siteSubmitState === 'submitted' || r.siteSubmitted === true)) continue;
-    r.offlineState = OFFLINE_RESCORED;
-    r.offlineRescoredAt = new Date().toISOString();
-    r.offlineResolvedBy = r.offlineResolvedBy || '系统';
-    settledZero++;
-  }
-  if (settledZero) saveSession(s);
+  // 即使 AI 判 0 分，也不能因为“网站占位本来就是0”就直接记为已回写成功。
+  // 旧版这里把 graded 0 直接改成 rescored，完全没查网站：错位/漏交的那一行就永远
+  // 以 0 分结束，统计显示已批改而真实成绩没有落库。所有分数（含0）统一走严格回评，
+  // 由 reviewSelect/reviewConfirm 读回原件并重新打开记录表核验后才结算。
+  const settledZero = 0;
   // 接力滚动：不用攒满一整批（老师默认是 30 份）才录入 —— 那等于前三十分钟网站上一片 0 分，
   // 而且最后还得连着录半小时。现在「够一路一轮」就先录进去，判分和录入两条线同时跑：
   // 子代理判完一批 → 软件顺手录一批 → 子代理接着判，池子里始终只积压个位数。
@@ -8196,6 +8188,11 @@ ipcMain.handle('session-offline-score', (e, p) => {
   if (p && p.failNote) {
     rec.reviewNote = String(p.failNote).slice(0, 200);
     rec.reviewNoteAt = new Date().toISOString();
+    // 不再把假成功标记留在记录上；必须重新进入待回写队列。
+    if (rec.offlineState === OFFLINE_RESCORED) {
+      rec.offlineState = OFFLINE_GRADED;
+      delete rec.offlineRescoredAt;
+    }
     saveSession(s);
     return { ok: true, noted: true };
   }
@@ -8228,6 +8225,8 @@ ipcMain.handle('session-offline-score', (e, p) => {
   rec.siteSubmitState = 'submitted';
   rec.offlineState = OFFLINE_RESCORED;
   rec.offlineRescoredAt = new Date().toISOString();
+  delete rec.reviewNote;
+  delete rec.reviewNoteAt;
   // 这一步就是「回评写成功之后结账」：分数已经在网站上了，待同步标记必须在这里结掉。
   // 以前只有同类卷复核（classifyRecheckAuto）才清，别的路径（老师定分、复核改分）留着不放，
   // 于是每份都挂一条 siteSyncPending → 主按钮变成「同步 951 份改分」，把核对/尾卷入口顶掉
@@ -13615,12 +13614,14 @@ async function zhixueReviewRescore(payload) {
     const sel = await siteAdapterEval('reviewSelect', { row }, 60000);
     if (!sel) return { handled: true, ok: false, error: '智学网回评定位超时' };
     if (!sel.ok) return { handled: true, ok: false, error: sel.error || '定位智学网回评记录失败' };
-    if (sel.currentScore != null && Math.abs(Number(sel.currentScore) - score) < 0.001) {
-      return { handled: true, ok: true, reviewed: true, skipped: true, verifiedScore: Number(sel.currentScore), row };
+    // 没达到严格稳定态就不许填分/提交。旧代码在这里接受兜底结果再睡120ms，
+    // 是真实考试错写到邻行和“本地成功、网站未改”的直接入口。
+    if (sel.scoreStable !== true) {
+      return { handled: true, ok: false, error: '智学网回评定位未确认稳定，已取消提交（未写任何分数）', row, currentScore: sel.currentScore };
     }
-    // reviewSelect 已等到选中行和输入框都反映原行分数并连续稳定两次；
-    // 只有走旧兜底（4次采样仍没采到稳定值）才在这里补一小段让出时间，不再每份固定睡300ms。
-    if (sel.scoreStable === false) await new Promise((resolve) => setTimeout(resolve, 120));
+    if (sel.currentScore != null && Math.abs(Number(sel.currentScore) - score) < 0.001) {
+      return { handled: true, ok: true, reviewed: true, skipped: true, verifiedScore: Number(sel.currentScore), row, verifiedBy: 'selected-row-stable' };
+    }
     const submitted = await submitScoreToSite({ score, review: true });
     if (!submitted || !submitted.ok) {
       return { handled: true, ok: false, error: '智学网回评提交失败：' + ((submitted && submitted.error) || '未知错误') };
@@ -13628,7 +13629,26 @@ async function zhixueReviewRescore(payload) {
     const confirm = await siteAdapterEval('reviewConfirm', { row, score }, 30000);
     if (!confirm) return { handled: true, ok: false, error: '智学网回评提交后等待回读超时' };
     if (!confirm.ok) return { handled: true, ok: false, error: confirm.error || '智学网回评回读失败' };
-    return { handled: true, ok: true, reviewed: true, verifiedScore: Number(confirm.score), row };
+    if (Math.abs(Number(confirm.score) - score) >= 0.001) {
+      return { handled: true, ok: false, error: '智学网回评回读值与目标不一致，未记为成功', row, verifiedScore: Number(confirm.score) };
+    }
+    // 第一次连续稳定只说明界面没有马上回滚。结账前强制关闭回评面板并重新打开、
+    // 重新拉取该行，只有服务器返回的当前分仍等于目标才返回成功；任何失败都不得
+    // 落 offlineRescoredAt。
+    const closed = await siteAdapterEval('reviewClose', {}, 20000);
+    if (!closed || !closed.ok) {
+      return { handled: true, ok: false, error: '回评提交后无法关闭记录表做二次核验：' + ((closed && closed.error) || '未知错误'), row };
+    }
+    const reread = await siteAdapterEval('reviewSelect', { row }, 60000);
+    if (!reread || !reread.ok) {
+      return { handled: true, ok: false, error: '回评提交后重新打开记录表核验失败：' + ((reread && reread.error) || '未知错误'), row };
+    }
+    const verifiedScore = Number(reread.currentScore);
+    if (reread.scoreStable !== true || !Number.isFinite(verifiedScore) || Math.abs(verifiedScore - score) >= 0.001) {
+      return { handled: true, ok: false, error: '回评后重新打开记录表仍未读到目标分 ' + score + '，实际 ' + (Number.isFinite(verifiedScore) ? verifiedScore : '未知') + '（未记为成功）', row, verifiedScore };
+    }
+    await siteAdapterEval('reviewClose', {}, 20000);
+    return { handled: true, ok: true, reviewed: true, verifiedScore, row, verifiedBy: 'reopen-readback' };
   } catch (err) {
     return { handled: true, ok: false, error: (err && err.message) || String(err) };
   }
