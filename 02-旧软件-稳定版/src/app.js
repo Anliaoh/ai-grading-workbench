@@ -11562,11 +11562,21 @@ async function wsRefreshCredentialAccounts(site, opts = {}) {
   try { cred = await window.api.loadCredential(u); } catch (e) {}
   if (seq !== wsAccountLookup || wsSiteInputValue() !== u) return { ok: false, stale: true };
   if (cred && cred.ok) {
-    if (opts.fillAccount !== false && $('wsAccount')) $('wsAccount').value = cred.account || '';
+    if (opts.fillAccount !== false && $('wsAccount')) {
+      const el = $('wsAccount');
+      const acct = cred.account || '';
+      // 用户已经点进账号框（框内当前为空）时不要把账号名塞回去，否则 datalist 又只剩一条；
+      // 先记下来，等选完或移开焦点仍为空时再恢复显示。
+      if (document.activeElement === el && !String(el.value || '').trim() && acct) el.dataset.historyValue = acct;
+      else el.value = acct;
+    }
     if (opts.hint !== false) wsSetCredHint(`已选择本机保存的账号：${cred.account || '（未记录账号名）'}。密码不会在界面回显；换账号可从历史中选择，或输入新账号和密码`);
     return { ok: true, cred, accounts: rows };
   }
-  if (opts.fillAccount !== false && $('wsAccount')) $('wsAccount').value = '';
+  if (opts.fillAccount !== false && $('wsAccount')) {
+    $('wsAccount').value = '';
+    delete $('wsAccount').dataset.historyValue;
+  }
   if (opts.hint !== false) wsSetCredHint(rows.length
     ? '该网址有历史账号：请在下拉中选择。首次使用新账号或修改密码时，请填写密码'
     : '密码只保存在本机且不会回显。输入过一次就会记住；之后选中历史账号即可使用');
@@ -11575,7 +11585,10 @@ async function wsRefreshCredentialAccounts(site, opts = {}) {
 
 async function wsOnSiteUrlChanged() {
   wsAccountLookup++;
-  if ($('wsAccount')) $('wsAccount').value = '';
+  if ($('wsAccount')) {
+    $('wsAccount').value = '';
+    delete $('wsAccount').dataset.historyValue;
+  }
   if ($('wsPassword')) $('wsPassword').value = '';
   const u = wsSiteInputValue();
   if (!u) { wsRenderAccountOptions([]); wsSetCredHint('输入阅卷网址后，可选择该网址保存过的历史账号'); return; }
@@ -13072,15 +13085,28 @@ function bindAll() {
   }
   if ($('wsAccount')) {
     $('wsAccount').addEventListener('change', () => { wsUseHistoryAccount(); });
-    // 兜底：网址是程序或浏览器自动填入、没有触发 input/change 时，点账号框也补载历史下拉。
-    // 这里只载入候选，不改账号框里用户已经输入的内容。
+    // 浏览器 datalist 会按输入框已有文字过滤候选：已填入的当前账号会把下拉过滤成只剩它一条。
+    // 聚焦时先清空这个“过滤词”并记住，选完或离开时仍为空就恢复，这样点下拉能看到全部历史账号。
+    // 同时兜底：网址是程序或浏览器自动填入、没有触发 input/change 时，点账号框也补载历史下拉。
     $('wsAccount').addEventListener('focus', () => {
+      const el = $('wsAccount');
+      const cur = String(el.value || '').trim();
+      if (cur && wsAccountRows.includes(cur)) {
+        el.dataset.historyValue = cur;
+        el.value = '';
+      }
       const u = wsSiteInputValue();
       if (!u || wsAccountRows.length) return;
       wsLoadCredentialAccounts(u).then(rows => {
         if (!wsAccountRows.length) return;
         wsSetCredHint('该网址有历史账号：请在下拉中选择。首次使用新账号或修改密码时，请填写密码');
       }).catch(() => {});
+    });
+    $('wsAccount').addEventListener('blur', () => {
+      const el = $('wsAccount');
+      const remembered = el.dataset.historyValue || '';
+      if (!String(el.value || '').trim() && remembered) el.value = remembered;
+      delete el.dataset.historyValue;
     });
   }
   // 两个上传框：题目(original) / 评分标准(rubric)
