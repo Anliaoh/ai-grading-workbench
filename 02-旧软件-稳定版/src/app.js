@@ -13057,8 +13057,32 @@ function bindAll() {
   } catch (e) {}
   if ($('btnSiteFloat')) $('btnSiteFloat').onclick = () => openSiteForTeacherView();
   // 换网址：清空上一个网址的密码和账号名，只加载新网址的历史账号名与“是否已保存凭据”。
-  if ($('wsSiteUrl')) $('wsSiteUrl').addEventListener('change', () => { wsOnSiteUrlChanged(); });
-  if ($('wsAccount')) $('wsAccount').addEventListener('change', () => { wsUseHistoryAccount(); });
+  // 不能只等 blur 的 change：新建任务会清空下拉，重新输入/粘贴网址或由浏览器填值时
+  // 也要按当前网址重新载入历史账号，否则账号框看起来还是空的、无法下拉选择。
+  let wsUrlHistoryTimer = null;
+  if ($('wsSiteUrl')) {
+    $('wsSiteUrl').addEventListener('input', () => {
+      clearTimeout(wsUrlHistoryTimer);
+      wsUrlHistoryTimer = setTimeout(() => { wsOnSiteUrlChanged(); }, 250);
+    });
+    $('wsSiteUrl').addEventListener('change', () => {
+      clearTimeout(wsUrlHistoryTimer);
+      wsOnSiteUrlChanged();
+    });
+  }
+  if ($('wsAccount')) {
+    $('wsAccount').addEventListener('change', () => { wsUseHistoryAccount(); });
+    // 兜底：网址是程序或浏览器自动填入、没有触发 input/change 时，点账号框也补载历史下拉。
+    // 这里只载入候选，不改账号框里用户已经输入的内容。
+    $('wsAccount').addEventListener('focus', () => {
+      const u = wsSiteInputValue();
+      if (!u || wsAccountRows.length) return;
+      wsLoadCredentialAccounts(u).then(rows => {
+        if (!wsAccountRows.length) return;
+        wsSetCredHint('该网址有历史账号：请在下拉中选择。首次使用新账号或修改密码时，请填写密码');
+      }).catch(() => {});
+    });
+  }
   // 两个上传框：题目(original) / 评分标准(rubric)
   [['wsDropQuestion', 'wsFileInputQuestion', 'original'], ['wsDropRubric', 'wsFileInputRubric', 'rubric']].forEach(([dropId, inputId, kind]) => {
     const drop = $(dropId);
