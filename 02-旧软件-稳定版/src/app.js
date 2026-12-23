@@ -2943,7 +2943,7 @@ function renderReviewRubric(boxId = 'reviewRubricText', metaId = 'reviewRubricMe
   }
   if (focusedRubricCache && focusedRubricCache.pending || offlineOn()) {
     if (meta) meta.textContent = '· AI 正在整理本题答案';
-    box.innerHTML = '<div class="rb-ai-pending">AI 主控正在核对原答案，自动整理本题标准答案与评分要点；整理好会自动显示，无需确认。</div>';
+    box.innerHTML = '<div class="rb-ai-pending">AI 主控正在核对原答案并请老师在 WB 会话确认；提交后会自动显示在这里，软件里无需再次确认。</div>';
     return;
   }
   const assign = (cfg.assignment || []).map(a => `${a.no || '题目'}${a.fullScore != null ? '（' + a.fullScore + '分）' : ''}`).join('、');

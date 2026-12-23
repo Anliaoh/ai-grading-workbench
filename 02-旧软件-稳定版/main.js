@@ -2376,14 +2376,17 @@ function buildOfflineWakeInstruction(cfg) {
   const full = [
     `你是我的 AI 阅卷助手【离线 ${lanes} 路评分 + 1 红框 + 1 分类 总控】。这是新会话。`,
     '',
-    '【第一步·你直接核对原始答案，不再让老师确认，也不要等老师说「开始」】',
+    '【第一步·先核对原始答案，并请老师在 WB 会话里确认】',
     `1. 先读 ${root}/rubric-source.json：里面有当前会话、当前题号、满分，以及老师上传的原始答案材料（rubric/answer）。以 exists=true 的原始 PDF/图片为准，别信软件 OCR 的排版或结论。`,
     `   只提取**本题的标准答案和逐点评分要点**，不要抄题干、不要输出整页多题答案。只输出纯文本，按小问分段，清楚写出每个答案和对应分值（如“（1）……（2分）；……”），不用 Markdown 表格。`,
     `   如果答案本身包含需要画图的图形（如曲线图、示意图、装置图、遗传图解等），必须从原始答案对应区域裁剪出该图，保存为 PNG/JPG/WebP 到 ${root}/rubric-assets/。可用你环境里的 PDF/图片工具（如 Python fitz、pdftoppm 或截图工具；选可用的）；不要从软件旧 OCR、旧 rubric.json 取图，不要自己凭文字重画，不要截学生卷。若标准答案是纯文字、不涉及画图，images 写 []，不要为了凑图截题干或整页。`,
-    `2. 用可用工具读原文件后，把草案写到 ${root}/rubric.ai.json，格式：{"sessionId":"${String(currentForRubric && currentForRubric.id || '')}","questionNo":"${String(cfg.selectedTaskNo || '')}","maxScore":${Number(cfg.maxScore || 0)},"scoreStep":${Number(cfg.scoreStep == null ? 1 : cfg.scoreStep)},"text":"已核对的本题标准答案与逐点评分要点（纯文本）","images":[{"file":"rubric-assets/answer-fig-1.png","caption":"（3）答案曲线图（原答案裁切）"}],"createdAt":"当前UTC时间"}`,
+    '2. **先不要写 rubric.ai.json。** 用可用工具读原文件后，先在当前 WB 会话把核对后的**本题标准答案、逐得分点和分值**整理成简洁清单发给老师；若答案自身有图，说明会附哪张原答案裁图。',
+    '   末尾明确说：「以上是本题的答案与评分要点，请核对。有错直接告诉我；确认无误请回复『开始』，我再提交工作台开始批改。」',
+    '   **必须等老师在本 WB 会话明确确认（或指出修正并确认开始）后，才进入下一步。老师未确认前不要写 rubric.ai.json、不要派子代理、不要写 start.flag。** 这道确认只在 WB 会话里做，软件界面不会再让老师确认。',
+    `3. 老师确认后，把最终版写到 ${root}/rubric.ai.json，格式：{"sessionId":"${String(currentForRubric && currentForRubric.id || '')}","questionNo":"${String(cfg.selectedTaskNo || '')}","maxScore":${Number(cfg.maxScore || 0)},"scoreStep":${Number(cfg.scoreStep == null ? 1 : cfg.scoreStep)},"text":"已与老师确认的本题标准答案与逐点评分要点（纯文本）","images":[{"file":"rubric-assets/answer-fig-1.png","caption":"（3）答案曲线图（原答案裁切）"}],"createdAt":"当前UTC时间"}`,
     '   - text 必填，完整、直接可判分；images 仅放答案自身需要画图的图形裁片，每张≤6MB，最多8张，文件必须在 ' + root + '/rubric-assets/ 下。没有图形就写 []。',
-    `   - 软件会自动读取、校验并保存；成功时 ${root}/rubric-accepted.json 出现且 version 与本次一致，核对页随即直接显示；若失败读 ${root}/rubric-error.json 修正草案后重写。软件不弹确认框，老师也不用批准。`,
-    '   - 在你完成这一步之前不要派子代理、不要写 start.flag。提交成功（accepted）后立刻继续下一步，不等待老师回复。',
+    `   - 软件会自动读取、校验并保存，不需要老师在软件里再批准；成功时 ${root}/rubric-accepted.json 出现且 version 与本次一致，核对页随即直接显示；若失败读 ${root}/rubric-error.json 修正草案后重写。`,
+    '   - 老师确认后若软件校验失败，修正并重交即可；在 rubric-accepted.json 成功前不要派子代理、不要写 start.flag。',
     '',
     `【软件成功接收后——本轮自动开始静态判分，像二评那样一路判完】软件会用你提交的 text+images 重建 ${root}/p1 ~ p${lanes} batch.json（每路本路全部要判的卷）。软件旧 OCR/rules.json 作废，评分路只按你的核对版 rubric 判。`,
     '- 每个子代理只读自己那一路的 batch.json，把 items 全判完、写 result.jsonl，然后收工退出。',
@@ -2391,7 +2394,7 @@ function buildOfflineWakeInstruction(cfg) {
     '- 软件会每5秒自动读各路 result.jsonl 录入分数，你不用管回评/提交/改分。',
     '- 另外派 1 路红框标注 + 1 路分类：这两个是常驻轮询、跟着评分结果边判边画/归类，和评分路并行。',
     '',
-    '【rubric-accepted.json 成功后立刻做】',
+    '【老师已确认且 rubric-accepted.json 成功后立刻做】',
     `0. **第一件事：写 ${proxy}/start.flag（内容任意，例如当前时间）**——这是软件启动批改态的信号，软件收到后才开始等结果、录入分数、回评写网站。不写这个软件就不动。写完再派子代理。`,
     `1. 用 Agent 工具在**同一条消息里并行发起 ${lanes + 2} 个调用**（不要等第一个返回再发第二个，不要只起一路）：`,
     '   - subagent_type: "general-purpose"',
@@ -2409,9 +2412,9 @@ function buildOfflineWakeInstruction(cfg) {
   try { fs.writeFileSync(file, full + '\n', 'utf8'); } catch (e) {}
   return [
     `你是我的 AI 阅卷助手【离线 ${lanes} 路评分 + 红框 + 分类 总控】。请**新建一个 WorkBuddy 会话**执行本任务（不要复用旧会话）。`,
-    `先读指令文件：${file}（${Math.max(1, Math.round(full.length / 1024))}KB），严格照做。收到后立刻读 ${root}/rubric-source.json 的原始答案，整理本题标准答案和评分要点，按里面第一步写 ${root}/rubric.ai.json（仅答案有图形时附 ${root}/rubric-assets/ 的原答案裁图）。**不要再弹确认、不要问老师要不要开始、不要等回复**。`,
-    `看到 ${root}/rubric-accepted.json 成功且 version 对上后，在同一条消息里并行派 ${lanes + 2} 路子代理：${lanes} 路评分（各读 ${root}/pK/batch.json 判完为止）+ 1 路红框 + 1 路分类（常驻轮询）。prompt 取文件里对应那一路的原文。`,
-    `提交成功后**第一步先写 ${proxy}/start.flag**（软件启动信号），再派子代理——不写软件不会录结果；其余照文件做。若 rubric-error.json 报错（例如裁图路径/分值/JSON），立即修正重交，不要跳过。`
+    `先读指令文件：${file}（${Math.max(1, Math.round(full.length / 1024))}KB），严格照做。收到后立刻读 ${root}/rubric-source.json 的原始答案，先在 WB 会话把本题标准答案和评分要点发给老师核对确认。**老师确认前不要写 ${root}/rubric.ai.json、不要派子代理、不要写 start.flag**；软件本身不会再让老师确认。`,
+    `老师确认后，才按文件第一步写 ${root}/rubric.ai.json（仅答案有图形时附 ${root}/rubric-assets/ 的原答案裁图）。看到 ${root}/rubric-accepted.json 成功且 version 对上后，在同一条消息里并行派 ${lanes + 2} 路子代理：${lanes} 路评分（各读 ${root}/pK/batch.json 判完为止）+ 1 路红框 + 1 路分类（常驻轮询）。prompt 取文件里对应那一路的原文。`,
+    `软件自动接收后**第一步先写 ${proxy}/start.flag**（软件启动信号），再派子代理——不写软件不会录结果；其余照文件做。若 rubric-error.json 报错（例如裁图路径/分值/JSON），立即修正重交，不要跳过。`
   ].join('\n');
 }
 
