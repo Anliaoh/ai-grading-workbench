@@ -13,6 +13,7 @@ const GradingMachine = require('./src/grading/machine.js');
 const GradingProgress = require('./src/grading/progress-reconcile.js');
 const SiteReviewIdentity = require('./src/site-review-identity.js');
 const WritebackRetryPolicy = require('./src/writeback-retry-policy.js');
+const GradeScoreContract = require('./src/grade-score-contract.js');
 const RecordsPackage = require('./src/records/package.js');
 const SiteAdapters = require('./src/site-adapters/index.js');
 
@@ -462,6 +463,7 @@ function readAcceptedRubric(sessionId, cfg) {
   try {
     const d = readJson(OFFLINE_RUBRIC_FILE, null);
     if (!d || d.source !== 'workbuddy-ai' || d.status !== 'ai-ready') return null;
+    if (!GradeScoreContract.isAcceptedScale(d, cfg)) return null;
     if (!sessionId || String(d.sessionId || '') !== String(sessionId)) return null;
     if (cfg && String(d.questionNo || '') !== String(cfg.selectedTaskNo || '').trim()) return null;
     if (cfg && Number(d.maxScore) !== Number(cfg.maxScore)) return null;
@@ -480,6 +482,8 @@ function validateAiRubricDraft(draft, s) {
   if (!q || q !== wantQ) return { ok: false, error: `questionNo 必须是当前题号 ${wantQ || '（空）'}` };
   const ms = Number(draft.maxScore);
   if (!Number.isFinite(ms) || ms !== Number(cfg.maxScore)) return { ok: false, error: `maxScore 必须是 ${Number(cfg.maxScore)}` };
+  const scale = GradeScoreContract.validateDraftScale(draft, cfg);
+  if (!scale.ok) return scale;
   if (draft.text != null && typeof draft.text !== 'string') return { ok: false, error: 'text 必须是字符串' };
   const text = String(draft.text || '').trim();
   if (text.length < 8) return { ok: false, error: 'text 太短：需要本题的完整标准答案/评分要点' };
@@ -512,15 +516,14 @@ function validateAiRubricDraft(draft, s) {
     const caption = String(obj.caption || obj.title || '原答案裁图').replace(/[\r\n]+/g, ' ').trim().slice(0, 160) || '原答案裁图';
     images.push({ file: rel, caption, bytes: st.size, ext });
   }
-  const scoreStep = draft.scoreStep == null ? cfg.scoreStep : Number(draft.scoreStep);
-  if (scoreStep != null && !Number.isFinite(Number(scoreStep))) return { ok: false, error: 'scoreStep 必须是数字' };
-  const version = crypto.createHash('sha1').update(JSON.stringify({ sid, q, ms, step: scoreStep == null ? null : Number(scoreStep), text, images })).digest('hex').slice(0, 16);
+  const scoreStep = scale.scoreStep;
+  const version = crypto.createHash('sha1').update(JSON.stringify({ schemaVersion: GradeScoreContract.SCHEMA_VERSION, sid, q, ms, originalMs: scale.originalMaxScore, step: Number(scoreStep), text, images })).digest('hex').slice(0, 16);
   return {
     ok: true,
     value: {
-      schemaVersion: 1, source: 'workbuddy-ai', status: 'ai-ready', aiRubricVersion: version,
+      schemaVersion: GradeScoreContract.SCHEMA_VERSION, source: 'workbuddy-ai', status: 'ai-ready', aiRubricVersion: version,
       sessionId: sid, subject: String(cfg.subject || ''), questionNo: q, taskLabel: '第' + q + '题',
-      maxScore: ms, scoreStep: scoreStep == null ? null : Number(scoreStep),
+      maxScore: ms, originalMaxScore: scale.originalMaxScore, scoreStep: Number(scoreStep),
       rubric: text, images, unfocused: false, lanes: offlineLanes(cfg),
       annotationMode: 'dedicated',
       note: '本题评分标准由 AI 主控直接读取原答案后整理；只依据这份 rubric 判分。若答案有图形，rubricImages 是从原答案裁出的图片，与文字同等权威。'
@@ -544,6 +547,9 @@ function ingestAiRubric(s) {
   }
   const checked = validateAiRubricDraft(draft, s);
   if (!checked.ok) {
+    // 旧版可能留下过“已接收”回执和被折算的 rubric.json；它们不再有资格驱动判分。
+    try { fs.rmSync(OFFLINE_RUBRIC_ACCEPTED_FILE, { force: true }); } catch (e) {}
+    try { fs.rmSync(OFFLINE_RUBRIC_FILE, { force: true }); } catch (e) {}
     const key = 'invalid:' + checked.error;
     if (key !== _rubricAiErrorKey) {
       _rubricAiErrorKey = key;
@@ -2422,7 +2428,8 @@ function buildOfflineWakeInstruction(cfg) {
     '2. **先不要写 rubric.ai.json。** 用可用工具读原文件后，先在当前 WB 会话把核对后的**本题标准答案、逐得分点和分值**整理成简洁清单发给老师；若答案自身有图，说明会附哪张原答案裁图。',
     '   末尾明确说：「以上是本题的答案与评分要点，请核对。有错直接告诉我；确认无误请回复『开始』，我再提交工作台开始批改。」',
     '   **必须等老师在本 WB 会话明确确认（或指出修正并确认开始）后，才进入下一步。老师未确认前不要写 rubric.ai.json、不要派子代理、不要写 start.flag。** 这道确认只在 WB 会话里做，软件界面不会再让老师确认。',
-    `3. 老师确认后，把最终版写到 ${root}/rubric.ai.json，格式：{"sessionId":"${String(currentForRubric && currentForRubric.id || '')}","questionNo":"${String(cfg.selectedTaskNo || '')}","maxScore":${Number(cfg.maxScore || 0)},"scoreStep":${Number(cfg.scoreStep == null ? 1 : cfg.scoreStep)},"text":"已与老师确认的本题标准答案与逐点评分要点（纯文本）","images":[{"file":"rubric-assets/answer-fig-1.png","caption":"（3）答案曲线图（原答案裁切）"}],"createdAt":"当前UTC时间"}`,
+    `3. 老师确认后，把最终版写到 ${root}/rubric.ai.json，格式：{"sessionId":"${String(currentForRubric && currentForRubric.id || '')}","questionNo":"${String(cfg.selectedTaskNo || '')}","maxScore":${Number(cfg.maxScore || 0)},"originalMaxScore":${Number(cfg.maxScore || 0)},"scoreStep":${Number(cfg.scoreStep == null ? 1 : cfg.scoreStep)},"text":"已与老师确认的本题标准答案与逐点评分要点（纯文本）","images":[{"file":"rubric-assets/answer-fig-1.png","caption":"（3）答案曲线图（原答案裁切）"}],"createdAt":"当前UTC时间"}`,
+    '   - **分值量纲铁律**：originalMaxScore 必须是你从原始答案读到的本题原始满分；它必须等于工作台 maxScore。每个得分点保留原始分值，逐点 max 合计必须正好等于这个满分。严禁把原始满分折算成 1 分、百分制或其他量纲，也不得给每个点自行缩小 max/got。若原始满分与工作台配置不同，停止提交，在 rubric-error / 会话里指出配置错误，等老师修正。',
     '   - text 必填，完整、直接可判分；images 仅放答案自身需要画图的图形裁片，每张≤6MB，最多8张，文件必须在 ' + root + '/rubric-assets/ 下。没有图形就写 []。',
     `   - 软件会自动读取、校验并保存，不需要老师在软件里再批准；成功时 ${root}/rubric-accepted.json 出现且 version 与本次一致，核对页随即直接显示；若失败读 ${root}/rubric-error.json 修正草案后重写。`,
     '   - 老师确认后若软件校验失败，修正并重交即可；在 rubric-accepted.json 成功前不要派子代理、不要写 start.flag。',
@@ -6737,6 +6744,49 @@ ipcMain.handle('grade-build-static-batches', () => buildStaticGradeBatches(curre
 // 把一份子代理结论应用到记录上。返回 1 表示「这份有新进展」，0 表示忽略。
 // 从 batch.json 时代原样搬过来的判定规则，一个字没改（先到先得、冲突降级、判不了进难卷）：
 // 变的只是「结论从哪读」，不是「结论怎么用」。
+function isTrustedTeacherScore(r) {
+  return !!(r && (r.offlineResolvedBy === '教师' || /^教师/.test(String(r.source || ''))));
+}
+
+function validateRecordScoreContract(r, cfg) {
+  return GradeScoreContract.validateScoringResult(
+    { score: Number(r && r.offlineScore), points: r && r.offlineRawPoints },
+    { maxScore: Number(cfg && cfg.maxScore), scoreStep: cfg && cfg.scoreStep }
+  );
+}
+
+function rejectNonContractScore(r, x, verdict, max, stage) {
+  const at = new Date().toISOString();
+  const error = String(verdict && verdict.error || '评分与原始分值口径不一致');
+  try {
+    appendJsonl(path.join(OFFLINE_ROOT, 'grade-contract.jsonl'), {
+      at, no: String(r && r.no || ''), code: String(verdict && verdict.code || 'contract-failed'), error,
+      score: x && x.score, points: Array.isArray(x && x.points) ? x.points : null, configuredMax: max,
+      stage: String(stage || 'incoming')
+    });
+  } catch (e) {}
+  // 绝不先收下折算分再写回网站：无法与逐点原始分对账的结果交给老师核对。
+  // graded 已有旧分，状态机不允许直接 ai-undecidable；reset 才是合法的 graded→undecided。
+  // 旧分已被契约判为不可信，因此同时撤销其待回写资格，不能留在 rescore-plan 中。
+  if (r.offlineState === OFFLINE_GRADED) GradingMachine.apply(r, { type: 'reset', at });
+  else GradingMachine.apply(r, { type: 'ai-undecidable', state: OFFLINE_UNDECIDED, at });
+  const rejectedScore = Number.isFinite(Number(r.offlineScore)) ? Number(r.offlineScore) : null;
+  r.gradeContractError = { code: String(verdict && verdict.code || 'contract-failed'), error, at, rejectedScore };
+  r.offlineDoubt = ('评分未入账：' + error).slice(0, 200);
+  r.offlineRawPoints = normPoints(x && x.points);
+  r.offlinePlaceholder = true;
+  r.hard = true;
+  r.pendingReview = true;
+  r.source = '待教师批改';
+  r.recheckState = 'undecided';
+  r.recheckWhy = r.offlineDoubt;
+  r.needsRecheck = false;
+  r.allReviewed = false;
+  r.score = null;
+  r.offlineScore = null;
+  return 1;
+}
+
 function applyOfflineResult(s, byNo, x, max) {
   const no = String((x && x.no) || '');
   if (!no) return 0;
@@ -6780,7 +6830,9 @@ function applyOfflineResult(s, byNo, x, max) {
       r.hardNextAt = new Date(Date.now() + backoffMin * 60 * 1000).toISOString();
       return 0;
     }
-    const score = Math.max(0, Number.isFinite(max) && max > 0 ? Math.min(max, hs) : hs);
+    const hardContract = GradeScoreContract.validateScoringResult(x, { maxScore: max, scoreStep: s && s.config && s.config.scoreStep });
+    if (!hardContract.ok) return rejectNonContractScore(r, x, hardContract, max);
+    const score = hardContract.score;
     const hardAt = new Date().toISOString();
     GradingMachine.apply(r, { type: 'ai-scored', score, at: hardAt });
     r.offlineWhy = String(x.why || '难卷单点快判').slice(0, 300);
@@ -6814,7 +6866,24 @@ function applyOfflineResult(s, byNo, x, max) {
     if (!r || r.offlineResolvedBy === '教师' || r.offlineState === OFFLINE_UNDECIDED) return 0;
     let changed = 0;
     const why = String((x.why || x.doubt || '')).slice(0, 300);
-    const pts = normPoints(x && x.points);
+    let pts = [];
+    // kind=reason 绝不能携带 score；带分就是绕开上面的评分校验。整行拒绝，连 why 也不采用。
+    if (x && x.score !== undefined && x.score !== null) {
+      try { appendJsonl(path.join(OFFLINE_ROOT, 'grade-contract.jsonl'), { at: new Date().toISOString(), no, code: 'reason-with-score', error: 'reason 行不允许携带 score', stage: 'reason-points', reportedScore: x.score }); } catch (e) {}
+      return 0;
+    }
+    // 只要理由行提供 points，就必须对「记录里已经入账的分数」重新对账，不论是否带了别的字段。
+    if (x && x.points !== undefined && x.points !== null) {
+      const hasRecordedScore = Number.isFinite(Number(r.offlineScore));
+      const reasonContract = hasRecordedScore
+        ? GradeScoreContract.validateScoringResult({ score: Number(r.offlineScore), points: x.points }, { maxScore: max, scoreStep: s && s.config && s.config.scoreStep })
+        : { ok: false, code: 'missing-recorded-score', error: '尚无已入账分数，不能只凭 reason 行写入 points' };
+      if (reasonContract.ok) pts = normPoints(x.points);
+      else {
+        try { appendJsonl(path.join(OFFLINE_ROOT, 'grade-contract.jsonl'), { at: new Date().toISOString(), no, code: reasonContract.code, error: reasonContract.error, stage: 'reason-points', recordedScore: r.offlineScore }); } catch (e) {}
+        // 不得用与已入账总分不一致的理由行覆盖可核对的点分；保留记录原值。
+      }
+    }
     if (why && why !== String(r.offlineWhy || '')) { r.offlineWhy = why; changed++; }
     if (pts.length && JSON.stringify(pts) !== JSON.stringify(r.offlineRawPoints || [])) {
       r.offlineRawPoints = pts;
@@ -6884,6 +6953,14 @@ function applyOfflineResult(s, byNo, x, max) {
       // 老师点了一次又一次，分其实早就写回网站了（这条是「同步残留」的真根因）。
       if (Number.isFinite(inc) && inc === cur) return 0;
       autoFix('same-lane-rescore', `原 ${cur} 分 → ${String(inc)} 分`);
+      if (inc !== null && Number.isFinite(inc)) {
+        // 同路改分也是新入账，不能绕过契约；在 mutate 状态/旧点分之前先拒绝。
+        const laneContract = GradeScoreContract.validateScoringResult({ score: inc, points: x && x.points }, { maxScore: max, scoreStep: s && s.config && s.config.scoreStep });
+        if (!laneContract.ok) {
+          rejectNonContractScore(first, { score: inc, points: x && x.points }, laneContract, max, 'same-lane-rescore');
+          return 1;
+        }
+      }
       if (!Number.isFinite(inc) || inc === null) {
         GradingMachine.apply(first, { type: 'ai-undecidable', state: OFFLINE_UNDECIDED, at: new Date().toISOString() });
         first.offlineDoubt = String((x && (x.doubt || x.why)) || '同路改判为判不了').slice(0, 200);
@@ -6900,7 +6977,8 @@ function applyOfflineResult(s, byNo, x, max) {
         GradingMachine.apply(first, { type: 'ai-scored', score: inc, at: new Date().toISOString() });
         first.score = null;
         first.offlineWhy = String((x && (x.why || x.doubt)) || '').slice(0, 300);
-        if (Array.isArray(x && x.points) && x.points.length) first.offlineRawPoints = normPoints(x.points);
+        first.offlineRawPoints = normPoints(x.points);
+        delete first.gradeContractError;
         first.offlineConflict = '';
         first.needsRecheck = false;
         first.recheckState = '';
@@ -7003,8 +7081,11 @@ function applyOfflineResult(s, byNo, x, max) {
     writeHardCard(r, r.offlineDoubt, at);
     return 0;
   }
-  let score = Number.isFinite(max) && max > 0 ? Math.min(max, sNum) : sNum;
-  score = Math.max(0, score);
+  // 分数行必须同时带全逐得分点；原先“先来一个光杆总分、理由稍后补”的窄通道
+  // 无法区分原始分和折算分（实测把 6 个原始点共 12 分错误收成 0/0.5/1）。
+  const contract = GradeScoreContract.validateScoringResult(x, { maxScore: max, scoreStep: s && s.config && s.config.scoreStep });
+  if (!contract.ok) return rejectNonContractScore(r, x, contract, max);
+  const score = contract.score;
   // 同一份被重复读到：同一个分不算「新判」，否则进度条会越走越多
   const same = r.offlineState === OFFLINE_GRADED && Number(r.offlineScore) === score;
   GradingMachine.apply(r, { type: 'ai-scored', score, at });
@@ -8261,6 +8342,20 @@ ipcMain.handle('offline-rescore-plan', () => {
   if (!s) return { ok: false, error: '没有进行中的会话' };
   const cfg = s.config || {};
   const size = offlineBatchSize(cfg);
+  // 旧版可能把折算成 1 分制的 AI 结果留在 graded。新契约下它们不再具有待回写资格：
+  // 普通回评统一从原始逐点分重新核对；教师/尾卷有独立证明通道，不在这里改写。
+  const contractRejected = [];
+  for (const r of offlineRecs(s)) {
+    if (!r || r.offlineState !== OFFLINE_GRADED || isTrustedTeacherScore(r)
+      || r.tailDirect || r.tailPred || r.tailConfirm || r.writebackQuarantine) continue;
+    if (!Number.isFinite(Number(r.offlineScore))) continue;
+    const verdict = validateRecordScoreContract(r, cfg);
+    if (!verdict.ok) {
+      rejectNonContractScore(r, { score: r.offlineScore, points: r.offlineRawPoints }, verdict, Number(cfg.maxScore), 'rescore-plan');
+      contractRejected.push({ no: String(r.no || ''), code: String(verdict.code || 'contract-failed') });
+    }
+  }
+  if (contractRejected.length) saveSession(s);
   // 即使 AI 判 0 分，也不能因为“网站占位本来就是0”就直接记为已回写成功。
   // 旧版这里把 graded 0 直接改成 rescored，完全没查网站：错位/漏交的那一行就永远
   // 以 0 分结束，统计显示已批改而真实成绩没有落库。所有分数（含0）统一走严格回评，
@@ -8311,6 +8406,8 @@ ipcMain.handle('offline-rescore-plan', () => {
     readyByAge,
     oldestWaitMs: Math.round(oldestWaitMs),
     count: graded.length,
+    contractRejectedCount: contractRejected.length,
+    contractRejected,
     quarantineCount: quarantined.length,
     quarantined: quarantined.map(r => ({ no: String(r.no || ''), ...r.writebackQuarantine })),
     items: graded.map(r => ({
@@ -8702,7 +8799,7 @@ function buildStaticGradeInstruction(cfg, lane) {
     `【第二步·读已判】读 ${part}/result.jsonl（可能不存在）得到已判卷号集合；items 里已在集合中的卷跳过，绝不重判。`,
     `【心跳·让软件看到你在线】开始判之前先写一次 ${part}/heartbeat.json（{"at":"当前UTC ISO结尾Z","judged":已判份数}）；之后每判 5 份刷一次（at 用 new Date().toISOString()，必须结尾 Z，别写 +08:00）。软件靠它显示"几路在线"、判活、防误报掉线——不刷会被当成掉线，界面显示 0/8 路在线（老师 17:08 截图踩到）。`,
     `【第三步·逐份判】对 items 里每份还没判的卷：打开 ${part}/<image> 看原卷，只按 AI 主控核对版 rubric（含 rubricImages 图形答案）判分。`,
-    '  - 判分结果写 got/max 与逐点评语；不得沿用旧 OCR 或自动粗分的分值。',
+    '  - 判分结果写 got/max 与逐点评语；不得沿用旧 OCR 或自动粗分的分值。每个点必须保留原始分值，所有点 max 合计必须等于 batch.json 的 maxScore，score 必须等于所有 got 的原始分值合计。',
     '',
     // ===== 以下为通用判分与输出约束（不得写死具体题目的答案） =====
     '【怎么写结果：分数先行，理由后补 —— 老师 23:50 定的最快通道】',
@@ -8711,11 +8808,12 @@ function buildStaticGradeInstruction(cfg, lane) {
     // 软件识别 kind:'reason' 只补理由不重判、不算冲突；分数行按最后一条为准。
     '  **判完一份立刻 append 一行，绝对不要攒批、不要把几份一起写**：软件看到分数行就马上回评。',
     '  分两步写（都要 append，不要整体重写）：',
-    '  ① 分数行——一看完原卷、分数定了就立刻写，哪怕理由还没整理好：',
-    '     {"no":"卷号","decidable":true,"score":8,"judgeMs":28000}',
+    '  ① 分数行——一看完原卷、每个点的原始 got/max 定下就立刻写；分数行必须自带完整 points，不能只写一个总分：',
+    '     {"no":"卷号","decidable":true,"score":12,"points":[{"id":"得分点1","max":2,"got":2},{"id":"得分点2","max":2,"got":1}],"judgeMs":28000}',
+    '     **防止量纲折算（软件硬校验，做不到就不入账）**：points 必须写全每个得分点；每点 max 合计必须等于 batch.json 的 maxScore；score 必须等于每点 got 的原始分数之和。禁止先把总分归一化成 0～1 或百分制；禁止把 max/got 除以某个系数后再报。示例的 points 只是格式示意，实际必须列出全部得分点，不能只写两点。',
     '  ② 理由行——理由/得分点想清楚后再补一行（可以隔几份，但本轮结束前一定补齐）：',
     '     {"no":"卷号","kind":"reason","why":"按得分点逐点写，每点一句：学生写了什么→得分/未得分（原因）","points":[{"id":"得分点1","max":2,"got":2,"why":"学生实际写出该点所需结论→得2分"},{"id":"得分点2","max":2,"got":0,"why":"学生实际写法缺少关键条件→未得分"}]}',
-    '     kind 必须是 reason；理由行**不带 score**，只补 why/points，不会改你的分数、也不会被当成第二次判分。',
+    '     kind 必须是 reason；理由行**不带 score**，只补 why/逐点 why（如重发 points，其原始 max/got 与 score 也必须满足上面的同一套等式），不会改你的分数、也不会被当成第二次判分。',
     '     **【理由为什么这么写·老师 2026-12-08 10:03 定】**理由的目的是让老师扫一眼就能判断你判得对不对：每个得分点都要写「学生实际写了什么（概括，不抄原文）→ 因为什么原因得/不得分」。几个点就写几句，字数放宽到 200 字内；points 里每点的 why 也写同样的内容（20~40字）。只写与该得分点直接相关的卷面内容，不复述评分标准原文、不写推理过程。',
     '   judgeMs 是这一份从你看图到写结论的毫秒数（软件用它算真实判分速度）。',
     '   分数行同一份不要重复写（先到先得，改口才写第二行覆盖）；理由行补全即可，别担心覆盖分数。',
@@ -14116,6 +14214,24 @@ async function zhixueReviewRescore(payload) {
   if (!Number.isFinite(score)) return { handled: true, ok: false, error: '智学网回评分数无效' };
   const session = currentSession();
   const rec = session && (session.records || []).find(r => String(r.no || '') === String(p.no || ''));
+  if (!rec) return { handled: true, ok: false, code: 'record-not-found', error: '找不到要回写的本地答卷，未改动网站分数' };
+  // 渲染层的待回写队列也可能来自旧状态；提交前按当前工作台口径复核本地入账分数。
+  // 必须是记录自己的分数，不能让调用方提供另一个分数绕过检查后再结账。
+  if (!Number.isFinite(Number(rec.offlineScore)) || Math.abs(Number(rec.offlineScore) - score) >= 0.001) {
+    return { handled: true, ok: false, code: 'score-record-mismatch', error: '回写分数与本地已入账分数不一致，未改动网站分数' };
+  }
+  if (!isTrustedTeacherScore(rec)) {
+    if (rec.offlineState === OFFLINE_RESCORED || (rec.offlineProof && rec.offlineProof.kind === 'writeback')) {
+      return { handled: true, ok: false, code: 'score-contract-settled', error: '这条旧记录已进入历史结账状态，不能按新评分自动改写；请先核对网站成绩' };
+    }
+    const verdict = validateRecordScoreContract(rec, session.config || {});
+    if (!verdict.ok) {
+      rejectNonContractScore(rec, { score: rec.offlineScore, points: rec.offlineRawPoints }, verdict, Number((session.config || {}).maxScore), 'zhixue-writeback');
+      saveSession(session);
+      return { handled: true, ok: false, code: 'score-contract-invalid', contractCode: verdict.code,
+        error: '本地评分未通过原始分值契约校验，已退回教师核对，未改动网站分数：' + verdict.error };
+    }
+  }
   const bound = SiteReviewIdentity.identityOf(rec && rec.siteIdentity);
   if (!bound) {
     return { handled: true, ok: false, code: 'site-review-identity-unbound',
