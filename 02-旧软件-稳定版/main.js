@@ -3572,7 +3572,7 @@ function decryptCredential(entry) {
       password = safeStorage.decryptString(Buffer.from(password, 'base64'));
     } catch (e) { return null; }
   }
-  return { ok: true, account: entry.account, password, encrypted: !!entry.encrypted, savedAt: entry.savedAt, site: entry.site || '', savedSrc: entry.savedSrc || '', savedPage: entry.savedPage || '' };
+  return { ok: true, account: entry.account, password, encrypted: !!entry.encrypted, savedAt: entry.savedAt, site: entry.site || '', savedSrc: entry.savedSrc || '', savedPage: entry.savedPage || '', teacherName: String(entry.teacherName || '').trim() };
 }
 
 function credSlotOf(site) { return siteKeyOf(site) || 'default'; }
@@ -3612,7 +3612,8 @@ function listCredentialAccounts(site) {
     if (!raw) return { ok: true, accounts: [] };
     const rows = credHistoryList(raw, credSlotOf(site)).map(entry => ({
       account: String(entry.account || '').trim(),
-      savedAt: String(entry.savedAt || '')
+      savedAt: String(entry.savedAt || ''),
+      teacherName: String(entry.teacherName || '').trim()
     }));
     return { ok: true, accounts: rows };
   } catch (err) { return { ok: false, accounts: [], error: err.message }; }
@@ -3641,7 +3642,37 @@ function selectCredentialAccount(site, account) {
     raw.sites[slot] = hit;
     raw.accountHistory[slot] = [hit, ...before.filter(e => String(e.account || '').trim() !== want)].slice(0, 20);
     fs.writeFileSync(CRED_FILE, JSON.stringify(raw), 'utf-8');
-    return { ok: true, account: want, encrypted: !!hit.encrypted, savedAt: String(hit.savedAt || '') };
+    return { ok: true, account: want, encrypted: !!hit.encrypted, savedAt: String(hit.savedAt || ''), teacherName: String(hit.teacherName || '').trim() };
+  } catch (err) { return { ok: false, error: err.message }; }
+}
+
+// 登录成功后由渲染层把网站显示的老师姓名记在当前账号上；以后只给该账号显示，不按时间猜其他账号。
+function rememberCredentialTeacher(site, teacherName) {
+  try {
+    const name = String(teacherName || '').replace(/[\r\n\t<>]/g, '').trim().slice(0, 24);
+    if (!name) return { ok: false, error: '未读到老师姓名' };
+    let raw = readJson(CRED_FILE, null);
+    if (!raw) return { ok: false, error: '还没有保存账号' };
+    const key = siteKeyOf(site);
+    const slot = key || 'default';
+    if (!raw.sites || typeof raw.sites !== 'object') {
+      raw = Object.assign({}, raw, { sites: (raw.account || raw.password) ? { [slot]: Object.assign({}, raw, { site: key || '' }) } : {} });
+    }
+    const cur = credCurrentEntry(raw, slot);
+    const acct = String((cur && cur.account) || '').trim();
+    if (!cur || !acct) return { ok: false, error: '还没有保存账号' };
+    let changed = false;
+    const stamp = (e) => {
+      if (!e || typeof e !== 'object') return;
+      if (String(e.account || '').trim() !== acct) return;
+      if (String(e.teacherName || '').trim() !== name) { e.teacherName = name; changed = true; }
+    };
+    stamp(cur);
+    if (raw.sites && typeof raw.sites === 'object') stamp(raw.sites[slot]);
+    const hist = raw.accountHistory && raw.accountHistory[slot];
+    if (Array.isArray(hist)) hist.forEach(stamp);
+    if (changed) fs.writeFileSync(CRED_FILE, JSON.stringify(raw), 'utf-8');
+    return { ok: true, account: acct, teacherName: name, changed };
   } catch (err) { return { ok: false, error: err.message }; }
 }
 
@@ -3688,6 +3719,10 @@ function saveCredential(account, password, site, opts) {
     if (!data.accountHistory || typeof data.accountHistory !== 'object' || Array.isArray(data.accountHistory)) data.accountHistory = {};
     // 先保存上一次的当前账号，保证升级到历史版本的老师不会丢掉旧账号。
     const before = credHistoryList(data, slot);
+    const prev = cleanAccount ? before.find(e => String(e.account || '').trim() === cleanAccount) : null;
+    // 同账号重新保存密码/捕获时保留已经读到的老师姓名；调用方明确给了新姓名才覆盖。
+    const teacherName = String(o.teacherName != null ? o.teacherName : ((prev && prev.teacherName) || '')).replace(/[\r\n\t<>]/g, '').trim().slice(0, 24);
+    if (teacherName) entry.teacherName = teacherName;
     if (cleanAccount) data.accountHistory[slot] = [entry, ...before.filter(e => String(e.account || '').trim() !== cleanAccount)].slice(0, 20);
     data.sites[slot] = entry;
     fs.writeFileSync(CRED_FILE, JSON.stringify(data), 'utf-8');
@@ -3727,6 +3762,7 @@ ipcMain.handle('cred-load', (e, site, account) => publicCredentialResult(loadCre
 ipcMain.handle('cred-accounts', (e, site) => listCredentialAccounts(site));
 ipcMain.handle('cred-select', (e, site, account) => selectCredentialAccount(site, account));
 ipcMain.handle('cred-save', (e, account, password, site, opts) => saveCredential(account, password, site, opts));
+ipcMain.handle('cred-teacher', (e, site, teacherName) => rememberCredentialTeacher(site, teacherName));
 ipcMain.handle('cred-clear', (e, site) => {
   try {
     const key = siteKeyOf(site);
@@ -3746,26 +3782,57 @@ ipcMain.handle('cred-clear', (e, site) => {
   return { ok: true };
 });
 
-// 老师手动在网站登录时，自动读取已填的账号密码并记住（下次免输）
-// 注意：只认「可见 + 像真密码」的输入框。sipd.cn 提交时会把密码框的值换成 RSA 密文，
-// 加密失败还会留下字符串 "false"；不挡住这些垃圾，就会覆盖掉已存好的正确密码。
+// 老师在网站页里手动输入时，只记录「真实输入事件」里看到的最后一组账号+密码；
+// 此时绝不直接写盘：还在打字时会看到越来越长的半截密码，网站登录成功时也可能改写输入框。
+// 等渲染层确认已经登录成功，再调用 cred-capture-confirm 提交这一刻之前跟踪到的完整值。
 const CAPTURE_CRED_CODE = `(() => {
   const visible = el => !!(el && (el.offsetParent !== null || (el.getClientRects && el.getClientRects().length)));
   const junk = v => /^(true|false|undefined|null|nan|none|\\[object object\\])$/i.test(String(v || '').trim());
   const looksReal = v => typeof v === 'string' && !junk(v)
     && v.trim().length >= 4 && v.trim().length <= 50
     && !/^[A-Za-z0-9+/=]{80,}$/.test(v.trim());
-  const inputs = Array.from(document.querySelectorAll('input'));
-  const passes = inputs.filter(x => x.type === 'password' && visible(x));
-  const pass = passes.find(x => looksReal(x.value));
-  if (!pass) return { ok:false, why: passes.length ? 'value-not-real' : 'no-box' };
-  const named = inputs.find(x => x !== pass && x.value && !junk(x.value)
-    && /user|account|name|tel|login/i.test((x.name||'') + ' ' + (x.id||'') + ' ' + (x.placeholder||'')));
-  const account = named || inputs.find(x => x !== pass && x.value && !junk(x.value) && (x.type === 'text' || x.type === 'tel'));
-  // 网站可能自己记住了账号、只让输密码；账号拿不到时用账号框里的值或占位说明
-  return { ok:true, account: account ? account.value : '', password: pass.value,
-    input: (pass.id || pass.name || pass.type), url: location.href };
+  const read = () => {
+    const inputs = Array.from(document.querySelectorAll('input'));
+    const passes = inputs.filter(x => x.type === 'password' && visible(x));
+    const pass = passes.find(x => looksReal(x.value));
+    if (!pass) return { ok:false, why: passes.length ? 'value-not-real' : 'no-box' };
+    const named = inputs.find(x => x !== pass && x.value && !junk(x.value)
+      && /user|account|name|tel|login/i.test((x.name||'') + ' ' + (x.id||'') + ' ' + (x.placeholder||'')));
+    const account = named || inputs.find(x => x !== pass && x.value && !junk(x.value) && (x.type === 'text' || x.type === 'tel'));
+    return { ok:true, account: account ? account.value : '', password: pass.value,
+      input: (pass.id || pass.name || pass.type), url: location.href };
+  };
+  const KEY = '__jyCredTrackV1';
+  let tr = window[KEY];
+  if (!tr) {
+    tr = window[KEY] = { account: '', password: '', at: 0, url: '', input: '', cleared: false };
+    const onEdit = (ev) => {
+      try {
+        // 只认老师自己敲键盘/粘贴产生的事件，不认网站脚本在提交后改写或程序回填的中间值。
+        if (!ev || ev.isTrusted === false) return;
+        if (!/\\/login(?:\\.html|[/?#]|$)|passport|signin/i.test(String(location.href || ''))) return;
+        const cur = read();
+        if (!cur.ok || !cur.account) {
+          // 老师把某个框清空/还没填全时，之前记下的候选立刻作废，不能让它残留到下一次登录成功。
+          tr.account = ''; tr.password = ''; tr.at = Date.now(); tr.cleared = true;
+          return;
+        }
+        tr.account = cur.account; tr.password = cur.password; tr.at = Date.now(); tr.url = cur.url; tr.input = cur.input || ''; tr.cleared = false;
+      } catch (e) {}
+    };
+    document.addEventListener('input', onEdit, true);
+    document.addEventListener('change', onEdit, true);
+  }
+  if (tr && tr.cleared) {
+    return { ok:false, why:'edited-incomplete', trackedState:true };
+  }
+  if (tr && tr.password && looksReal(tr.password) && tr.account) {
+    return { ok:true, tracked:true, account:tr.account, password:tr.password, at:tr.at, input:tr.input || '', url:tr.url || location.href };
+  }
+  return read();
 })()`;
+
+let capturedCredPending = null;
 
 ipcMain.handle('site-capture-credentials', async () => {
   const win = gradingWin;
@@ -3775,17 +3842,37 @@ ipcMain.handle('site-capture-credentials', async () => {
   try {
     const r = await win.webContents.executeJavaScript(CAPTURE_CRED_CODE, true);
     if (epoch !== gradingAuthEpoch || gradingWin !== win || win.isDestroyed()) return { ok: false, stale: true };
-    if (r && r.ok && r.password) {
-      let acct = String(r.account || '').trim();
-      if (!acct) { const cur = loadCredential(site); if (cur.ok) acct = cur.account || ''; }
+    // 只有真实输入事件跟踪到的值才暂存；普通轮询读到的可能还是半截，只用于观察，不保存。
+    if (r && r.ok && r.tracked && r.password) {
+      const acct = String(r.account || '').trim();
       if (!acct) return { ok: false, why: 'no-account' };
-      const saved = saveCredential(acct, r.password, site, { src: 'capture', pageUrl: r.url || '' });
-      // 抓到垃圾值时不覆盖、不弹提示，等老师真正输入后再抓
-      if (!saved.ok) return { ok: false, why: r.why || 'rejected', error: saved.error };
-      return { ok: true, saved: true, encrypted: !!saved.encrypted };
+      const now = Date.now();
+      if (!capturedCredPending || capturedCredPending.site !== site || capturedCredPending.account !== acct || capturedCredPending.password !== r.password) {
+        capturedCredPending = { site, epoch, account: acct, password: String(r.password), pageUrl: String(r.url || ''), firstAt: now, lastAt: now };
+      } else {
+        capturedCredPending.lastAt = now;
+      }
+      return { ok: true, pending: true, saved: false, account: acct, input: r.input || '' };
     }
-    return { ok: false, why: (r && r.why) || 'no-value' };
+    if (r && r.trackedState) capturedCredPending = null;
+    return { ok: false, why: (r && r.why) || 'not-tracked' };
   } catch (err) { return { ok: false, error: err.message }; }
+});
+
+ipcMain.handle('cred-capture-confirm', async () => {
+  const p = capturedCredPending;
+  if (!p) return { ok: true, saved: false, reason: 'no-pending' };
+  const site = gradingSiteKey();
+  if (p.epoch !== gradingAuthEpoch || p.site !== site) { capturedCredPending = null; return { ok: true, saved: false, reason: 'stale' }; }
+  if (Date.now() - p.lastAt > 15 * 60 * 1000) { capturedCredPending = null; return { ok: true, saved: false, reason: 'expired' }; }
+  const junk = credJunkReason(p.password);
+  if (junk) return { ok: false, saved: false, error: junk + '，未保存（原密码保持不变）' };
+  const saved = saveCredential(p.account, p.password, p.site, { src: 'capture', pageUrl: p.pageUrl || '' });
+  if (saved.ok) {
+    capturedCredPending = null;
+    return { ok: true, saved: true, account: p.account, encrypted: !!saved.encrypted };
+  }
+  return { ok: false, saved: false, error: saved.error || '保存失败' };
 });
 
 // 任务列表页：点「开始阅卷」。F259——传 targetNo（老师在第三步选中的题）时按题号定位对应行；

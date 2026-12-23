@@ -942,6 +942,10 @@ async function readSiteAssignment(reuseOpenWindow = false) {
   // 科目/老师同理：本次真站读到的优先（found.subjectText/teacherText），旧 hint 兜底
   const freshSubject = String((found && found.subjectText) || '').trim();
   const freshTeacher = String((found && found.teacherText) || '').trim();
+  // 兜底：即使不是 watchSiteLogin 的 ready 分支先到这里，只要已读到真实任务/试卷，
+  // 就把老师刚在登录页亲手输入的账号密码保存下来（只有成功后才提交，绝不存半截）。
+  try { await wsConfirmCapturedCredential(); } catch (e) {}
+  if (freshTeacher) wsRememberTeacherFromSite({ teacherText: freshTeacher }).catch(() => {});
   if (freshSubject && $('wsSubject')) { $('wsSubject').value = freshSubject; siteSubjectHint = freshSubject; }
   else if (siteSubjectHint && $('wsSubject')) $('wsSubject').value = siteSubjectHint;
   if (freshTeacher && $('wsTeacher')) { $('wsTeacher').value = freshTeacher; siteTeacherHint = freshTeacher; }
@@ -11058,6 +11062,7 @@ let wsAuthEpoch = null;
 // 这段过渡不能再点回任务列表，否则会把老师刚打开的阅卷页踢走。
 let wsLoginReachedTaskList = false;
 let wsAccountRows = [];
+let wsAccountTeachers = new Map();
 let wsAccountLookup = 0;
 // 受控窗口自动恢复期间为真：禁止 finishWorkspaceLogin 弹接管确认框阻塞主进程
 let siteRecovering = false;
@@ -11569,18 +11574,60 @@ function wsSetCredHint(text) {
   if ($('wsCredState')) $('wsCredState').textContent = text;
 }
 
+// 下拉里账号后面的老师姓名来自登录成功后网站的真实显示；没记录过的旧账号只显示账号，不猜。
+function wsAccountLabel(account, teacherName) {
+  const a = String(account || '').trim();
+  const t = String(teacherName || '').replace(/[\r\n\t]/g, ' ').trim();
+  return t ? `${a} · ${t}` : a;
+}
+
 function wsRenderAccountOptions(rows) {
-  wsAccountRows = (Array.isArray(rows) ? rows : [])
-    .map(r => String((r && r.account) || (typeof r === 'string' ? r : '')).trim())
-    .filter((v, i, a) => v && a.indexOf(v) === i);
+  const teachers = new Map();
+  const accounts = [];
+  (Array.isArray(rows) ? rows : []).forEach(r => {
+    const account = String((r && r.account) || (typeof r === 'string' ? r : '')).trim();
+    if (!account) return;
+    if (!accounts.includes(account)) accounts.push(account);
+    const t = String((r && r.teacherName) || '').trim();
+    if (t) teachers.set(account, t);
+  });
+  wsAccountRows = accounts;
+  wsAccountTeachers = teachers;
   const list = $('wsAccountHistory');
   if (!list) return;
   list.innerHTML = '';
   wsAccountRows.forEach(account => {
     const opt = document.createElement('option');
     opt.value = account;
+    const t = teachers.get(account) || '';
+    if (t) opt.label = wsAccountLabel(account, t);
     list.appendChild(opt);
   });
+}
+
+async function wsRememberTeacherFromSite(r) {
+  const name = String((r && r.teacherText) || '').replace(/[\r\n\t]/g, ' ').trim();
+  if (!name || !window.api.rememberCredentialTeacher) return null;
+  const u = wsSiteInputValue() || String((cfg && cfg.siteUrl) || '').trim();
+  if (!u) return null;
+  let saved = null;
+  try { saved = await window.api.rememberCredentialTeacher(u, name); } catch (e) {}
+  if (saved && saved.ok && saved.changed) {
+    // 只刷新下拉的姓名和提示，不碰老师正在输入/已选的账号和密码框。
+    await wsRefreshCredentialAccounts(u, { fillAccount: false, hint: true });
+  }
+  return saved;
+}
+
+// 登录成功后才让主进程提交老师亲手输入的账号密码；没抓到（例如用软件自动填入）就静默不提示。
+async function wsConfirmCapturedCredential() {
+  if (!window.api.confirmCapturedCredential) return null;
+  let saved = null;
+  try { saved = await window.api.confirmCapturedCredential(); } catch (e) {}
+  if (saved && saved.ok && saved.saved) {
+    toast('登录成功，已记住本次输入的账号密码，下次自动填入');
+  }
+  return saved;
 }
 
 async function wsLoadCredentialAccounts(site) {
@@ -11615,7 +11662,7 @@ async function wsRefreshCredentialAccounts(site, opts = {}) {
       if (document.activeElement === el && !String(el.value || '').trim() && acct) el.dataset.historyValue = acct;
       else el.value = acct;
     }
-    if (opts.hint !== false) wsSetCredHint(`已选择本机保存的账号：${cred.account || '（未记录账号名）'}。密码不会在界面回显；换账号可从历史中选择，或输入新账号和密码`);
+    if (opts.hint !== false) wsSetCredHint(`已选择本机保存的账号：${wsAccountLabel(cred.account || '（未记录账号名）', cred.teacherName)}。密码不会在界面回显；换账号可从历史中选择，或输入新账号和密码`);
     return { ok: true, cred, accounts: rows };
   }
   if (opts.fillAccount !== false && $('wsAccount')) {
@@ -11624,7 +11671,7 @@ async function wsRefreshCredentialAccounts(site, opts = {}) {
   }
   if (opts.hint !== false) wsSetCredHint(rows.length
     ? '该网址有历史账号：请在下拉中选择。首次使用新账号或修改密码时，请填写密码'
-    : '密码只保存在本机且不会回显。输入过一次就会记住；之后选中历史账号即可使用');
+    : '密码只保存在本机且不会回显。手动登录成功后才会记住；之后选中历史账号即可使用');
   return { ok: false, cred, accounts: rows };
 }
 
@@ -11653,7 +11700,7 @@ async function wsUseHistoryAccount() {
   if (!$('wsAccount') || $('wsAccount').value.trim() !== acct || wsSiteInputValue() !== u) return { ok: false, stale: true };
   if (r && r.ok) {
     if ($('wsPassword')) $('wsPassword').value = '';
-    wsSetCredHint(`已选择历史账号：${acct}。将使用本机保存的密码，不在界面回显；如需改密码可直接输入新密码`);
+    wsSetCredHint(`已选择历史账号：${wsAccountLabel(acct, r.teacherName || wsAccountTeachers.get(acct))}。将使用本机保存的密码，不在界面回显；如需改密码可直接输入新密码`);
     return { ok: true };
   }
   return { ok: false, error: (r && r.error) || '读取本机保存的账号失败' };
@@ -12088,7 +12135,8 @@ async function finishWorkspaceLogin(r, auto) {
   showWorkspaceStep(2);
 }
 
-// 单独高频盯着登录页：老师一输完密码就抓住，避免登录跳转后密码框消失
+// 单独高频盯着登录页：只让主进程跟踪老师亲手输入的那一组值并暂存在内存里，
+// 这里绝不因为“看到了输入框有值”就保存（密码可能还没输完）；等下面确认登录成功再提交。
 async function captureCredentialsLoop(token) {
   let tries = 0;
   const openAttempt = wsOpenAttempt;
@@ -12096,7 +12144,6 @@ async function captureCredentialsLoop(token) {
     try {
       const c = await window.api.siteCaptureCredentials();
       if (token !== wsLoginWatcher || openAttempt !== wsOpenAttempt) return;
-      if (c && c.ok) { toast('已记住本次输入的账号密码，下次自动填入'); return; }
     } catch (e) {}
     tries++;
     await sleep(400);
@@ -12148,6 +12195,7 @@ async function watchSiteLogin() {
   const token = ++wsLoginWatcher;
   const openAttempt = wsOpenAttempt;
   let taskHinted = false;
+  let credCaptureConfirmed = false;
   let landingTryAt = 0;
   const taskStartWord = currentSiteAdapter() ? '阅卷' : '开始改卷';
   captureCredentialsLoop(token);
@@ -12181,6 +12229,16 @@ async function watchSiteLogin() {
         if (r.taskList && r.readCount != null && Number.isFinite(Number(r.readCount)) && Number(r.readCount) >= 0) siteReadCountHint = Number(r.readCount);
         if (r.subjectText) siteSubjectHint = String(r.subjectText);
         if (r.teacherText) siteTeacherHint = String(r.teacherText);
+      }
+      // 已经看到真实任务列表/阅卷页（或带老师姓名的已登录状态）才算登录成功：
+      // 此刻才提交老师在网站上亲手输入的账号密码，并记下网站显示的老师姓名。
+      if (r && r.ok && (r.ready || r.taskList || r.teacherText)) {
+        if (!credCaptureConfirmed) {
+          credCaptureConfirmed = true;
+          await wsConfirmCapturedCredential();
+          if (openAttempt !== wsOpenAttempt || token !== wsLoginWatcher) return;
+        }
+        if (r.teacherText) wsRememberTeacherFromSite(r).catch(() => {});
       }
       // 老师在任务列表点某题「开始阅卷」→ 进阅卷页(ready) → 接管、弹确认框给老师核对。
       // F321：收集期过卷换卷也会被轮询读到 ready——这不是接管，绝不重新接管/碰回评，交给过卷循环。
