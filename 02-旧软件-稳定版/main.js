@@ -8,6 +8,7 @@ const http = require('http');
 const crypto = require('crypto');
 const SiteControlReview = require('./src/site-control/review.js');
 const RecheckState = require('./src/recheck/state.js');
+const GradingState = require('./src/grading/state.js');
 const RecordsPackage = require('./src/records/package.js');
 const SiteAdapters = require('./src/site-adapters/index.js');
 
@@ -6416,11 +6417,8 @@ function offlineCounts(s) {
 // 已成功录入的真分：有合法终分，且离线卷带真实成功写入时间（不是本地“已批改/已确认”占位）。
 // 教师定分后进入同一回写队列、真正写完网站时也计入，口径是“录入真分的速度”。
 function writtenTrueScoreRec(r) {
-  if (!r || r.score == null || r.score === '' || !Number.isFinite(Number(r.score))) return false;
-  if (!r.offlineState) return true;
-  // 只有已完成回评的 rescored 才是一次真实写入；graded（含教师刚排队的）、
-  // hard-review/undecided 即使残留旧时间戳也不能算速度或进度。
-  return r.offlineState === 'rescored' && Number.isFinite(Date.parse(r.offlineRescoredAt || ''));
+  // 唯一规则在 src/grading/state.js：本地有分、旧 submitted 标记、旧时间戳都不算。
+  return GradingState.isFinalScoreWritten(r);
 }
 function scoreWriteMetrics(s) {
   const recs = (s && s.records) || [];
@@ -9888,7 +9886,13 @@ function buildViewCore(s) {
     classifyCovered: s.archived ? 0 : classifyCovered,
     classifyTotal: s.archived ? 0 : classifyTotal,
     speedDone: s.records.filter(writtenTrueScoreRec).length,
-    progress: total > 0 ? Math.min(1, canonicalFinalDone / total) : 0,
+    progress: GradingState.progressFraction({
+      collecting: canonicalCollecting,
+      collectTarget: canonicalCollectTarget,
+      passed,
+      // 非收集阶段才使用它：真分写回数 / 总份数。
+      progress: total > 0 ? Math.min(1, canonicalFinalDone / total) : 0
+    }, s.phase),
     statusLabel: canonicalStatus
   };
   return {
