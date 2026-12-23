@@ -4710,6 +4710,8 @@ ipcMain.handle('session-stats', () => {
   const recs = s.records || [];
   return {
     ok: true,
+    snapshot: v.snapshot,
+    revision: v.snapshot.revision,
     recheckTodo: v.recheckTodo,
     boxRedraw: v.boxRedraw,
     // 「逐份看改分」入口上的数字，只回数量不给明细（明细在会话里本来就全有）
@@ -9971,6 +9973,12 @@ function buildViewCore(s) {
 // 数据文件在这里完全不写，只记录一次显示错误供导出诊断排查。
 const _safeViewCache = new Map();
 let _lastViewIncidentAt = 0;
+let _viewRevision = 0;
+function stampViewSnapshot(view, sessionId) {
+  if (!view || typeof view !== 'object') return view;
+  view.snapshot = { version: 1, sessionId: String(sessionId || ''), revision: ++_viewRevision };
+  return view;
+}
 function logViewIncident(s, error) {
   const now = Date.now();
   if (now - _lastViewIncidentAt < 5000) return;
@@ -10028,6 +10036,7 @@ function buildView(s) {
   if (!s) return null;
   try {
     const view = buildViewCore(s);
+    stampViewSnapshot(view, s.id);
     if (view && s.id) {
       _safeViewCache.set(String(s.id), view);
       while (_safeViewCache.size > 8) _safeViewCache.delete(_safeViewCache.keys().next().value);
@@ -10037,8 +10046,8 @@ function buildView(s) {
     logViewIncident(s, error);
     const cached = s.id && _safeViewCache.get(String(s.id));
     const message = String((error && error.message) || error || '显示计算失败');
-    if (cached) return { ...cached, displayDegraded: true, displayError: message };
-    return emergencyView(s, error);
+    if (cached) return stampViewSnapshot({ ...cached, displayDegraded: true, displayError: message }, s.id);
+    return stampViewSnapshot(emergencyView(s, error), s.id);
   }
 }
 
@@ -13338,7 +13347,8 @@ ipcMain.handle('site-read-status', async () => {
       const histFile = sdir ? path.join(sdir, 'site-diagnostic-history.jsonl') : SITE_DIAG_HISTORY;
       fs.appendFileSync(histFile, JSON.stringify(snap) + '\n', 'utf-8');
     } catch (e) {}
-    return { ok: true, ...r };
+    const status = { ok: true, ...r };
+    return { ...status, stage: GradingState.classifySiteStatus(status) };
   } catch (err) { return { ok: false, error: err.message }; }
 });
 

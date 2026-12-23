@@ -29,3 +29,25 @@ test('queued or stale-marked records are never counted as written', () => {
   assert.equal(S.isFinalScoreWritten({ score: 'NaN', offlineState: 'rescored', offlineRescoredAt: now }), false);
   assert.equal(S.isFinalScoreWritten({ score: 3 }), true);
 });
+
+test('a late older snapshot can never replace a newer snapshot of the same session', () => {
+  const older = { sessionId: 's1', revision: 12 };
+  const newer = { sessionId: 's1', revision: 13 };
+  assert.equal(S.snapshotIsNewer(older, newer), false);
+  assert.equal(S.snapshotIsNewer(newer, older), true);
+  assert.equal(S.snapshotIsNewer({ sessionId: 's2', revision: 1 }, newer), true);
+  assert.equal(S.snapshotIsNewer({ sessionId: 's1', revision: 13 }, newer), false);
+  assert.equal(S.snapshotIsNewer(null, newer), false);
+});
+
+test('site status is classified in exactly one place', () => {
+  const stage = S.classifySiteStatus;
+  assert.equal(stage(null), 'unavailable');
+  assert.equal(stage({ ok: false }), 'unavailable');
+  assert.equal(stage({ ok: true, loginPage: true }), 'login');
+  assert.equal(stage({ ok: true, ok: true, reviewOpen: true, ready: true, hasPaper: true }), 'review-overlay');
+  assert.equal(stage({ ok: true, taskList: true, ready: false }), 'task-list');
+  assert.equal(stage({ ok: true, taskList: true, ready: true, hasPaper: true }), 'marking');
+  assert.equal(stage({ ok: true, ready: true, hasPaper: true }), 'marking');
+  assert.equal(stage({ ok: true, ready: true, hasPaper: false }), 'loading');
+});

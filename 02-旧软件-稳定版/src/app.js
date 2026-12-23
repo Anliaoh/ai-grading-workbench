@@ -1258,6 +1258,12 @@ async function refreshSession() {
 
   const r = await window.api.sessionSummary();
 
+  // sessionSummary 是大包，可能比后来的几轮轻量统计更晚返回。旧 revision 只能丢弃，
+  // 不能把新分数/新阶段倒回旧快照。
+  if (r && r.view && r.view.snapshot && currentView && currentView.snapshot
+      && window.GradingState.snapshotIsNewer(currentView.snapshot, r.view.snapshot)) {
+    return;
+  }
   if (r && r.view && r.view.displayDegraded) {
     toast('进度显示出现异常，已切到只读保护视图；原卷与历史记录未改动。', true);
   }
@@ -1333,6 +1339,10 @@ let liveStatsBusy = false;
 let fullStatsInFlight = false;
 function applyLiveStats(st) {
   if (!st || !st.ok || !currentView || currentView.archived) return;
+  if (st.snapshot && currentView.snapshot
+      && !window.GradingState.snapshotIsNewer(st.snapshot, currentView.snapshot)) return;
+  if (!st.snapshot && st.revision != null && currentView.snapshot
+      && Number(st.revision) < Number(currentView.snapshot.revision)) return;
   rememberWriteMetrics(st);
   noteDoneSample(st.speedDone != null ? st.speedDone : st.done);
   Object.assign(currentView, {
@@ -1353,6 +1363,7 @@ function applyLiveStats(st) {
     // 快照来自主进程当前会话；不要再用渲染进程里旧的 currentSession.records 重算覆盖它。
     currentView.pendingJudgement = Math.max(0, Number(st.hardTodo) || 0);
     currentView.hardTodo = currentView.pendingJudgement;
+    if (st.snapshot) currentView.snapshot = st.snapshot;
   }
   const cv = canonicalView(currentView);
   const set = (id, val) => {
@@ -1436,6 +1447,8 @@ async function refreshStatsInner(force) {
   let st = null;
   try { st = await window.api.sessionStats(); } catch (e) { return null; }
   if (!st || !st.ok) return null;
+  if (st.snapshot && currentView && currentView.snapshot
+      && !window.GradingState.snapshotIsNewer(st.snapshot, currentView.snapshot)) return null;
   lastStatsAt = now;
   rememberWriteMetrics(st);
   // 记一次「可计速度」采样：和主数字同源，但扣掉尾卷「一卷一阅」的逐份确认。
@@ -1444,6 +1457,7 @@ async function refreshStatsInner(force) {
   const prevTodo = Number((currentView || {}).recheckTodo || 0);
   currentView = {
     ...(currentView || {}),
+    ...(st.snapshot ? { snapshot: st.snapshot } : {}),
     recheckTodo: st.recheckTodo,
     boxRedraw: st.boxRedraw,
     pendingJudgement: st.pendingJudgement,

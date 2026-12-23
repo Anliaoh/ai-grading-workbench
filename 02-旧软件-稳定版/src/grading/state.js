@@ -53,5 +53,30 @@
     return fraction(canonical.progress);
   }
 
-  return { version: 1, fraction, isFinalScoreWritten, progressFraction };
+  /**
+   * 主进程只递增自己的 revision；渲染器只比较同一会话的 revision。
+   * session-summary（整包）和 session-stats（轻量）因此不再是谁先到谁覆盖。
+   */
+  function snapshotIsNewer(incoming, current) {
+    if (!incoming || typeof incoming !== 'object') return false;
+    if (!current) return true;
+    if (String(incoming.sessionId || '') !== String(current.sessionId || '')) return true;
+    const a = Number(incoming.revision);
+    const b = Number(current.revision);
+    if (!Number.isFinite(a)) return false;
+    return !Number.isFinite(b) || a > b;
+  }
+
+  // 站点状态只分类一次。旧的布尔字段仍保留作兼容，但业务流程不再自行拼 ok/ready/taskList。
+  function classifySiteStatus(st) {
+    if (!st || !st.ok) return 'unavailable';
+    if (st.loginPage) return 'login';
+    if (st.reviewOpen) return 'review-overlay';
+    if (st.taskList && !st.ready) return 'task-list';
+    if (st.allDone) return 'all-done';
+    if (st.ready && st.hasPaper) return 'marking';
+    return 'loading';
+  }
+
+  return { version: 1, fraction, isFinalScoreWritten, progressFraction, snapshotIsNewer, classifySiteStatus };
 });
