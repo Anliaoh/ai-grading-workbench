@@ -387,8 +387,10 @@
       // 本来就会等待异步回读并点“继续重阅”。这里回评只让出很短的一次 DOM 更新，
       // 把后续等待/确认统一交给 reviewConfirm，避免每份多花近 0.9 秒。
       if (isReview) {
-        // 点击已经发出。紧接着的 reviewConfirm 会轮询记录行并点“继续重阅”，
-        // 这里不再固定让出 80ms；否则每份都白等，而该等的结果仍由 reviewConfirm 校验。
+        // 真站回评写回后要等异步请求发出并更新记录状态；恢复原来的短暂让出，
+        // 避免过快点下一行/继续重阅时读到旧分数0。后续 reviewConfirm 仍负责严格回读确认。
+        await sleep(80);
+        refresh();
         return { ok: true, done: true, review: true, questionNo: currentQuestionNo(), paperId: markingPaperId(),
           message: qa('.el-message, .el-message-box, .el-notification').map(txt).filter(Boolean).join(' | ') };
       }
@@ -514,9 +516,9 @@
       if (!li) return { ok: false, error: '回评记录第' + targetPage + '页没有编号' + rowNo };
       const beforeScore = reviewRowScore(li);
       try { li.click(); } catch (e) { return { ok: false, error: '点击回评记录失败：' + (e && e.message) }; }
-      // 点行后，Vue 异步把输入框重置为该行原分。旧流程在这里一看到 input 就返回，
-      // 主进程又固定等 300ms 赌它稳定；现在直接等“选中行+输入框已反映本行原分”
-      // 连续两次 60ms 采样，一般约 120–180ms 即可提交；4 次采样仍不稳定则兜底放行。
+      // 点行后，Vue 异步把输入框、当前卷和提交用的行索引一起切换。只测输入框值很快出现仍可能
+      // 点到旧行数据，真站连续几份后就会出现“提交了但记录仍是0”。恢复原流程的约300ms稳定窗口：
+      // 连续5次(约300ms)读到“选中行+输入框为本行原分”才提前返回；异常最长约600ms兜底。
       let scoreReadyStreak = 0;
       for (let i = 0; i < 250; i++) {
         await sleep(60);
@@ -528,7 +530,7 @@
         const inputScore = selected ? Number(String(input.value == null ? '' : input.value).trim()) : NaN;
         const valueMatches = selected && rowScore != null && Number.isFinite(inputScore) && Math.abs(inputScore - Number(rowScore)) < 0.001;
         if (valueMatches) scoreReadyStreak++; else scoreReadyStreak = 0;
-        if (selected && (scoreReadyStreak >= 2 || i >= 3)) {
+        if (selected && (scoreReadyStreak >= 5 || i >= 7)) {
           return { ok: true, row: rowNo, page: targetPage, questionNo: currentQuestionNo(),
             beforeScore: beforeScore, currentScore: reviewRowScore(current),
             inputId: String(input.id || ''), scoreStable: scoreReadyStreak >= 2 };
