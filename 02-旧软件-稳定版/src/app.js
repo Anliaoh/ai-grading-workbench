@@ -9082,9 +9082,17 @@ async function offlineRescoreBatchImpl(limit) {
       if (txt) txt.textContent = `正在回写真分 ${p} 份 · 本批已写 ${st.done}/${st.total}`;
     } catch (e) {}
   }
-  // 录入全部结束后只做一次完整核对；结果以网站回读和持久化会话为准。
-  await refreshSession();
-  try { await refreshStats(true); } catch (e) {}
+  // 录入全部结束后只做一次完整核对；中途只写进度文字，不刷新大列表/统计。
+  // 回评可能分成多批（每批窗口有上限），因此要确认待回写池真的为空才刷新；
+  // 异常停下时立即刷新，让老师看到实际录了多少，便于处理。
+  let pendingAfter = null;
+  try { pendingAfter = await window.api.offlineRescorePlan(); } catch (e) {}
+  const hasMorePending = !!(pendingAfter && pendingAfter.ok
+    && Array.isArray(pendingAfter.items) && pendingAfter.items.length);
+  if (!hasMorePending || st.stopped || st.fail) {
+    await refreshSession();
+    try { await refreshStats(true); } catch (e) {}
+  }
   return st;
 }
 
