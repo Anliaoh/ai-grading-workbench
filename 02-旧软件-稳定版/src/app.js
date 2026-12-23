@@ -1179,6 +1179,8 @@ async function doArchiveTask() {
 
 // 原图按需取：session.json 不再带 1000 份 base64，界面只取当前要看的那一张。
 const sessionImageCache = new Map();
+const sessionThumbCache = new Map();
+const sessionThumbLoading = new Map();
 async function recordImage(rec, sid) {
   if (!rec || !rec.no) return '';
   if (rec.image) return rec.image;
@@ -1201,6 +1203,54 @@ async function fillImageElement(el, rec, sid) {
   if (!el || !rec) return;
   const src = await recordImage(rec, sid);
   if (src) el.src = src;
+}
+// 列表里只需要小预览；不要把整张原卷 dataURL 和完整解码位图留在每个表格里。
+// 核对大图仍走 recordImage，保证红框标注、判分和原卷放大不受影响。
+function makeSessionThumb(src) {
+  return new Promise(resolve => {
+    const im = new Image();
+    im.onload = () => {
+      try {
+        const iw = im.naturalWidth || im.width, ih = im.naturalHeight || im.height;
+        if (!iw || !ih || (iw <= 360 && ih <= 240 && src.length < 90000)) { resolve(src); return; }
+        const scale = Math.min(360 / iw, 240 / ih, 1);
+        const cv = document.createElement('canvas');
+        cv.width = Math.max(1, Math.round(iw * scale));
+        cv.height = Math.max(1, Math.round(ih * scale));
+        const ctx = cv.getContext('2d');
+        if (!ctx) { resolve(src); return; }
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, cv.width, cv.height);
+        ctx.drawImage(im, 0, 0, cv.width, cv.height);
+        const out = cv.toDataURL('image/jpeg', 0.68);
+        resolve(out && out.length < src.length ? out : src);
+      } catch (e) { resolve(src); }
+    };
+    im.onerror = () => resolve(src);
+    im.src = src;
+  });
+}
+async function recordThumb(rec, sid) {
+  if (!rec || !rec.no) return '';
+  const key = `${sid || (currentSession && currentSession.id) || ''}|${rec.no}`;
+  if (sessionThumbCache.has(key)) return sessionThumbCache.get(key);
+  if (sessionThumbLoading.has(key)) return sessionThumbLoading.get(key);
+  const job = (async () => {
+    const src = await recordImage(rec, sid);
+    if (!src) return '';
+    const thumb = await makeSessionThumb(src);
+    if (thumb) sessionThumbCache.set(key, thumb);
+    return thumb;
+  })();
+  sessionThumbLoading.set(key, job);
+  try { return await job; } finally { sessionThumbLoading.delete(key); }
+}
+async function fillThumbElement(el, rec, sid) {
+  if (!el || !rec) return;
+  const key = `${sid || (currentSession && currentSession.id) || ''}|${rec.no}`;
+  el.dataset.thumbKey = key;
+  const src = await recordThumb(rec, sid);
+  if (src && el.dataset.thumbKey === key) el.src = src;
 }
 
 // ---------- 会话与工作台 ----------
@@ -1225,6 +1275,7 @@ async function refreshSession() {
   // 顺手补一次轻量数字：待判 / 待同步 / 待复核这些只有 session-stats 会算，
   // 不然主按钮和待办条会按上一轮的数字派活
   await refreshStats(true);
+  lastFullRefreshAt = Date.now();
 
 }
 
@@ -1232,6 +1283,7 @@ async function refreshSession() {
 // 复核边判边减必须走这条——session-summary 每次要回整份会话（213 份记录的 base64 原图，约 7MB），
 // 一份一拉会把界面拖死，这也是「数字半天不动」的真根因。
 let lastStatsAt = 0;
+let lastFullRefreshAt = 0;
 // 尾卷第一份预判缓存（老师 2026-12-02 09:13）：核对卷快核完时后台先判好第一份，
 // 老师点进尾卷直接用缓存、不等 AI。带卷号，进尾卷时校验匹配才用，避免判错卷。
 let tailPrefetch = null;      // { no, score, reason, points, annotations, image, at }
@@ -1440,6 +1492,28 @@ async function refreshStats(force) {
   return st;
 }
 
+// 回写期间的后台数字刷新：同一时刻只留一个统计任务，期间再有新分也只补跑一轮。
+// 录入速度由网站提交决定，不能被每份一次完整统计的 IPC / DOM 刷新拖慢，也不能把刷新堆成队列。
+let bgStatsPromise = null;
+let bgStatsAgain = false;
+function scheduleBackgroundStats() {
+  bgStatsAgain = true;
+  if (bgStatsPromise) return bgStatsPromise;
+  bgStatsPromise = (async () => {
+    try {
+      while (bgStatsAgain) {
+        bgStatsAgain = false;
+        await new Promise(resolve => setTimeout(resolve, 150));
+        try { await refreshStats(true); } catch (e) {}
+      }
+    } finally {
+      bgStatsPromise = null;
+      if (bgStatsAgain) scheduleBackgroundStats();
+    }
+  })();
+  return bgStatsPromise;
+}
+
 function findTeacherInput(no) {
   return Array.from(document.querySelectorAll('.teacher-score')).find(el => el.dataset.no === no);
 }
@@ -1464,28 +1538,20 @@ function openBatchView() {
   const grid = $('batchGrid');
   grid.innerHTML = '';
   items.forEach(item => {
-    const rec = (currentSession && currentSession.records || []).find(r => r.no === item.no) || {};
+    const rec = (currentSession && currentSession.records || []).find(r => r.no === item.no)
+      || { no: item.no, image: item.image, imageFile: item.imageFile };
     const src = item.image || rec.image || '';
     const card = document.createElement('div');
     card.className = 'batch-card';
-    if (src) {
+    if (src || rec.imageFile) {
       const im = document.createElement('img');
-      im.src = src;
       im.alt = item.no + ' 原卷';
       card.appendChild(im);
-      if (!src) fillImageElement(im, rec);
+      fillThumbElement(im, rec, item.sessionId);
     } else {
       const none = document.createElement('div');
       none.textContent = '这份卷没有保存原图';
       card.appendChild(none);
-      fillImageElement(none, rec).then(src => {
-        if (!src) return;
-        none.textContent = '';
-        const im = document.createElement('img');
-        im.src = src;
-        im.alt = item.no + ' 原卷';
-        none.appendChild(im);
-      });
     }
     const label = document.createElement('div');
     label.textContent = `${item.no}${item.paperTitle || rec.paperTitle ? ' · ' + (item.paperTitle || rec.paperTitle) : ''}${item.hard ? ' · 难卷' : ''}`;
@@ -2421,7 +2487,7 @@ async function waitReviewScoreAfterSubmit(rowId, wantScore, timeoutMs) {
     error: '回评后分值未确认'
   };
 }
-async function siteReviewRescore(no, score, rec, skipOpen) {
+async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint) {
   let silentOn = false;
   try {
     // 静默模式：整个回评链路都在后台受控窗口执行，老师桌面上不出现网站窗口
@@ -2442,11 +2508,14 @@ async function siteReviewRescore(no, score, rec, skipOpen) {
         // 于是下一份的 row 变成负数，row>0 不成立 → 掉进旧站 ensureReviewPanel 空转。
         // 也不能只信 currentSession.offline.total：这个字段是离线统计值，不等同于网站行数。
         // 直接取当前站点表头“初评已阅量/任务量”的已读数（回评过程中这个基准不变）。
-        let readRows = 0;
-        try {
-          const sr = await window.api.siteReadStatus();
-          if (sr && sr.ok && Number(sr.readCount) > 0) readRows = Number(sr.readCount);
-        } catch (e) {}
+        // 同一轮回评里这个基准不变；批量调用只需在进批前读一次，别每份都多绕一次网站状态 IPC。
+        let readRows = Math.max(0, Number(readRowsHint) || 0);
+        if (!(readRows > 0)) {
+          try {
+            const sr = await window.api.siteReadStatus();
+            if (sr && sr.ok && Number(sr.readCount) > 0) readRows = Number(sr.readCount);
+          } catch (e) {}
+        }
         if (!(readRows > 0)) readRows = Number(currentSession && currentSession.offline && currentSession.offline.total)
           || Number(currentView && currentView.siteDone) || Number(currentView && currentView.total) || arr.length;
         const row = idx >= 0 && readRows > 0 ? readRows - idx : 0;
@@ -2933,11 +3002,20 @@ function renderReviewRubric(boxId = 'reviewRubricText', metaId = 'reviewRubricMe
   const ai = focusedRubricCache && focusedRubricCache.rubric ? focusedRubricCache : null;
   if (ai) {
     if (meta) meta.textContent = '· AI已核对答案' + (ai.questionNo ? ' · 第' + ai.questionNo + '题' : '') + (ai.maxScore ? ' · ' + ai.maxScore + '分' : '') + (ai.images.length ? ' · 原答案图形 ' + ai.images.length + ' 张' : '');
-    let html = '<div class="rb-ai-text">' + escHtml(ai.rubric) + '</div>';
+    // 老师打开核对页就是要看答案。AI 已核对的标准不要藏在默认折叠的底栏里；
+    // 尤其答案本身含画图时，先把图形放在文字前，避免长文把它挤到内层滚动区下面。
+    if (boxId === 'reviewRubricText') {
+      const sec = $('reviewRubric');
+      if (sec) sec.classList.remove('collapsed');
+      const hint = $('rubricToggleHint');
+      if (hint) hint.textContent = '▾ 收起';
+    }
+    let html = '';
     for (const im of ai.images) {
       if (!im || !/^data:image\/(?:png|jpeg|webp);base64,/.test(String(im.dataURL || ''))) continue;
       html += '<figure class="rb-ai-fig"><img alt="原答案中需要画图的图形裁片" src="' + String(im.dataURL) + '"><figcaption>' + escHtml(String(im.caption || '原答案裁图')) + '</figcaption></figure>';
     }
+    html += '<div class="rb-ai-text">' + escHtml(ai.rubric) + '</div>';
     box.innerHTML = html;
     return;
   }
@@ -4261,16 +4339,15 @@ function renderGateTable(v) {
     (p) => { checkPage = p; renderGateTable(currentView); jumpToTableHead('checkTable'); }) || 1;
   const pageItems = v.gate.items.slice((checkPage - 1) * REVIEW_PAGE_SIZE, checkPage * REVIEW_PAGE_SIZE);
   pageItems.forEach(item => {
-    const rec = (currentSession.records || []).find(r => r.no === item.no) || {};
+    const rec = (currentSession.records || []).find(r => r.no === item.no)
+      || { no: item.no, image: item.image, imageFile: item.imageFile };
     const viewed = viewedItems.has(item.no);
     const tr = document.createElement('tr');
     const tdPaper = document.createElement('td');
-    const src = item.image || rec.image || '';
-    if (src || rec.imageFile) {
+    if (rec.image || rec.imageFile) {
       const im = document.createElement('img');
       im.className = 'paper-thumb';
-      im.src = src;
-      if (!src) fillImageElement(im, rec);
+      fillThumbElement(im, rec);
       im.alt = '原卷缩略图';
       im.title = '点击查看原卷大图';
       im.dataset.act = 'view';
@@ -4387,15 +4464,13 @@ function renderRecordRows(rows, page) {
     const tr = document.createElement('tr');
 
     const tdPaper = document.createElement('td');
-    const src = r.image || '';
-    if (src || r.imageFile) {
+    if (r.image || r.imageFile) {
       // 历史答卷表也和核对页一样把红框叠在原卷上：老师翻历史时能看到当时判在哪里得分。
       const wrap = document.createElement('div');
       wrap.className = 'paper-thumb-wrap';
       const im = document.createElement('img');
       im.className = 'paper-thumb';
-      im.src = src;
-      if (!src) fillImageElement(im, r, historySelectedId);
+      fillThumbElement(im, r, historySelectedId);
       im.alt = '原卷缩略图';
       im.title = '点击查看原卷大图';
       im.dataset.act = 'view';
@@ -6512,7 +6587,7 @@ function renderPendingReviewsInner() {
     const no = esc(r.no);
     // 列结构与「待核对答卷」一致：原卷(含卷号小字) / AI 意见 / AI 分 / 教师分 / 操作
     const thumb = (r.image || r.imageFile)
-      ? `<img class="paper-thumb${r.image ? '' : ' lazy-image'}" src="${esc(r.image || '')}" data-no="${no}" alt="原卷缩略图" title="点击查看原卷大图" data-act="review-view">`
+      ? `<img class="paper-thumb lazy-image" data-no="${no}" alt="原卷缩略图" title="点击查看原卷大图" data-act="review-view">`
       : '<span class="paper-none">无原图</span>';
     const fb = r.feedbackComment ? `<div class="pending-reason">教师意见：${esc(r.feedbackComment)}</div>` : '';
     // 老师不要的是「生成 AI 意见」按钮，不是意见本身：已经生成的意见照常在列表显示，
@@ -8855,6 +8930,12 @@ async function offlineRescoreBatchImpl(limit) {
   if (!items.length) return st;
   const opened = await ensureSiteOpen();
   if (!opened.ok) { st.stopped = opened.error || '阅卷窗口打不开'; return st; }
+  const progressJobs = [];
+  let reviewReadRows = 0;
+  try {
+    const sr = await window.api.siteReadStatus();
+    if (sr && sr.ok && Number(sr.readCount) > 0) reviewReadRows = Number(sr.readCount);
+  } catch (e) {}
   for (const it of items) {
     // 有些考试/学校不显示密号（如王鼎秋 Q17）。没有密号时，siteReviewRescore
     // 会改用提交时间、分数以及原卷指纹在批阅记录里定位，不能再在这里直接跳过。
@@ -8864,7 +8945,7 @@ async function offlineRescoreBatchImpl(limit) {
       // 单份回评最长 150 秒：正常一份是「开面板 1.2s + 认行 0.5s + 填分提交 1s」不到 5 秒；
       // 超过 150 秒一定是某一步的网页 promise 没回来（定位逐张比对也会在这里被截断），
       // 与其为了这一份把整轮挂死，不如记成失败、继续下一份。
-      const rr = await withTimeout(siteReviewRescore(it.no, it.score, rec, true), 150000, '回评' + String(it.no).slice(0, 8));
+      const rr = await withTimeout(siteReviewRescore(it.no, it.score, rec, true, reviewReadRows), 150000, '回评' + String(it.no).slice(0, 8));
       r = rr && rr.__timeout
         ? { ok: false, error: '回评这一步超时（网页没响应），先跳过这一份' }
         : rr;
@@ -8905,8 +8986,10 @@ async function offlineRescoreBatchImpl(limit) {
       continue;
     }
     st.consecutiveFail = 0;
-    await refreshStats();
+    // 回写下一份不用等界面数字查询完；统计在后台合并更新，批次结束等齐后再整包刷新。
+    progressJobs.push(scheduleBackgroundStats());
   }
+  await Promise.allSettled(progressJobs);
   await refreshSession();
   return st;
 }
@@ -10047,7 +10130,9 @@ async function runGradingLoop(opts = {}) {
   try {
     while (true) {
 
-      await refreshSession();
+      // 回评批次结束时 offlineRescoreBatchImpl 已做过完整刷新；紧接着的主循环
+      // 不再马上重复拉一次整包会话。距上次完整渲染超过 1 秒才在这里补刷新。
+      if (!lastFullRefreshAt || Date.now() - lastFullRefreshAt >= 1000) await refreshSession();
 
       // F137（老师 2026-12-07 23:59 定「暂停要停过卷+停判分、结束保进度」）：
       // F156 扩展到 WB 模式：暂停/结束按钮两种模式都可用。
@@ -13515,7 +13600,7 @@ function setupLazyImages() {
       const im = en.target;
       io.unobserve(im);
       const rec = (currentSession && currentSession.records || []).find(r => String(r.no) === im.dataset.no);
-      if (rec) fillImageElement(im, rec);
+      if (rec) fillThumbElement(im, rec);
     }
   }, { root: null, rootMargin: '120px' });
   imgs.forEach(im => io.observe(im));

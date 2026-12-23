@@ -371,6 +371,7 @@
       if (!inp) return { ok: false, error: '未找到智学网得分输入框' };
       const val = arg && typeof arg === 'object' ? arg.score : arg;
       const v = String(val == null ? '' : val);
+      const isReview = !!(arg && typeof arg === 'object' && arg.review === true);
       try {
         const setter = Object.getOwnPropertyDescriptor(W.HTMLInputElement.prototype, 'value').set;
         setter.call(inp, v);
@@ -381,6 +382,16 @@
       if (!btn) return { ok: false, error: '未找到智学网「提交分数」按钮' };
       const beforeSubmitKey = paperKey();
       try { btn.click(); } catch (e) { return { ok: false, error: '点击提交分数失败：' + (e && e.message) }; }
+      // 回评只更新“阅卷记录”这一行的分数，不会像普通阅卷那样自动换到下一张卷。
+      // 原逻辑在回评时也套用换卷轮询，点提交后白等 180+700ms；随后 reviewConfirm
+      // 本来就会等待异步回读并点“继续重阅”。这里回评只让出很短的一次 DOM 更新，
+      // 把后续等待/确认统一交给 reviewConfirm，避免每份多花近 0.9 秒。
+      if (isReview) {
+        await sleep(80);
+        refresh();
+        return { ok: true, done: true, review: true, questionNo: currentQuestionNo(), paperId: markingPaperId(),
+          message: qa('.el-message, .el-message-box, .el-notification').map(txt).filter(Boolean).join(' | ') };
+      }
       // 提交接口通常在几百毫秒内换卷。旧代码固定等 700ms，再固定复看 250ms，
       // 每份都白等近 1 秒；改为短轮询：换新卷就立刻返回，只有最后一份的任务完成弹窗
       // 需要多等一会并点「继续多阅」。
