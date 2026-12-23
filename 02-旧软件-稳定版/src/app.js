@@ -9614,6 +9614,12 @@ async function offlineStep(paper) {
   // 换会话就把尾卷模式清掉，否则新任务会直接跳过离线批改
   const sid = String((currentSession && currentSession.id) || '');
   if (sid && sid !== offlineTailSessionId) { offlineTailSessionId = sid; offlineTailMode = false; }
+  // 一期收集只下载原卷，不判分、不派活。上面的评分结果轮询、零分补交、回评计划、
+  // 路心跳在这里都没有消费者；此前每收一份仍同步调用它们，再加上一次完整 refreshStats，
+  // 白白占掉网站换卷之外的时间。只走收集必需链路，进入正式判分后仍用原逻辑。
+  const collectOnly = collectFirstOn();
+  let plan = null;
+  if (!collectOnly) {
   // 先把已经判好的收进来（读文件，很便宜）
   try { await window.api.offlinePoll(); } catch (e) {}
   // 派活前补缺图：子代理手里没有图就只能判「判不了」。
@@ -9629,10 +9635,10 @@ async function offlineStep(paper) {
   // 先把「0 分占位没交上」的卷清掉：能补交就补，补不上直接移除（没判过的卷，不影响进度），
   // 别让它们一直算在 inflight 里空等。
   try { await offlineZeroPending(); } catch (e) {}
-  let plan = null;
   try { plan = await window.api.offlineRescorePlan(); } catch (e) { plan = null; }
+  }
   const counts = (plan && plan.counts) || {};
-  const laneState = await offlineLanesDead();
+  const laneState = collectOnly ? { dead: false, online: 0, lanes: offlineLanesN() } : await offlineLanesDead();
   const deadLong = !!laneState.dead && (Date.now() - (offlineDeadSince || (offlineDeadSince = Date.now())) > 60 * 1000);
   if (!laneState.dead) offlineDeadSince = 0;
   // 网站上已经没有新卷了（份数到齐）：剩下的就是消化积压，不再往下过卷。
@@ -9645,7 +9651,14 @@ async function offlineStep(paper) {
   // v401（2026-12-05）：分批模式——feedLimit 按当前批上界（400/800/…），不是全程 total-keepTail。
   // 最后一批才应用 keepTail；中间批不设尾卷、不弹抽检/难卷，全留给最后批统一处理。
   let batch = null;
-  try { batch = await window.api.batchInfo(); } catch (e) {}
+  try {
+    // 同一会话的分批上界在收集期间不会变化；缓存一次，别每份卷都同步跨一次 IPC。
+    if (collectOnly && window.__collectBatchInfo && window.__collectBatchInfo.sid === sid) batch = window.__collectBatchInfo.value;
+    else {
+      batch = await window.api.batchInfo();
+      if (collectOnly && batch && batch.ok) window.__collectBatchInfo = { sid, value: batch };
+    }
+  } catch (e) {}
   const batchUpper = batch && batch.ok && batch.enabled ? Number(batch.upper) : 0;
   // F309（老师「本地收883但网站886、外部3份吃掉留尾」）：外部卷=本轮开始前网站已判的份数，
   // 它们占着网站已阅、但不该占留尾名额。收集目标 feedLimit 要扣掉外部基线：
@@ -9980,7 +9993,8 @@ async function offlineStep(paper) {
   if (!collectPipelineStage()) {
     try { await dispatchOffline(); } catch (e) {}
   }
-  await refreshStats();
+  // rec.view 已随 sessionRecord 返回并渲染；收集期无需每份再跑一遍完整统计/复核轮询。
+  if (!collectOnly) await refreshStats();
   offlineStallSince = 0;
   if (!collectPipelineStage() && gateBlocking()) { toast('本轮闸门已生成，请先核对'); return 'break'; }
   // 份数已经到齐：不用再等下一卷。等下去必然超时，还会弹一条「等待换卷超时」
