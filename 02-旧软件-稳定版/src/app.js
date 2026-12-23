@@ -5285,6 +5285,13 @@ function renderEtaLegacy(status) {
   if (line) line.hidden = !show;
   if (!show) return;
   if (info.done) {
+    const ledgerIssue = ledgerIssueOf(currentView);
+    if (ledgerIssue) {
+      const txt = `成绩待核对 · 网站已阅 ${ledgerIssue.siteDone}/${ledgerIssue.total} · 本机已确认 ${ledgerIssue.localFinalDone}/${ledgerIssue.total} · 网站还剩 ${ledgerIssue.siteRemaining} 份未阅`;
+      if (chip) { chip.textContent = txt; chip.title = ledgerIssue.message; chip.hidden = false; }
+      if (line) { line.textContent = txt; line.title = ledgerIssue.message; line.hidden = false; }
+      return;
+    }
     // 没活可做时给一行贴合现状的说明，不再空白
     const c0 = canonicalView(currentView || {});
     const teacherLeft = Math.max(0, Number(c0.awaitingTeacher) || 0);
@@ -5378,6 +5385,13 @@ function renderEta(status) {
   if (chip) chip.hidden = false;
   if (line) line.hidden = false;
   if (info.done) {
+    const ledgerIssue = ledgerIssueOf(currentView);
+    if (ledgerIssue) {
+      const txt = `成绩待核对 · 网站已阅 ${ledgerIssue.siteDone}/${ledgerIssue.total} · 本机已确认 ${ledgerIssue.localFinalDone}/${ledgerIssue.total} · 网站还剩 ${ledgerIssue.siteRemaining} 份未阅`;
+      if (chip) { chip.textContent = txt; chip.title = ledgerIssue.message; chip.hidden = false; }
+      if (line) { line.textContent = txt; line.title = ledgerIssue.message; line.hidden = false; }
+      return;
+    }
     const c0 = canonicalView(currentView || {});
     const teacherLeft = Math.max(0, Number(c0.awaitingTeacher) || 0);
     const tailLeft = Math.max(0, Number(c0.tailPending) || 0);
