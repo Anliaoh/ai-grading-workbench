@@ -2585,32 +2585,15 @@ async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint) {
     // 这里直接把智学网交给站点适配器自己的回评脚本：软件收到一评结果后自动调用，
     // 不再用旧站 review 脚本去猜，也不再把窗口顶层 location 跳到 /mark/。
     try {
-      if (window.api.siteZhixueReview) {
-        const arr = (currentSession && currentSession.records) || [];
-        let idx = arr.findIndex(r => r === rec || String(r.no || '') === String(no));
-        // 智学网“阅卷记录”只列出网站已阅的卷；行号 = 网站已阅数 - 本地序号。
-        // 不能用 currentView.siteDone：回评开始后 refreshStats 会把它改成本次已批改数，
-        // 于是下一份的 row 变成负数，row>0 不成立 → 掉进旧站 ensureReviewPanel 空转。
-        // 也不能只信 currentSession.offline.total：这个字段是离线统计值，不等同于网站行数。
-        // 直接取当前站点表头“初评已阅量/任务量”的已读数（回评过程中这个基准不变）。
-        // 同一轮回评里这个基准不变；批量调用只需在进批前读一次，别每份都多绕一次网站状态 IPC。
-        let readRows = Math.max(0, Number(readRowsHint) || 0);
-        if (!(readRows > 0)) {
-          try {
-            const sr = await window.api.siteReadStatus();
-            if (sr && sr.ok && Number(sr.readCount) > 0) readRows = Number(sr.readCount);
-          } catch (e) {}
+      const zxAdapter = currentSiteAdapter();
+      if (window.api.siteZhixueReview && zxAdapter && zxAdapter.id === 'zhixue') {
+        if (!window.api.siteReviewInventory) {
+          return { ok: false, code: 'identity-api-missing', error: '回写身份核对接口未加载，已禁止按旧行号猜着改分；请更新并重启软件' };
         }
-        if (!(readRows > 0)) readRows = Number(currentSession && currentSession.offline && currentSession.offline.total)
-          || Number(currentView && currentView.siteDone) || Number(currentView && currentView.total) || arr.length;
-        const row = idx >= 0 && readRows > 0 ? readRows - idx : 0;
-        if (row > 0) {
-          const zx = await window.api.siteZhixueReview({ no, score, row, idx, total: readRows });
-          if (zx && zx.handled) {
-            // 把结果写进评语/记录格式，旧的失败统计与提示不用改。
-            return zx;
-          }
-        }
+        // 目标学生由主进程从记录的交卷时绑定身份决定；已阅数/本地序号不再参与。
+        const zx = await window.api.siteZhixueReview({ no, score });
+        if (zx && zx.handled) return zx;
+        return { ok: false, code: 'identity-review-unhandled', error: '智学网回评未通过身份核对入口处理，已停止，未改动分数' };
       }
     } catch (e) {
       return { ok: false, error: (e && e.message) || '智学网回评脚本异常' };
@@ -4325,6 +4308,7 @@ async function reviewDecide(act) {
         return;
       }
       toast('已按教师分 ' + override + ' 直接交到网站');
+      if (dr.identityWarning) toast(dr.identityWarning, true, 9000);
       item.resolved = true;
       item.score = override;
       // F182b（老师纠正）：直判模式有判例、没连 WB 时，**软件绝不自己复核改分**——
@@ -9294,6 +9278,56 @@ function closeOfflineAgents() {
 // F352（老师18:39「其余时期只有回评一条路」）：回评必须单实例——F338看门狗每5秒一轮，
 // 但一轮16份要1-2分钟，下一轮并发操作同一受控窗口互相踩→689份只成零星5份。
 // 用包装函数加锁：原逻辑改名 _impl，包装层负责加锁/解锁，所有早return都能解锁。
+// 智学网新收录的稳定行身份（id + userCode）只在正常交卷前后各盘点一次；
+// 唯一新增行绑定到这份记录，之后回写/重试/重启只认绑定身份，绝不再用 readCount - idx。
+let siteReviewRowBaseline = null;
+function siteReviewSessionKey() {
+  return String((currentSession && currentSession.id) || '');
+}
+async function captureSiteReviewBaseline() {
+  const adapter = currentSiteAdapter();
+  if (!adapter || adapter.id !== 'zhixue') return { ok: true, skipped: true };
+  if (!window.api.siteReviewInventory) return { ok: false, code: 'identity-api-missing', error: '阅卷记录身份盘点接口未加载' };
+  if (!window.SiteReviewIdentity) return { ok: false, code: 'identity-api-missing', error: '阅卷记录身份核对模块未加载' };
+  const sid = siteReviewSessionKey();
+  // 每次交卷前都重新盘点。尾卷直判由主进程绑定，不会更新这里的缓存；
+  // 若沿用上一份的缓存，下一次正常交卷会把“尾卷新增行 + 本次新增行”误判成两条新增。
+  siteReviewRowBaseline = null;
+  let last = null;
+  for (let tries = 0; tries < 2; tries++) {
+    try { last = await window.api.siteReviewInventory(); } catch (e) { last = { ok: false, error: (e && e.message) || String(e) }; }
+    if (last && last.ok && Array.isArray(last.rows)) {
+      siteReviewRowBaseline = { sid, rows: last.rows };
+      return { ok: true, rows: last.rows };
+    }
+    await sleep(250);
+  }
+  return { ok: false, code: 'identity-baseline-failed', error: (last && last.error) || '交卷前无法读取网站阅卷记录身份' };
+}
+async function bindSiteReviewRowAfterSubmit(recNo) {
+  const adapter = currentSiteAdapter();
+  if (!adapter || adapter.id !== 'zhixue') return { ok: true, skipped: true };
+  if (!window.api.sessionBindSiteReviewRow || !window.SiteReviewIdentity) return { ok: false, error: '身份绑定接口未加载' };
+  const sid = siteReviewSessionKey();
+  const before = siteReviewRowBaseline && siteReviewRowBaseline.sid === sid ? siteReviewRowBaseline.rows : null;
+  if (!before) return { ok: false, error: '交卷前没有稳定的阅卷记录基线，不能安全绑定新增行' };
+  let last = null;
+  for (let tries = 0; tries < 3; tries++) {
+    try { last = await window.api.siteReviewInventory(); } catch (e) { last = { ok: false, error: (e && e.message) || String(e) }; }
+    if (!last || !last.ok || !Array.isArray(last.rows)) { await sleep(350); continue; }
+    const diff = window.SiteReviewIdentity.bindNewRow(before, last.rows);
+    if (!diff.ok) {
+      if (diff.code === 'no-new-row') { await sleep(350); continue; }
+      return diff;
+    }
+    const saved = await window.api.sessionBindSiteReviewRow({ no: recNo, identity: diff.identity });
+    if (!saved || !saved.ok) return saved || { ok: false, error: '主进程拒绝保存阅卷行身份' };
+    siteReviewRowBaseline = { sid, rows: last.rows };
+    return { ok: true, identity: diff.identity };
+  }
+  return { ok: false, code: 'identity-new-row-not-found', error: (last && last.error) || '交卷后网站没有恰好新增一条可识别的阅卷记录' };
+}
+
 let rescoreBatchRunning = false;
 async function offlineRescoreBatch(limit) {
   if (tailStageOwnsSite()) return { done: 0, fail: 0, dropped: 0, total: 0, stopped: 'tail-stage', busy: false };
@@ -9324,11 +9358,6 @@ async function offlineRescoreBatchImpl(limit) {
   const maxRescored = baseRescored + st.total;
   const opened = await ensureSiteOpen();
   if (!opened.ok) { st.stopped = opened.error || '阅卷窗口打不开'; return st; }
-  let reviewReadRows = 0;
-  try {
-    const sr = await window.api.siteReadStatus();
-    if (sr && sr.ok && Number(sr.readCount) > 0) reviewReadRows = Number(sr.readCount);
-  } catch (e) {}
   for (const it of items) {
     // 有些考试/学校不显示密号（如王鼎秋 Q17）。没有密号时，siteReviewRescore
     // 会改用提交时间、分数以及原卷指纹在批阅记录里定位，不能再在这里直接跳过。
@@ -9338,11 +9367,18 @@ async function offlineRescoreBatchImpl(limit) {
       // 单份回评最长 150 秒：正常一份是「开面板 1.2s + 认行 0.5s + 填分提交 1s」不到 5 秒；
       // 超过 150 秒一定是某一步的网页 promise 没回来（定位逐张比对也会在这里被截断），
       // 与其为了这一份把整轮挂死，不如记成失败、继续下一份。
-      const rr = await withTimeout(siteReviewRescore(it.no, it.score, rec, true, reviewReadRows), 150000, '回评' + String(it.no).slice(0, 8));
+      const rr = await withTimeout(siteReviewRescore(it.no, it.score, rec, true), 150000, '回评' + String(it.no).slice(0, 8));
       r = rr && rr.__timeout
         ? { ok: false, error: '回评这一步超时（网页没响应），先跳过这一份' }
         : rr;
     } catch (e) { r = { ok: false, error: e.message }; }
+    if (r && !r.ok && /^(identity-|site-review-identity-|review-inventory)/.test(String(r.code || ''))) {
+      // 目标学生无法证明时绝不再猜行号，也不把这种保护性停下记成一份“失败回写”去递增代号。
+      st.identityBlocked = true;
+      st.identityCode = r.code;
+      st.stopped = String(r.error || '网站阅卷身份核对失败');
+      break;
+    }
     if (r && r.ok) {
       // 回写结账必须带本轮计划的 generation：主进程会校验分值和代号一致才允许 graded→rescored，
       // 分数/代号已被教师改分、失败退回或重排更新时，这份迟到的成功结果会被拒绝（不覆盖新状态）。
@@ -9951,6 +9987,12 @@ async function offlineZeroPending() {
   for (const r of pend) {
     const same = !!(paper && paper.ok && String(paper.no || '') && String(paper.no) === String(r.no));
     if (same) {
+      const identityBaseline = await captureSiteReviewBaseline();
+      if (!identityBaseline.ok) {
+        unverified++;
+        toast('无法核对网站阅卷记录身份，暂未补交这份占位卷：' + identityBaseline.error, true);
+        continue;
+      }
       const before = await readSiteStatusForSubmitProof();
       let sub = null;
       try { sub = await window.api.siteSubmitScore(0); } catch (e) { sub = null; }
@@ -9961,7 +10003,19 @@ async function offlineZeroPending() {
           try { if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no: r.no, state: 'failed' }); } catch (e) {}
           continue;
         }
-        if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no: r.no, state: 'submitted' });
+        // 网站已经收下这份0分占位：先尝试认领唯一新增的网站行。认领失败也不能再自动补交，
+        // 记为已提交但撤下 zeroPending，后续自动回写会因缺少身份绑定而拒绝。
+        let identityBound = { ok: false, error: '身份绑定接口未加载' };
+        try { identityBound = await bindSiteReviewRowAfterSubmit(r.no); } catch (e) { identityBound = { ok: false, error: (e && e.message) || String(e) }; }
+        if (!identityBound.ok) {
+          if (window.api.sessionMarkSubmitted) {
+            await window.api.sessionMarkSubmitted({ no: r.no, state: 'submitted', clearZeroPending: true, identityError: '交卷后未能绑定网站行：' + ((identityBound && identityBound.error) || '未知原因') });
+          }
+          unverified++;
+          toast('这份占位卷已交到网站，但未能绑定学生身份：' + ((identityBound && identityBound.error) || '未知原因') + '；已停止自动回写，请核对网站名单', true);
+          continue;
+        }
+        if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no: r.no, state: 'submitted', clearZeroPending: true });
         delete r.zeroPending;
         fixed++;
         continue;
@@ -10127,6 +10181,16 @@ async function offlineStep(paper) {
     const cap = (feedDone || deadLong) ? plan.items.length : (Number(plan.rollSize) || offlineBatchN());
     if (deadLong && !feedDone) toast(`离线子代理全掉线（${laneState.online}/${laneState.lanes} 路在线），先把已判的 ${plan.items.length} 份录回网站；没判的会交回老师`, true);
     const st = await offlineRescoreBatch(cap);
+    if (st && st.identityBlocked) {
+      // 旧记录没有交卷时的网站行绑定，或绑定已对不上：暂停自动回写并明确告知，不能用旧序号继续猜。
+      if (window.__offlineIdentityPauseMsg !== st.stopped) {
+        window.__offlineIdentityPauseMsg = st.stopped;
+        toast('自动回写已暂停：' + st.stopped, true);
+      }
+      await sleep(2500);
+      return 'continue';
+    }
+    window.__offlineIdentityPauseMsg = '';
     // 另一条调用者正在录分：不是失败，不弹红字，也绝不能 restoreMarkingView() 把人踢出回评记录。
     if (st && (st.busy || st.stopped === 'tail-stage')) {
       await sleep(1200);
@@ -10390,6 +10454,12 @@ async function offlineStep(paper) {
   const alreadySubmitted = !!(rec.record && (rec.record.siteSubmitState === 'submitted' || rec.record.siteSubmitted));
   let zeroProofOk = alreadySubmitted;
   if (!alreadySubmitted) {
+    // 交卷前先只读盘点网站阅卷记录；拿不到稳定基线就不交占位 0 分，免得又产生无法认领的网站行。
+    const identityBefore = await captureSiteReviewBaseline();
+    if (!identityBefore.ok) {
+      toast('无法读取网站阅卷记录身份，暂未提交这份占位卷：' + identityBefore.error, true);
+      return 'break';
+    }
     const before = await readSiteStatusForSubmitProof();
     const submit = await window.api.siteSubmitScore(0);
     if (!submit.ok) throw new Error('暂交 0 分失败：' + submit.error);
@@ -10405,6 +10475,17 @@ async function offlineStep(paper) {
     }
     zeroProofOk = true;
     if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no: recNo, state: 'submitted' });
+    // 交卷成功后立刻把唯一新增行绑定到这份本地记录；后续回写只改这个学生，不再依赖会移动的序号。
+    try {
+      const identityBound = await bindSiteReviewRowAfterSubmit(recNo);
+      if (!identityBound.ok) {
+        toast('这份卷已交到网站，但未能绑定学生身份：' + identityBound.error + '；已暂停继续过卷和自动回写，请先核对网站名单', true);
+        return 'break';
+      }
+    } catch (e) {
+      toast('这份卷已交到网站，但绑定学生身份异常：' + ((e && e.message) || e) + '；已暂停继续过卷和自动回写，请先核对网站名单', true);
+      return 'break';
+    }
   }
   // 过完立刻派活：子代理手里马上就有卷可判，不用等凑批
   // F283：collectFirst/静态8路阶段不逐份派活，派活只在 collected 时一次性完成
@@ -10734,6 +10815,11 @@ async function runGradingLoop(opts = {}) {
           toast('网站当前不是这一份了（可能上一轮已经交过）：先回阅卷页核对再点继续批改', true);
           break;
         }
+        const identityBaseline = await captureSiteReviewBaseline();
+        if (!identityBaseline.ok) {
+          toast('交卷前无法核对网站阅卷记录身份，暂未提交：' + identityBaseline.error, true);
+          break;
+        }
         const before = await readSiteStatusForSubmitProof();
         const t = await window.api.siteSubmitScore(pendingTeacher.score);
         if (!t.ok) throw new Error('提交老师填分失败：' + t.error);
@@ -10745,6 +10831,13 @@ async function runGradingLoop(opts = {}) {
         }
         if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no: pendingTeacher.no, state: 'submitted' });
         await refreshSession();
+        let identityBound = { ok: false, error: '身份绑定接口未加载' };
+        try { identityBound = await bindSiteReviewRowAfterSubmit(pendingTeacher.no); } catch (e) { identityBound = { ok: false, error: (e && e.message) || String(e) }; }
+        if (!identityBound.ok) {
+          if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no: pendingTeacher.no, state: 'submitted', identityError: '交卷后未能绑定网站行：' + ((identityBound && identityBound.error) || '未知原因') });
+          toast('这份卷已交到网站，但未能绑定学生身份：' + ((identityBound && identityBound.error) || '未知原因') + '；已暂停自动回写，请先核对网站名单', true);
+          break;
+        }
         // 尾卷确认提交时页面常停在回评面板/回评列表：先回正常阅卷页，再去等换卷，
         // 否则读到的不是新卷，主循环会一直空转（实测 running=true 但不往下走）。
         try { await restoreMarkingView(); } catch (e) {}
@@ -10907,6 +11000,11 @@ async function runGradingLoop(opts = {}) {
 
       // 难卷先交 0 分让网站换卷，真实分数由老师在阅卷网站「回评」里改，循环不中断
       const submitScore = hard ? 0 : parsed.score;
+      const identityBaseline = await captureSiteReviewBaseline();
+      if (!identityBaseline.ok) {
+        toast('交卷前无法核对网站阅卷记录身份，暂未提交这份卷：' + identityBaseline.error, true);
+        break;
+      }
       const before = await readSiteStatusForSubmitProof();
       const submit = await window.api.siteSubmitScore(submitScore);
       if (!submit.ok) throw new Error('填分提交失败：' + submit.error);
@@ -10919,6 +11017,15 @@ async function runGradingLoop(opts = {}) {
       if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no });
       await noteSiteSubmitted();
       await refreshSession();
+      // 这份已经由网站确认收分；只有认领到唯一新增的稳定学生行，后续才允许自动回写。
+      let identityBound = { ok: false, error: '身份绑定接口未加载' };
+      try { identityBound = await bindSiteReviewRowAfterSubmit((rec.record && rec.record.no) || no); } catch (e) { identityBound = { ok: false, error: (e && e.message) || String(e) }; }
+      if (!identityBound.ok) {
+        try { if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no: (rec.record && rec.record.no) || no, state: 'submitted', identityError: '交卷后未能绑定网站行：' + ((identityBound && identityBound.error) || '未知原因') }); } catch (e) {}
+        await refreshSession();
+        toast('这份卷已交到网站，但未能绑定学生身份：' + ((identityBound && identityBound.error) || '未知原因') + '；已暂停自动回写，请先核对网站名单', true);
+        break;
+      }
       if (hard) toast('难卷已暂给 0 分通过，老师可在阅卷网站回评改分；继续下一份');
       if (!collectPipelineStage() && gateBlocking()) { toast('本轮闸门已生成，请先核对'); break; }
       const next = await waitNextPaper(no);

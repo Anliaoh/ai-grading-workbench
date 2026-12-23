@@ -10,6 +10,7 @@ const SiteControlReview = require('./src/site-control/review.js');
 const RecheckState = require('./src/recheck/state.js');
 const GradingState = require('./src/grading/state.js');
 const GradingMachine = require('./src/grading/machine.js');
+const SiteReviewIdentity = require('./src/site-review-identity.js');
 const RecordsPackage = require('./src/records/package.js');
 const SiteAdapters = require('./src/site-adapters/index.js');
 
@@ -8312,7 +8313,9 @@ ipcMain.handle('offline-rescore-plan', () => {
       generation: GradingMachine.generation(r),
       paperSecret: String(r.paperSecret || ''),
       submittedAt: String(r.submittedAt || ''),
-      createdAt: String(r.createdAt || '')
+      createdAt: String(r.createdAt || ''),
+      // 回写目标必须来自交卷时绑定到这份本地记录的网站稳定身份；行号/已阅数会移动。
+      siteIdentity: SiteReviewIdentity.identityOf(r.siteIdentity)
     })),
     // 晾着等人工的那几份单独报给界面，别让老师以为「都写进去了」
     blocked: offlineRecs(s).filter(r => r.offlineState === OFFLINE_GRADED && r.reviewNoteAt
@@ -11203,6 +11206,16 @@ ipcMain.handle('tail-direct-submit', async (e, p) => {
   }
   if (pre.changed) { try { saveSession(s); } catch (e) {} }
   tailDiag('submit-paper-match', { no, by: pre.by });
+  // 智学网正常阅卷也会新增一行回评记录。交卷前先拿全量身份基线，拿不到就不提交；
+  // 收分确认后仅绑定唯一新增的学生身份，失败只告警、不影响老师已提交的终态（该卷不再自动回写）。
+  let directIdentityBefore = null;
+  const directAdapter = gradingSiteAdapter();
+  const directNeedsIdentity = !!(directAdapter && directAdapter.id === 'zhixue');
+  if (directNeedsIdentity) {
+    const base = await readZhixueReviewInventory();
+    if (!base.ok) return { ok: false, error: '交卷前无法核对网站阅卷记录身份，暂未提交：' + ((base && base.error) || '未知错误') };
+    directIdentityBefore = base.rows;
+  }
   // F187：复用正常阅卷的提交函数 submitScoreToSite——它含 0 分必须点确认弹窗 (#zeroCheckModal)
   // 的硬校验 + 20 秒超时兜底。旧直判简化版只 btn.click()+等1.2s，0 分卷没确认弹窗→网站不换卷、
   // 分数根本没交上去（老师实测"提交的分数没到网站"）。绝不用 ipcMain.emit（拿不到返回值/重复提交）。
@@ -11223,6 +11236,13 @@ ipcMain.handle('tail-direct-submit', async (e, p) => {
     return { ok: false, unverified: true, error: (proof && proof.error) || '提交后未能确认网站收分，本地没有记为已提交' };
   }
   tailDiag('submit-proof', { no, by: proof.by, readCount: proof.status && proof.status.readCount, pathname: proof.status && proof.status.pathname });
+  let directIdentityError = '';
+  if (directNeedsIdentity) {
+    try {
+      const bound = await bindZhixueReviewAfterSubmit(s, rec, directIdentityBefore);
+      if (!bound || !bound.ok) directIdentityError = (bound && bound.error) || '未能识别唯一新增的网站行';
+    } catch (e) { directIdentityError = (e && e.message) || String(e); }
+  }
   const tailAt = new Date().toISOString();
   rec.aiScore = null;
   rec.reason = String((p && p.reason) || '').slice(0, 300);
@@ -11231,6 +11251,7 @@ ipcMain.handle('tail-direct-submit', async (e, p) => {
   rec.submittedAt = tailAt;
   rec.tailSubmitProof = proof.by;
   rec.tailSubmitProofAt = tailAt;
+  if (directIdentityError) rec.siteIdentityError = directIdentityError;
   rec.source = '老师直接判尾卷';
   // 尾卷直交成功：这次已拿到网站独立回读证明（proof.by），由状态机写入终态与
   // 带 tail-direct 证明的 offlineProof（绑定当前代号）；不再手写 offlineRescoredAt/siteSubmitState。
@@ -11250,7 +11271,7 @@ ipcMain.handle('tail-direct-submit', async (e, p) => {
     classifyWoken = true;
   } catch (e) {}
   saveSession(s);
-  return { ok: true, record: rec, view: buildView(s), aiFollowUp: { annotateQueued, classifyWoken } };
+  return { ok: true, record: rec, view: buildView(s), identityWarning: directIdentityError ? ('网站已收下老师的分数，但未能绑定网站行身份：' + directIdentityError + '；这份已结案，不会自动回写，请核对网站记录。') : '', aiFollowUp: { annotateQueued, classifyWoken } };
 });
 
 ipcMain.handle('session-draw', () => {
@@ -12465,6 +12486,8 @@ ipcMain.handle('session-mark-submitted', (e, p) => {
     rec.siteSubmitted = true;
     rec.submittedAt = new Date().toISOString();
     delete rec.siteSyncPending;  // 同步回评成功后清掉待同步标记
+    if (p && p.clearZeroPending) delete rec.zeroPending;
+    if (p && p.identityError) rec.siteIdentityError = String(p.identityError).slice(0, 500);
     // 尾卷到这里才算真正确认完毕：清掉「待回评」状态，别再混进难卷列表/核对表。
     if (rec.tailConfirm && rec.pendingReview) rec.pendingReview = false;
     // 最后一份尾卷交完 → 自动入口检查 + 建二评批次（时序表阶段 6→7）
@@ -14000,61 +14023,157 @@ async function submitScoreToSite(payload) {
     return result;
   } catch (err) { return { ok: false, error: err.message }; }
 }
-// 智学网回评：先在真实“阅卷记录”面板按行号选中对应试卷，再复用适配器的回评提交，
-// 最后等网站把该行分数回读成目标值。旧站和智学网共用 submitScoreToSite，但定位/回读完全不同。
+// 智学网阅卷记录全量盘点：执行层、主进程回评前核验和交卷后绑定共用同一严格结果。
+async function readZhixueReviewInventory() {
+  if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
+  const adapter = gradingSiteAdapter();
+  if (!adapter || adapter.id !== 'zhixue') return { ok: false, error: '仅智学网需要回评行身份盘点' };
+  let got = null;
+  try { got = await siteAdapterEval('reviewInventory', {}, 90000); }
+  catch (err) { return { ok: false, error: (err && err.message) || String(err) }; }
+  if (!got) return { ok: false, error: '盘点智学网阅卷记录超时，未改动任何分数' };
+  if (!got.ok) return got;
+  if (!Array.isArray(got.rows)) return { ok: false, code: 'review-inventory-invalid', error: '阅卷记录盘点缺少行数据' };
+  const rows = SiteReviewIdentity.normalizeRows(got.rows);
+  const expected = Number(got.totalCount);
+  if (rows.length !== got.rows.length || !Number.isFinite(expected) || expected !== rows.length) {
+    return { ok: false, code: 'review-inventory-incomplete', error: '阅卷记录盘点不完整或含畸形行，拒绝继续' };
+  }
+  const seen = {};
+  for (const r of rows) {
+    const key = r.id + '\0' + r.userCode;
+    if (seen[key]) return { ok: false, code: 'review-inventory-duplicate', error: '阅卷记录出现重复身份，无法确定目标' };
+    seen[key] = true;
+  }
+  return { ok: true, totalCount: rows.length, rows };
+}
+// 正常交卷确认网站收分后，只把前后盘点里唯一新增的 stable identity 写到这条记录。
+async function bindZhixueReviewAfterSubmit(session, rec, beforeRows) {
+  let last = null;
+  for (let tries = 0; tries < 3; tries++) {
+    const inv = await readZhixueReviewInventory();
+    last = inv;
+    if (!inv.ok) { await new Promise(r => setTimeout(r, 350)); continue; }
+    const diff = SiteReviewIdentity.bindNewRow(beforeRows, inv.rows);
+    if (!diff.ok) {
+      if (diff.code === 'no-new-row') { await new Promise(r => setTimeout(r, 350)); continue; }
+      return diff;
+    }
+    const old = SiteReviewIdentity.identityOf(rec.siteIdentity);
+    if (old && (old.id !== diff.identity.id || old.userCode !== diff.identity.userCode)) {
+      return { ok: false, code: 'identity-conflict', error: '该记录已绑定另一名学生，拒绝覆盖' };
+    }
+    rec.siteIdentity = { id: diff.identity.id, userCode: diff.identity.userCode, boundAt: new Date().toISOString(), source: 'submit-diff' };
+    delete rec.siteIdentityError;
+    saveSession(session);
+    return { ok: true, identity: rec.siteIdentity };
+  }
+  return { ok: false, code: 'identity-new-row-not-found', error: (last && last.error) || '交卷后网站没有恰好新增一条可识别的阅卷记录' };
+}
+// 智学网回评：只改交卷时绑定到本地记录的网站行（id + userCode）。
+// 已阅数、历史序号、同分同号都不能代替身份；新行必须先由正常交卷前后差异绑定。
 async function zhixueReviewRescore(payload) {
   if (!gradingWin || gradingWin.isDestroyed()) return { handled: true, ok: false, error: '受控窗口未打开' };
   const adapter = gradingSiteAdapter();
   if (!adapter || adapter.id !== 'zhixue') return { handled: false };
   const p = payload || {};
-  const row = Number(p.row);
   const score = Number(p.score);
-  if (!Number.isFinite(row) || row < 1) return { handled: true, ok: false, error: '智学网回评行号无效' };
   if (!Number.isFinite(score)) return { handled: true, ok: false, error: '智学网回评分数无效' };
+  const session = currentSession();
+  const rec = session && (session.records || []).find(r => String(r.no || '') === String(p.no || ''));
+  const bound = SiteReviewIdentity.identityOf(rec && rec.siteIdentity);
+  if (!bound) {
+    return { handled: true, ok: false, code: 'site-review-identity-unbound',
+      error: '这份记录没有绑定网站阅卷行的学生身份，无法证明该改哪一份。已停止自动回写，未改动网站分数；请先在网站核对成绩和名单。' };
+  }
+  const inventory = () => readZhixueReviewInventory();
   try {
-    const sel = await siteAdapterEval('reviewSelect', { row }, 60000);
+    let inv = await inventory();
+    if (!inv.ok) return { handled: true, ok: false, code: inv.code || 'review-inventory-failed', error: inv.error || '无法核对阅卷记录身份，未提交' };
+    let target = SiteReviewIdentity.verifyBoundRow(inv.rows, bound);
+    if (!target.ok || !(target.rowNo > 0)) {
+      return { handled: true, ok: false, code: target.code || 'identity-invalid-row', error: target.error || '绑定身份没有有效行号，未提交' };
+    }
+    let row = target.rowNo;
+    let sel = await siteAdapterEval('reviewSelect', { row, identity: bound }, 60000);
     if (!sel) return { handled: true, ok: false, error: '智学网回评定位超时' };
-    if (!sel.ok) return { handled: true, ok: false, error: sel.error || '定位智学网回评记录失败' };
-    // 没达到严格稳定态就不许填分/提交。旧代码在这里接受兜底结果再睡120ms，
-    // 是真实考试错写到邻行和“本地成功、网站未改”的直接入口。
+    if (!sel.ok) return { handled: true, ok: false, code: sel.code || 'review-select-failed', error: sel.error || '定位智学网回评记录失败' };
     if (sel.scoreStable !== true) {
       return { handled: true, ok: false, error: '智学网回评定位未确认稳定，已取消提交（未写任何分数）', row, currentScore: sel.currentScore };
     }
     if (sel.currentScore != null && Math.abs(Number(sel.currentScore) - score) < 0.001) {
-      return { handled: true, ok: true, reviewed: true, skipped: true, verifiedScore: Number(sel.currentScore), row, verifiedBy: 'selected-row-stable' };
+      const closed = await siteAdapterEval('reviewClose', {}, 20000);
+      if (!closed || !closed.ok) {
+        return { handled: true, ok: false, error: '目标分已一致，但退出阅卷记录表失败：' + ((closed && closed.error) || '未知错误'), row };
+      }
+      return { handled: true, ok: true, reviewed: true, skipped: true, verifiedScore: Number(sel.currentScore), row, verifiedBy: 'bound-identity-stable' };
     }
     const submitted = await submitScoreToSite({ score, review: true });
     if (!submitted || !submitted.ok) {
       return { handled: true, ok: false, error: '智学网回评提交失败：' + ((submitted && submitted.error) || '未知错误') };
     }
-    const confirm = await siteAdapterEval('reviewConfirm', { row, score }, 30000);
+    const confirm = await siteAdapterEval('reviewConfirm', { row, score, identity: bound }, 30000);
     if (!confirm) return { handled: true, ok: false, error: '智学网回评提交后等待回读超时' };
-    if (!confirm.ok) return { handled: true, ok: false, error: confirm.error || '智学网回评回读失败' };
+    if (!confirm.ok) return { handled: true, ok: false, code: confirm.code || 'review-confirm-failed', error: confirm.error || '智学网回评回读失败' };
     if (Math.abs(Number(confirm.score) - score) >= 0.001) {
       return { handled: true, ok: false, error: '智学网回评回读值与目标不一致，未记为成功', row, verifiedScore: Number(confirm.score) };
     }
-    // 第一次连续稳定只说明界面没有马上回滚。结账前强制关闭回评面板并重新打开、
-    // 重新拉取该行，只有服务器返回的当前分仍等于目标才返回成功；任何失败都不得
-    // 落 offlineRescoredAt。
+    // 结账前重新盘点所有页、按同一稳定身份找行；若重试导致行号移动，不沿用旧 row。
     const closed = await siteAdapterEval('reviewClose', {}, 20000);
     if (!closed || !closed.ok) {
       return { handled: true, ok: false, error: '回评提交后无法关闭记录表做二次核验：' + ((closed && closed.error) || '未知错误'), row };
     }
-    const reread = await siteAdapterEval('reviewSelect', { row }, 60000);
+    inv = await inventory();
+    if (!inv.ok) return { handled: true, ok: false, code: inv.code || 'review-inventory-failed', error: '回评后重新盘点失败：' + (inv.error || '未知错误'), row };
+    target = SiteReviewIdentity.verifyBoundRow(inv.rows, bound);
+    if (!target.ok) return { handled: true, ok: false, code: target.code || 'identity-missing-after-submit', error: '回评后找不到原绑定的学生行：' + (target.error || '未知错误'), row };
+    row = target.rowNo;
+    if (target.row && target.row.score != null && Math.abs(Number(target.row.score) - score) >= 0.001) {
+      return { handled: true, ok: false, error: '回评后网站重新拉取的原绑定学生分数与目标不一致，未记为成功', row, verifiedScore: Number(target.row.score) };
+    }
+    const reread = await siteAdapterEval('reviewSelect', { row, identity: bound }, 60000);
     if (!reread || !reread.ok) {
-      return { handled: true, ok: false, error: '回评提交后重新打开记录表核验失败：' + ((reread && reread.error) || '未知错误'), row };
+      return { handled: true, ok: false, code: (reread && reread.code) || 'review-reread-failed', error: '回评提交后重新打开记录表核验失败：' + ((reread && reread.error) || '未知错误'), row };
     }
     const verifiedScore = Number(reread.currentScore);
     if (reread.scoreStable !== true || !Number.isFinite(verifiedScore) || Math.abs(verifiedScore - score) >= 0.001) {
       return { handled: true, ok: false, error: '回评后重新打开记录表仍未读到目标分 ' + score + '，实际 ' + (Number.isFinite(verifiedScore) ? verifiedScore : '未知') + '（未记为成功）', row, verifiedScore };
     }
     await siteAdapterEval('reviewClose', {}, 20000);
-    return { handled: true, ok: true, reviewed: true, verifiedScore, row, verifiedBy: 'reopen-readback' };
+    return { handled: true, ok: true, reviewed: true, verifiedScore, row, verifiedBy: 'bound-identity-reopen-readback' };
   } catch (err) {
     return { handled: true, ok: false, error: (err && err.message) || String(err) };
   }
 }
 ipcMain.handle('site-zhixue-review', async (e, payload) => zhixueReviewRescore(payload));
+ipcMain.handle('site-review-inventory', async () => {
+  const inv = await readZhixueReviewInventory();
+  if (!inv.ok) return inv;
+  return { ok: true, totalCount: inv.totalCount, rows: inv.rows.map(r => ({ id: r.id, userCode: r.userCode, totalScore: r.score, rowNo: r.rowNo })) };
+});
+// 正常交卷前后由渲染层做差异，只把唯一新增的网站行绑定给该本地记录。
+// 已绑定后禁止改为另一个学生；之后的回写、重试和重启都以这里的 id + userCode 为准。
+ipcMain.handle('session-bind-site-review-row', (e, p) => {
+  const s = currentSession();
+  if (!s) return { ok: false, error: '没有进行中的会话' };
+  const rec = (s.records || []).find(r => String(r.no || '') === String((p && p.no) || ''));
+  if (!rec) return { ok: false, error: '未找到要绑定身份的答卷' };
+  const identity = SiteReviewIdentity.identityOf(p && p.identity);
+  if (!identity) return { ok: false, code: 'identity-invalid', error: '交卷后新增行缺少有效网站身份，未绑定' };
+  const old = SiteReviewIdentity.identityOf(rec.siteIdentity);
+  if (old) {
+    if (old.id === identity.id && old.userCode === identity.userCode) return { ok: true, already: true, identity };
+    return { ok: false, code: 'identity-conflict', error: '该记录已经绑定了另一名学生的网站行，拒绝覆盖' };
+  }
+  // 在线普通卷/尾卷确认同样由软件实际交到网站，也需要在交卷回执确认后绑定。
+  // 已写入终态的旧记录不再允许补绑，避免把历史记录拿来猜行。
+  if (rec.offlineState === OFFLINE_RESCORED || rec.tailDirect || (rec.offlineProof && rec.offlineProof.kind === 'writeback')) {
+    return { ok: false, code: 'already-settled', error: '已经结案的记录不能再补绑网站行' };
+  }
+  rec.siteIdentity = { id: identity.id, userCode: identity.userCode, boundAt: new Date().toISOString(), source: 'submit-diff' };
+  saveSession(s);
+  return { ok: true, identity };
+});
 ipcMain.handle('site-submit-score', async (e, payload) => submitScoreToSite(payload));
 
 ipcMain.handle('site-wait-next', async (e, oldNo, timeout) => {

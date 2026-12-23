@@ -194,6 +194,67 @@
       const m = String(li.innerText || li.textContent || '').match(/(\d+(?:\.\d+)?)\s*分/);
       return m ? Number(m[1]) : null;
     };
+    // 回评分数可能被重试，行号也会因新收录/他人阅卷而移动。Vue 行里的 id 与
+    // userCode 才属于某个学生；DOM 文字只有行号和分数，不能拿来做写回目标身份。
+    const reviewIdentityWant = raw => {
+      const v = raw && typeof raw === 'object' ? raw : {};
+      const id = String(v.id || '').trim();
+      const userCode = String(v.userCode || '').trim();
+      return id && userCode ? { id, userCode } : null;
+    };
+    const reviewPageRows = () => {
+      refresh();
+      const box = D.getElementById('remarking_box');
+      const vm = box && box.__vue__;
+      if (!vm || !Array.isArray(vm.pageList)) return { ok: false, error: '阅卷记录缺少可核对的稳定行身份（Vue pageList）' };
+      const domRows = reviewRows();
+      const info = vm.pageInfo || {};
+      const totalCount = Number(info.totalCount);
+      const totalPages = Number(info.totalPage);
+      const page = Number(info.currentPage) || reviewPageNo();
+      if (!Number.isFinite(totalCount) || totalCount < 0 || !Number.isFinite(totalPages) || totalPages < 0 || (totalCount > 0 && page < 1)) {
+        return { ok: false, error: '阅卷记录分页信息不完整，无法确认已盘点全部行' };
+      }
+      if (totalCount === 0) {
+        if (vm.pageList.length || domRows.length) return { ok: false, error: '阅卷记录计数为0但仍显示行，拒绝把不一致的数据当作空基线' };
+        return { ok: true, page: page || 1, totalCount: 0, totalPages: 0, rows: [] };
+      }
+      // Vue 行与可见 DOM 行必须一一对应；每个编号和分数只取当前屏幕实际显示的行，
+      // 不再按 page*10 猜行号。分页换页尚未绘完、顺序错位或数字解析失败一律拒绝。
+      if (!vm.pageList.length || vm.pageList.length !== domRows.length) {
+        return { ok: false, error: '阅卷记录数据行与可见行数量不一致，页面可能仍在加载' };
+      }
+      const rows = vm.pageList.map((r, i) => {
+        const rawNo = reviewRowNo(domRows[i]);
+        const domNo = /^\d+$/.test(rawNo) ? Number(rawNo) : NaN;
+        return {
+          id: String((r && r.id) || '').trim(),
+          userCode: String((r && r.userCode) || '').trim(),
+          totalScore: Number(r && r.totalScore),
+          rowNo: domNo
+        };
+      });
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        const shownScore = reviewRowScore(domRows[i]);
+        if (!r.id || !r.userCode || !Number.isFinite(r.totalScore) || !Number.isFinite(r.rowNo) || r.rowNo < 1 || shownScore == null || Math.abs(shownScore - r.totalScore) >= 0.001) {
+          return { ok: false, error: '阅卷记录行身份、编号或分数不一致，不能用于回评定位' };
+        }
+      }
+      if (new Set(rows.map(r => r.rowNo)).size !== rows.length) return { ok: false, error: '阅卷记录当前页出现重复行号' };
+      if (totalPages < 1) return { ok: false, error: '阅卷记录缺少总页数，无法确认盘点完整' };
+      return { ok: true, page, totalCount, totalPages, rows };
+    };
+    const reviewPageHasIdentity = (identity) => {
+      const want = reviewIdentityWant(identity);
+      if (!want) return { ok: false, code: 'identity-unbound', error: '没有绑定的学生行身份，拒绝按行号猜目标' };
+      const page = reviewPageRows();
+      if (!page.ok) return page;
+      const hits = page.rows.filter(r => r.id === want.id && r.userCode === want.userCode);
+      if (hits.length !== 1) return { ok: false, code: 'identity-mismatch', error: hits.length ? '当前页出现重复的已绑定身份，拒绝猜测目标' : '当前阅卷记录中没有已绑定的学生行（身份或题号不符）' };
+      const hit = hits[0];
+      return { ok: true, rowNo: hit.rowNo, row: hit, page: page.page };
+    };
     const reviewPageNo = () => {
       const el = q('#currentPageIndex');
       const m = clean(txt(el) || (el && el.value) || '').match(/\d+/);
@@ -463,10 +524,101 @@
       return { ok: true, clicked: true, taskList: false };
     }
     if (op === 'gotoPaper') return { ok: false, error: '智学网按卷号跳转暂未适配' };
+    if (op === 'reviewInventory') {
+      // 只读盘点所有页。阅卷记录会记住老师上次停留的页码，且1是末尾新增行所在页；
+      // 必须先走到最后一页，再逐页回到1页收齐。只从当前页往前翻会漏掉1/2页。
+      refresh();
+      if (!isMarking()) return { ok: false, error: '智学网当前不在阅卷页，无法盘点回评记录' };
+      if (continueRecheck()) await sleep(120);
+      refresh();
+      // 首次交卷前记录数可能为0；盘点必须把“空记录面板已打开”当成合法基线，
+      // 不能套用回评定位里“必须看见至少一行”的等待条件。
+      if (!reviewRows().length) {
+        const link = q('.nvatool_li4 a') ||
+          qa('a,button,li,span').filter(el => visible(el) && clean(txt(el)) === '阅卷记录').map(el => el.closest('a,button,li') || el)[0];
+        if (!link) return { ok: false, error: '打不开回评记录：未找到“阅卷记录”按钮' };
+        try { link.click(); } catch (e) { return { ok: false, error: '打不开回评记录：' + ((e && e.message) || e) }; }
+        for (let i = 0; i < 90 && !reviewRows().length; i++) await sleep(60);
+      }
+      refresh();
+      const box = q('#remarking_box');
+      if (!reviewRows().length && !visible(box)) return { ok: false, error: '打不开回评记录：列表未显示' };
+      const waitIdle = () => {
+        refresh();
+        return !qa('.change_content').some(el => visible(el) && /数据获取中/.test(String(el.textContent || '')));
+      };
+      const waitPageIdle = async () => {
+        for (let i = 0; i < 250 && !waitIdle(); i++) await sleep(70);
+        return waitIdle();
+      };
+      if (!(await waitPageIdle())) return { ok: false, error: '回评记录加载超时，无法核对身份' };
+      const movePage = async (selector, fromPage, label) => {
+        const btn = q(selector);
+        if (!btn) return { ok: false, error: '盘点回评记录失败：缺少' + label + '按钮' };
+        try { btn.click(); } catch (e) { return { ok: false, error: '盘点翻页失败：' + ((e && e.message) || e) }; }
+        let moved = false;
+        for (let i = 0; i < 300; i++) {
+          await sleep(60);
+          refresh();
+          if (reviewPageNo() !== fromPage) { moved = true; break; }
+        }
+        if (!moved) return { ok: false, error: '盘点翻页超时：仍停在第' + fromPage + '页' };
+        if (!(await waitPageIdle())) return { ok: false, error: '盘点翻页后数据加载超时' };
+        return { ok: true };
+      };
+      const first = reviewPageRows();
+      if (!first.ok) return first;
+      const pageCount = first.totalPages;
+      const count = first.totalCount;
+      let pageRows = [];
+      if (count > 0) {
+        let cur = first;
+        // 先走到末页；若翻页过程中总页数/总行数被改变，拒绝混用不同快照。
+        for (let guard = 0; cur.page < pageCount && guard < 40; guard++) {
+          const mv = await movePage('#RemarkNext', cur.page, '下一页');
+          if (!mv.ok) return mv;
+          cur = reviewPageRows();
+          if (!cur.ok) return cur;
+          if (cur.totalPages !== pageCount || cur.totalCount !== count) return { ok: false, error: '盘点期间阅卷记录发生变化，请重试' };
+        }
+        if (cur.page !== pageCount) return { ok: false, error: '盘点未能到达最后一页，结果不完整' };
+        for (let guard = 0; guard < 40; guard++) {
+          if (cur.totalPages !== pageCount || cur.totalCount !== count) return { ok: false, error: '盘点期间阅卷记录发生变化，请重试' };
+          for (const r of cur.rows) pageRows.push(r);
+          if (cur.page <= 1) break;
+          const mv = await movePage('#RemarkPrv', cur.page, '上一页');
+          if (!mv.ok) return mv;
+          cur = reviewPageRows();
+          if (!cur.ok) return cur;
+        }
+        if (cur.page !== 1) return { ok: false, error: '盘点回评记录未到达第1页，结果不完整' };
+        if (pageRows.length !== count) return { ok: false, error: '回评记录只盘点到 ' + pageRows.length + '/' + count + ' 条，结果不完整' };
+      }
+      const seen = {};
+      for (const r of pageRows) {
+        const key = r.id + '\0' + r.userCode;
+        if (seen[key]) return { ok: false, error: '回评记录出现重复行身份，无法确定写回目标' };
+        seen[key] = true;
+      }
+      pageRows.sort((a, b) => a.rowNo - b.rowNo);
+      // 盘点不能把老师留在回评/阅卷记录页；正常交卷后的下一份仍在普通阅卷页进行。
+      const back = q('#RemarkBack');
+      if (back) {
+        try { back.click(); } catch (e) {}
+        for (let i = 0; i < 50; i++) {
+          await sleep(60);
+          refresh();
+          if (!reviewRows().length) break;
+        }
+      }
+      return { ok: true, totalCount: count, totalPages: pageCount, rows: pageRows, capturedAt: new Date().toISOString() };
+    }
     if (op === 'reviewSelect') {
-      // arg: { row: 网站“阅卷记录”里的编号（1..total）, attempt?: 1 }
+      // arg: { row: 编号, identity?: { id, userCode } }；绑定身份后，行号只用于定位，必须核对身份。
       const rowNo = Number(arg && arg.row);
       if (!Number.isFinite(rowNo) || rowNo < 1) return { ok: false, error: '智学网回评行号无效' };
+      const wantIdentity = arg && arg.identity ? reviewIdentityWant(arg.identity) : null;
+      if (arg && arg.identity && !wantIdentity) return { ok: false, code: 'identity-unbound', error: '绑定身份不完整，拒绝回评' };
       // 智学网记录表翻页是异步的：页码先变，表格仍可能停在旧数据并显示
       // “数据获取中，请稍后”。必须等加载提示真正消失，否则会点到旧行/旧分数。
       const reviewLoading = () => qa('.change_content').some(el => visible(el) && /数据获取中/.test(String(el.textContent || '')));
@@ -514,6 +666,11 @@
       if (!(await waitReviewIdle(15000))) return { ok: false, error: '回评记录加载超时：目标第' + targetPage + '页仍在“数据获取中”' };
       const li = await waitReviewRow(rowNo, 10000);
       if (!li) return { ok: false, error: '回评记录第' + targetPage + '页没有编号' + rowNo };
+      if (wantIdentity) {
+        const checked = reviewPageHasIdentity(wantIdentity);
+        if (!checked.ok) return { ok: false, code: checked.code, error: '已绑定的学生在第' + targetPage + '页第' + rowNo + '行不存在：' + checked.error };
+        if (checked.rowNo !== rowNo) return { ok: false, code: 'identity-mismatch', error: '回评行号与绑定身份不一致（行号已移动），拒绝提交' };
+      }
       const beforeScore = reviewRowScore(li);
       try { li.click(); } catch (e) { return { ok: false, error: '点击回评记录失败：' + (e && e.message) }; }
       // 点行后，Vue 异步把输入框、当前卷和提交用的行索引一起切换。输入框串值一次
@@ -531,20 +688,24 @@
         const rowScore = selected ? reviewRowScore(current) : null;
         const inputScore = selected ? Number(String(input.value == null ? '' : input.value).trim()) : NaN;
         const valueMatches = selected && rowScore != null && Number.isFinite(inputScore) && Math.abs(inputScore - Number(rowScore)) < 0.001;
-        if (valueMatches) scoreReadyStreak++; else scoreReadyStreak = 0;
-        if (valueMatches && scoreReadyStreak >= stableNeed) {
+        const identityMatches = !wantIdentity || (selected && reviewPageHasIdentity(wantIdentity).rowNo === rowNo);
+        if (valueMatches && identityMatches) scoreReadyStreak++; else scoreReadyStreak = 0;
+        if (valueMatches && identityMatches && scoreReadyStreak >= stableNeed) {
           return { ok: true, row: rowNo, page: targetPage, questionNo: currentQuestionNo(),
             beforeScore: beforeScore, currentScore: reviewRowScore(current),
-            inputId: String(input.id || ''), scoreStable: true, stableMs: scoreReadyStreak * 70 };
+            inputId: String(input.id || ''), scoreStable: true, stableMs: scoreReadyStreak * 70,
+            boundIdentity: wantIdentity || undefined };
         }
       }
       return { ok: false, error: '定位回评记录失败：点击第' + rowNo + '行后选中状态/分数输入未稳定，未提交' };
     }
     if (op === 'reviewConfirm') {
-      // arg: { row: 编号, score: 期望在列表回读到的分数 }
+      // arg: { row: 编号, score: 期望在列表回读到的分数, identity: { id, userCode } }
       const rowNo = Number(arg && arg.row);
       const want = Number(arg && arg.score);
       if (!Number.isFinite(rowNo) || !Number.isFinite(want)) return { ok: false, error: '智学网回评确认参数无效' };
+      const wantIdentity = reviewIdentityWant(arg && arg.identity);
+      if (!wantIdentity) return { ok: false, code: 'identity-unbound', error: '回评确认缺少绑定身份，拒绝据旧行号判成功' };
       // 提交后网站有时先弹确认框；一旦出现就点“继续重阅”，然后再读回列表分数。
       // 网站会先乐观改写列表再等待服务端结果，旧版第一次读到目标值就结账，真实出现过
       // “本地记为成功、网站后来回到 0/旧分”。要求加载结束且目标分数连续不变 2 秒才算确认。
@@ -558,7 +719,9 @@
         const li = reviewRows().find(el => reviewRowNo(el) === String(rowNo));
         const got = reviewRowScore(li);
         lastGot = got == null ? null : got;
-        if (!loading && got != null && Math.abs(got - want) < 0.001) {
+        const identityHere = reviewPageHasIdentity(wantIdentity);
+        if (!identityHere.ok) { matchedAt = 0; lastGot = null; await sleep(70); continue; }
+        if (!loading && identityHere.rowNo === rowNo && got != null && Math.abs(got - want) < 0.001) {
           if (!matchedAt) matchedAt = Date.now();
           if (Date.now() - matchedAt >= holdMs) return { ok: true, row: rowNo, score: got, stableMs: Date.now() - matchedAt };
         } else matchedAt = 0;

@@ -128,6 +128,7 @@ contextBridge.exposeInMainWorld('api', {
   sessionRejectUndo: (p) => ipcRenderer.invoke('session-reject-undo', p),
   sessionAuditLevel: (p) => ipcRenderer.invoke('session-audit-level', p),
   sessionMarkSubmitted: (p) => ipcRenderer.invoke('session-mark-submitted', p),
+  sessionBindSiteReviewRow: (p) => ipcRenderer.invoke('session-bind-site-review-row', p),
   tailCleanUnscored: (p) => ipcRenderer.invoke('tail-clean-unscored', p || {}),
   sessionApprove: () => ipcRenderer.invoke('session-approve'),
   sessionFinish: (p) => ipcRenderer.invoke('session-finish', p || {}),
@@ -177,6 +178,7 @@ contextBridge.exposeInMainWorld('api', {
   siteFillScore: (score) => ipcRenderer.invoke('site-fill-score', score),
   siteSubmitScore: (score, opts) => ipcRenderer.invoke('site-submit-score', (opts && opts.review) ? { score, review: true } : score),
   siteZhixueReview: (p) => ipcRenderer.invoke('site-zhixue-review', p),
+  siteReviewInventory: () => ipcRenderer.invoke('site-review-inventory'),
   siteWaitNext: (no, timeout) => ipcRenderer.invoke('site-wait-next', no, timeout),
   paperRefetchImages: (p) => ipcRenderer.invoke('paper-refetch-images', p),
 
