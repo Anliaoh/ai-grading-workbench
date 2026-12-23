@@ -1406,7 +1406,14 @@ function applyLiveStats(st) {
       ? '【二评已就绪】请重开一个 WorkBuddy 会话 → 点主按钮复制复核指令 → 粘贴派新代理复核（不连 WB 也能点主按钮看提示）'
       : [sessionTaskLabel(currentSession), cv.statusLabel || currentView.phaseLabel, sessionCountText(currentView)].filter(Boolean).join(' · ');
   }
-  if ($('progressBar')) $('progressBar').style.width = Math.round((Number(cv.progress) || 0) * 100) + '%';
+  // 收集阶段和后期的判分/回写使用不同分母：收集看 passed/collectTarget，
+  // 不能用 canonical.progress（它只算已写回真分）。否则收齐 75/75 时，
+  // renderStats 刚把条画到 100%，下一次轻量统计又会用 progress=0 的旧口径把它拨回 0%，
+  // 于是等待 AI 启动期间每秒 100%↔0% 来回跳。与 renderStats 保持同一公式。
+  const liveProgress = inCollect
+    ? (Number(cv.collectTarget) > 0 ? Math.min(1, (Number(cv.passed) || 0) / Number(cv.collectTarget)) : 0)
+    : (Number(cv.progress) || 0);
+  if ($('progressBar')) $('progressBar').style.width = Math.round(liveProgress * 100) + '%';
   // 回写批内有更细的“本批已写 n/m”文字，保留不动；不在批内时用同一快照纠正通用进度文字。
   if (!running && $('progressTxt') && !inCollect) {
     $('progressTxt').textContent = `已批改 ${cv.finalDone}/${cv.total} · 待批改 ${cv.todo} · 难卷 ${Math.max(0, Number(cv.awaitingTeacher) || 0)}`;
