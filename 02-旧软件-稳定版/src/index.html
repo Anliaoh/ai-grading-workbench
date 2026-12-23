@@ -828,6 +828,32 @@
   </div>
 </div>
 
+<!-- 成绩差异只读核对：主按钮的对账保护入口。只并排展示两本账，不提交分数、不绑定归属、不解除保护。 -->
+<div class="mini-modal" id="gradeReconcileView" hidden>
+  <div class="mini-box reconcile-box" role="dialog" aria-modal="true" aria-labelledby="gradeReconcileTitle">
+    <div class="mini-head"><b id="gradeReconcileTitle">成绩核对 · 只读</b><button class="btn tiny" id="gradeReconcileClose" type="button">关闭</button></div>
+    <div class="mini-body">
+      <div class="reconcile-warning" id="gradeReconcileSummary"></div>
+      <div class="reconcile-toolbar">
+        <div class="reconcile-status" id="gradeReconcileStatus" role="status"></div>
+        <button class="btn tiny" id="gradeReconcileRefresh" type="button">重新读取网站记录</button>
+        <button class="btn tiny ghost" id="gradeReconcileOpenSite" type="button">查看网站（人工核对）</button>
+      </div>
+      <div class="reconcile-columns">
+        <section class="reconcile-pane" aria-label="本机记录">
+          <div class="reconcile-pane-head"><b>本机已确认的记录</b><span id="gradeReconcileLocalCount"></span></div>
+          <div class="reconcile-table-wrap" id="gradeReconcileLocal"></div>
+        </section>
+        <section class="reconcile-pane" aria-label="网站阅卷记录">
+          <div class="reconcile-pane-head"><b>网站阅卷记录</b><span id="gradeReconcileSiteCount"></span></div>
+          <div class="reconcile-table-wrap" id="gradeReconcileSite"></div>
+        </section>
+      </div>
+      <div class="mini-note reconcile-note">这里只读取并展示两边的记录，不会提交分数、改分或恢复尾卷，也不能仅凭分数给记录认领学生。本机这些旧记录没有保存学生学号；请点「查看网站（人工核对）」→「阅卷记录」，对照网站上的考生编号、得分和原卷逐条确认。核清前主流程保持暂停。</div>
+    </div>
+  </div>
+</div>
+
 <div class="mini-modal" id="auditLevelView" hidden>
   <div class="mini-box">
     <div class="mini-head"><b>调整抽检强度</b><button class="btn tiny" id="auditLevelClose">关闭</button></div>
@@ -909,6 +935,7 @@
 <script src="recheck/state.js"></script>
 <script src="grading/state.js"></script>
 <script src="grading/progress-reconcile.js"></script>
+<script src="grade-reconcile-view.js"></script>
 <script src="site-review-identity.js"></script>
 <script src="tail-lease.js"></script>
 <script src="site-stage.js"></script>

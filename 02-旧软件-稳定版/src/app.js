@@ -7689,7 +7689,7 @@ function mainButtonText(act) {
   const _offPending = Number(_offNow.wait || 0) + Number(_offNow.sent || 0);
   if (laneStandby && running && _offPending > 0) return '等待子代理接管（进度已保住）';
   switch (act.kind) {
-    case 'ledger-blocked': return `先核对网站多出的 ${act.n} 条记录（暂勿继续判尾卷）`;
+    case 'ledger-blocked': return `打开成绩核对（网站比本机多 ${act.n} 条记录）`;
     case 'agentdown': return '复制指令（唤醒新会话续批）';
     // 尾卷不是抽检：它还没交给网站，要老师逐份看原卷放行，文案必须说清楚。
     // 尾卷暂停期这三类按老师定的顺序出现：核对卷 → 难卷 → 尾卷，文案直接写清是哪一类。
@@ -7734,7 +7734,7 @@ function mainButtonText(act) {
 
 function mainButtonTip(act) {
   switch (act.kind) {
-    case 'ledger-blocked': return `网站记录与本机账不一致：多出 ${act.n} 条无本地归属的已阅记录，网站还剩 ${act.siteRemaining} 份未阅。请先逐条核对网站成绩；系统不会猜着归属、继续回写或按旧尾卷数取卷`;
+    case 'ledger-blocked': return `网站记录与本机账不一致：多出 ${act.n} 条没有本机归属的已阅记录，网站还剩 ${act.siteRemaining} 份未阅。点击打开只读核对页，把两边的记录并排看清楚；核对期间不会继续回写、猜归属或按旧尾卷数取卷`;
     case 'agentdown': return act.waitingStart
       ? `已复制新会话指令，评分会话还没心跳（等老师粘贴发送并回复「开始」）；${act.inflight} 份卷顶在缓冲里，不会丢。回复「开始」后自动接着判，别点「继续批改」空等`
       : `评分会话心跳 ${act.ageSec} 秒没刷新，${act.inflight} 份卷顶在判分缓冲里。点这里复制新会话指令并打开 WorkBuddy；回复「开始」后这批卷会接着判，不会丢`;
@@ -7921,7 +7921,7 @@ async function mainAction() {
   } catch (e) {}
   if (currentView && currentView.archived) { toast('本任务已归档，不能继续操作；请新建任务', true); return; }
   const ledgerAtEntry = ledgerIssueOf(currentView);
-  if (ledgerAtEntry) { toast(ledgerAtEntry.message, true, 15000); return; }
+  if (ledgerAtEntry) { openGradeReconcile(); return; }
   // 老师 2026-12-04 00:44/01:56：running=true 时如果 nextAction 是老师的活（judge/blocker/review/tail，
   // 以及尾卷判卷 grade+tailRun），不能一句"正在批改中"拦掉——尾卷暂停期主循环常驻 running=true，
   // 老师点按钮是进核对页（尾卷页准备好才能跳），不冲突。只有真正过卷判分（grade 非 tailRun / agentdown）才拦。
@@ -7950,8 +7950,7 @@ async function mainAction() {
   await refreshStats(true);
   const act = nextAction();
   if (act.kind === 'ledger-blocked') {
-    const issue = ledgerIssueOf(currentView);
-    toast(issue ? issue.message : '网站记录与本机账不一致，请先核对成绩，暂勿继续尾卷录入', true, 15000);
+    openGradeReconcile();
     return;
   }
   try { window.api.tailDiagWrite('main-action-after-refresh', { actKind: act && act.kind, running: !!running, syncing: !!syncing, recheckRunning: !!recheckRunning }); } catch (e) {}
@@ -11663,6 +11662,87 @@ async function openSiteExceptions() {
   } catch (e) { list.innerHTML = '<div class="mini-hint">读取失败：' + escHtml(String(e && e.message || e)) + '</div>'; }
 }
 
+// 成绩差异只读核对：只并排展示本机与网站的记录。没有写入、绑定或解锁动作。
+let gradeReconcileTicket = 0;
+
+function paintGradeReconcile(inventory, statusText, isError) {
+  const modelApi = window.GradeReconcileView;
+  const status = $('gradeReconcileStatus');
+  if (!modelApi) {
+    if (status) { status.textContent = '核对页面脚本没有加载，请刷新软件后重试'; status.className = 'reconcile-status error'; }
+    return null;
+  }
+  const model = modelApi.build({
+    localRecords: (currentSession && Array.isArray(currentSession.records)) ? currentSession.records : [],
+    inventory,
+    issue: ledgerIssueOf(currentView) || {}
+  });
+  const esc = v => escHtml(String(v === undefined || v === null ? '' : v));
+  const empty = '<div class="reconcile-empty">暂无可展示的记录</div>';
+  const localTable = model.local.length
+    ? '<table class="reconcile-table"><thead><tr><th>#</th><th>本机记录号</th><th class="num">本机最终分</th><th>记录状态</th></tr></thead><tbody>'
+      + model.local.map(r => `<tr><td>${r.order}</td><td>${esc(r.no)}</td><td class="num">${esc(r.score)}</td><td>${esc(r.state)}</td></tr>`).join('')
+      + '</tbody></table>'
+    : empty;
+  const siteTable = model.inventoryOk
+    ? (model.site.length
+      ? '<table class="reconcile-table"><thead><tr><th>网站行号</th><th>考生编号</th><th class="num">网站得分</th><th>记录 ID</th></tr></thead><tbody>'
+        + model.site.map(r => `<tr><td>${esc(r.rowNo)}</td><td>${esc(r.userCode)}</td><td class="num">${esc(r.score)}</td><td>${esc(r.id)}</td></tr>`).join('')
+        + '</tbody></table>'
+      : '<div class="reconcile-empty">网站返回成功，但没有读到任何阅卷记录</div>')
+    : '<div class="reconcile-empty">还没有读到网站记录<br>请确认网站已登录、停留在本次阅卷任务，再点「重新读取网站记录」</div>';
+  if ($('gradeReconcileSummary')) $('gradeReconcileSummary').textContent = model.summary;
+  if ($('gradeReconcileLocal')) $('gradeReconcileLocal').innerHTML = localTable;
+  if ($('gradeReconcileSite')) $('gradeReconcileSite').innerHTML = siteTable;
+  if ($('gradeReconcileLocalCount')) $('gradeReconcileLocalCount').textContent = model.localCount + ' 条';
+  if ($('gradeReconcileSiteCount')) $('gradeReconcileSiteCount').textContent = model.inventoryOk
+    ? model.siteCount + ' 条已阅'
+    : '未读到';
+  if (status) {
+    status.textContent = statusText || '';
+    status.className = 'reconcile-status' + (isError ? ' error' : '');
+  }
+  return model;
+}
+
+async function refreshGradeReconcile() {
+  const ticket = ++gradeReconcileTicket;
+  const btn = $('gradeReconcileRefresh');
+  if (btn) btn.disabled = true;
+  paintGradeReconcile(null, '正在只读读取网站阅卷记录…', false);
+  let inventory;
+  try {
+    if (!window.api || !window.api.siteReviewInventory) inventory = { ok: false, error: '当前环境没有提供只读盘点接口' };
+    else inventory = await window.api.siteReviewInventory();
+    if (!inventory || typeof inventory !== 'object') inventory = { ok: false, error: '网站盘点没有返回有效结果' };
+  } catch (e) {
+    inventory = { ok: false, error: (e && e.message) || String(e) };
+  }
+  if (ticket !== gradeReconcileTicket) return;
+  if (inventory.ok === true) {
+    const n = Array.isArray(inventory.rows) ? inventory.rows.length : 0;
+    paintGradeReconcile(inventory, `只读盘点完成：网站读到 ${n} 条阅卷记录。本次仅读取清单，没有改分或提交，也没有恢复尾卷。`, false);
+  } else {
+    const why = inventory.error || '网站阅卷记录读取失败';
+    paintGradeReconcile(inventory, '读取失败：' + why + '。本次没有改分；可检查网站登录状态后重试。', true);
+  }
+  if (btn) btn.disabled = false;
+}
+
+function openGradeReconcile() {
+  const box = $('gradeReconcileView');
+  if (!box) { toast('成绩核对面板没有加载，请刷新软件后重试', true, 10000); return false; }
+  box.hidden = false;
+  refreshGradeReconcile();
+  return true;
+}
+
+function closeGradeReconcile() {
+  gradeReconcileTicket++;
+  if ($('gradeReconcileView')) $('gradeReconcileView').hidden = true;
+  if ($('gradeReconcileRefresh')) $('gradeReconcileRefresh').disabled = false;
+}
+
 function openAuditLevel() {
   renderAuditLevelPicker();
   if ($('auditLevelView')) $('auditLevelView').hidden = false;
@@ -13751,6 +13831,12 @@ function bindAll() {
   // F173：⋯ → 查看网站异常记录
   if ($('btnSiteExceptions')) $('btnSiteExceptions').onclick = openSiteExceptions;
   if ($('siteExceptionClose')) $('siteExceptionClose').onclick = () => { if ($('siteExceptionView')) $('siteExceptionView').hidden = true; };
+  if ($('gradeReconcileClose')) $('gradeReconcileClose').onclick = closeGradeReconcile;
+  if ($('gradeReconcileRefresh')) $('gradeReconcileRefresh').onclick = () => refreshGradeReconcile();
+  if ($('gradeReconcileOpenSite')) $('gradeReconcileOpenSite').onclick = async () => { await openSiteForTeacherView(); };
+  if ($('gradeReconcileView')) $('gradeReconcileView').addEventListener('click', e => {
+    if (e.target === $('gradeReconcileView')) closeGradeReconcile();
+  });
   if ($('auditLevelOpts')) $('auditLevelOpts').addEventListener('click', async e => {
     const b = e.target.closest('[data-level]');
     if (!b) return;
@@ -14204,6 +14290,7 @@ function bindAll() {
   $('lightbox').onclick = e => { if (e.target === $('lightbox')) closeLightbox(); };
   document.addEventListener('keydown', e => {
     if (e.key !== 'Escape') return;
+    if ($('gradeReconcileView') && !$('gradeReconcileView').hidden) { closeGradeReconcile(); return; }
     if ($('siteExceptionView') && !$('siteExceptionView').hidden) { $('siteExceptionView').hidden = true; return; }
     if ($('auditLevelView') && !$('auditLevelView').hidden) { closeAuditLevel(); return; }
     if ($('classifyView') && !$('classifyView').hidden) { closeClassifyView(); return; }
