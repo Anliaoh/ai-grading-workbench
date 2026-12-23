@@ -11,6 +11,7 @@ const RecheckState = require('./src/recheck/state.js');
 const GradingState = require('./src/grading/state.js');
 const GradingMachine = require('./src/grading/machine.js');
 const SiteReviewIdentity = require('./src/site-review-identity.js');
+const WritebackRetryPolicy = require('./src/writeback-retry-policy.js');
 const RecordsPackage = require('./src/records/package.js');
 const SiteAdapters = require('./src/site-adapters/index.js');
 
@@ -14112,7 +14113,11 @@ async function zhixueReviewRescore(payload) {
     if (!submitted || !submitted.ok) {
       return { handled: true, ok: false, error: '智学网回评提交失败：' + ((submitted && submitted.error) || '未知错误') };
     }
-    const confirm = await siteAdapterEval('reviewConfirm', { row, score, identity: bound }, 30000);
+    // 首次写入保留完整确认窗口；此前已失败过的重试缩短等待上限，减少后台录入卡顿。
+    // 身份绑定、稳定回读 2 秒和关闭后全量复核均保持不变。
+    const isWritebackRetry = !!(rec && rec.reviewNoteAt);
+    const confirmTimeoutMs = WritebackRetryPolicy.confirmTimeoutMs({ retry: isWritebackRetry });
+    const confirm = await siteAdapterEval('reviewConfirm', { row, score, identity: bound, timeoutMs: confirmTimeoutMs }, 30000);
     if (!confirm) return { handled: true, ok: false, error: '智学网回评提交后等待回读超时' };
     if (!confirm.ok) return { handled: true, ok: false, code: confirm.code || 'review-confirm-failed', error: confirm.error || '智学网回评回读失败' };
     if (Math.abs(Number(confirm.score) - score) >= 0.001) {

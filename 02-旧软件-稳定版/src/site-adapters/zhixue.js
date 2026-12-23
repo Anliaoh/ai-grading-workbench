@@ -710,9 +710,14 @@
       // 网站会先乐观改写列表再等待服务端结果，旧版第一次读到目标值就结账，真实出现过
       // “本地记为成功、网站后来回到 0/旧分”。要求加载结束且目标分数连续不变 2 秒才算确认。
       const holdMs = 2000;
+      const requestedTimeoutMs = Number(arg && arg.timeoutMs);
+      const confirmTimeoutMs = Number.isFinite(requestedTimeoutMs)
+        ? Math.max(6000, Math.min(30000, requestedTimeoutMs))
+        : 25200;
+      const confirmStartedAt = Date.now();
       let matchedAt = 0;
       let lastGot = null;
-      for (let i = 0; i < 360; i++) {
+      while (Date.now() - confirmStartedAt < confirmTimeoutMs) {
         refresh();
         continueRecheck();
         const loading = qa('.change_content').some(el => visible(el) && /数据获取中/.test(String(el.textContent || '')));
@@ -730,7 +735,7 @@
       refresh();
       const li = reviewRows().find(el => reviewRowNo(el) === String(rowNo));
       const got = reviewRowScore(li) ?? lastGot;
-      return { ok: false, error: '回评后未能稳定回读到目标分数 ' + want + '，当前 ' + (got == null ? '未知' : got) + '（未记为成功）', row: rowNo, currentScore: got };
+      return { ok: false, error: '回评后在 ' + Math.round(confirmTimeoutMs / 100) / 10 + ' 秒内未能稳定回读到目标分数 ' + want + '，当前 ' + (got == null ? '未知' : got) + '（未记为成功）', row: rowNo, currentScore: got, timeoutMs: confirmTimeoutMs };
     }
     if (op === 'reviewClose') {
       refresh();
