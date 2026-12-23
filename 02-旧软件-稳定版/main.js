@@ -4727,10 +4727,12 @@ ipcMain.handle('session-stats', () => {
     // 所以基准用 v.done（=网站已阅−未回评的0分占位），不再用网站原始 siteDone——
     // 用 siteDone 会把"暂交0分换卷"算成速度、却把"判真分回评"漏掉，正好反了。
     // 尾卷「一卷一阅」是老师逐份确认，不是并行批改进度，仍要排除。
-    // F342（老师17:41「速度按回评录入算」）：直接用本地 rescored（真分回评写网站）数当速度基准，
-    // 不用 v.done（含网站已阅/外部卷波动）。尾卷是老师逐份确认，排除。
-    // 速度只算软件/子代理真正写回的成绩；老师手动回评、人工确认的尾卷不混进 AI 吞吐。
+    // 速度只按真正录入真分的成功写入时间统计：AI判分、教师确认都不等于已经写入；
+    // 教师定分后由软件实际录入的卷同样算一次真实录入。
     speedDone: v.canonical.speedDone,
+    // 真实录入记录：只认已有终分且落有成功写入时间戳的答卷。包含教师定分后由软件实际录入的卷，
+    // 不把“判了多少份”或“老师点过确认”冒充成录入进度；时间点供秒级刷新速度/ETA 使用。
+    writeMetrics: scoreWriteMetrics(s),
     todo: v.todo,
     total: v.total,
     hard: v.hard,
@@ -6405,11 +6407,27 @@ function offlineCounts(s) {
   return out;
 }
 
-// 只统计软件/子代理真正判出并写回的成绩：老师手动回评、尾卷逐份人工放行不计入 AI 吞吐。
-function machineSpeedRec(r) {
-  if (!r || r.score == null || isTeacherScored(r)) return false;
-  if (r.tailPred || r.tailConfirm || r.tailDirect) return false;
-  return r.offlineState ? r.offlineState === OFFLINE_RESCORED : true;
+// 已成功录入的真分：有合法终分，且离线卷带真实成功写入时间（不是本地“已批改/已确认”占位）。
+// 教师定分后进入同一回写队列、真正写完网站时也计入，口径是“录入真分的速度”。
+function writtenTrueScoreRec(r) {
+  if (!r || r.score == null || r.score === '' || !Number.isFinite(Number(r.score))) return false;
+  if (!r.offlineState) return true;
+  // 只有已完成回评的 rescored 才是一次真实写入；graded（含教师刚排队的）、
+  // hard-review/undecided 即使残留旧时间戳也不能算速度或进度。
+  return r.offlineState === 'rescored' && Number.isFinite(Date.parse(r.offlineRescoredAt || ''));
+}
+function scoreWriteMetrics(s) {
+  const recs = (s && s.records) || [];
+  const times = recs.filter(writtenTrueScoreRec).map(r => Date.parse(r.offlineRescoredAt || ''))
+    .filter(Number.isFinite).sort((a, b) => a - b);
+  return {
+    ok: true,
+    sessionId: String((s && s.id) || ''),
+    generatedAt: new Date().toISOString(),
+    count: times.length,
+    lastAt: times.length ? new Date(times[times.length - 1]).toISOString() : '',
+    recent: times.slice(-40).map(t => new Date(t).toISOString())
+  };
 }
 
 // 一路现在能不能接新活：只有「批次文件已经没了」才算这一路真的腾空了。
@@ -8199,6 +8217,7 @@ ipcMain.handle('session-offline-score', (e, p) => {
   const score = Number(p && p.score);
   if (!Number.isFinite(score)) return { ok: false, error: '分数不合法' };
   const pts = normPoints(rec.offlineRawPoints);
+  const teacherDecided = rec.offlineResolvedBy === '教师' || /教师/.test(String(rec.source || ''));
   rec.aiScore = score;
   rec.score = score;
   // F155b（2026-12-08 09:56，老师追问「为什么还有 AI 判断」）：补分落库原来直接
@@ -8219,7 +8238,9 @@ ipcMain.handle('session-offline-score', (e, p) => {
       rec.reason = bits.length ? `AI 已判分：${bits.join('；')}` : 'AI 已判分（子代理理由未落库，请点开原卷核对）';
     }
   }
-  rec.source = OFFLINE_DONE_SRC;
+  // 教师先定分、软件随后实际录入的卷仍是教师分，不能结案时改写成“AI离线补分”。
+  // 保留来源既为速度/统计如实归属，也防止复核逻辑把教师分当成AI分再处理。
+  rec.source = teacherDecided ? '教师回评' : OFFLINE_DONE_SRC;
   rec.pendingReview = false;
   rec.siteSubmitted = true;
   rec.siteSubmitState = 'submitted';
@@ -9206,7 +9227,8 @@ ipcMain.handle('offline-status', () => {
     lanes,
     batchSize: offlineBatchSize(cfg),
     counts,
-    speedDone: s.records.filter(machineSpeedRec).length,
+    speedDone: s.records.filter(writtenTrueScoreRec).length,
+    writeMetrics: scoreWriteMetrics(s),
     laneState,
     activeLanes: scoringPending > 0 ? laneState.filter(x => Number(x.pending) > 0).length : 0,
     onlineActive: scoringPending > 0 ? laneState.filter(x => Number(x.pending) > 0 && x.online).length : 0,
@@ -9846,7 +9868,7 @@ function buildViewCore(s) {
     collectTarget: canonicalCollectTarget,
     classifyCovered: s.archived ? 0 : classifyCovered,
     classifyTotal: s.archived ? 0 : classifyTotal,
-    speedDone: s.records.filter(machineSpeedRec).length,
+    speedDone: s.records.filter(writtenTrueScoreRec).length,
     progress: total > 0 ? Math.min(1, canonicalFinalDone / total) : 0,
     statusLabel: canonicalStatus
   };
@@ -11959,12 +11981,13 @@ ipcMain.handle('session-review-score', (e, p) => {
   // 之前这么做会跳过回评，网站上的 0 分一分没改，老师以为定了分其实分丢了（§21.3①）。
   // 正确做法：落到 GRADED + offlineScore，让 offline-rescore-plan 把它捞进回评队列，
   // 主循环把真分写回网站、session-offline-score 结案后，才算这一份走完。
-  if (rec.offlineState === OFFLINE_UNDECIDED && p && p.siteReviewed) {
+  const queuedAfterTeacherScore = rec.offlineState === OFFLINE_UNDECIDED || rec.offlineState === OFFLINE_HARD_REVIEW;
+  if (queuedAfterTeacherScore && p && p.siteReviewed) {
     // 核对页已经走完网站回评，直接结案
     rec.offlineState = OFFLINE_RESCORED;
     rec.offlineRescoredAt = new Date().toISOString();
     rec.offlineResolvedBy = '教师';
-  } else if (rec.offlineState === OFFLINE_UNDECIDED) {
+  } else if (queuedAfterTeacherScore) {
     rec.offlineState = OFFLINE_GRADED;
     rec.offlineScore = score;
     rec.offlineResolvedBy = '教师';

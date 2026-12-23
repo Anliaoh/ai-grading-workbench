@@ -1333,6 +1333,7 @@ let liveStatsBusy = false;
 let fullStatsInFlight = false;
 function applyLiveStats(st) {
   if (!st || !st.ok || !currentView || currentView.archived) return;
+  rememberWriteMetrics(st);
   noteDoneSample(st.speedDone != null ? st.speedDone : st.done);
   Object.assign(currentView, {
     recheckTodo: st.recheckTodo, boxRedraw: st.boxRedraw,
@@ -1434,6 +1435,7 @@ async function refreshStatsInner(force) {
   try { st = await window.api.sessionStats(); } catch (e) { return null; }
   if (!st || !st.ok) return null;
   lastStatsAt = now;
+  rememberWriteMetrics(st);
   // 记一次「可计速度」采样：和主数字同源，但扣掉尾卷「一卷一阅」的逐份确认。
   // 尾卷是老师一份份点过去的，不是 8 路并行批改进度，算进去会把速度做成假脉冲。
   noteDoneSample(st.speedDone != null ? st.speedDone : st.done);
@@ -2887,6 +2889,12 @@ async function locatePaperForCheck(no, rec) {
   return { ok: true, paper: cur };
 }
 
+// 难卷是主进程待回写队列里的合法状态：教师先落分排队，软件按唯一一条回写通道串行录入。
+// 不能在核对页直接抢网站——那会和正在运行的回写批次同时操作同一张答题卡。
+function queuesForOfflineWrite(rec) {
+  return !!(rec && (rec.offlineState === 'undecided' || rec.offlineState === 'hard-review'));
+}
+
 // 提交一份核对决定：AI分通过只确认本地；教师改分要先跳到对应答题卡核对卷号再提交
 async function applyDecision(no, act, scoreOverride, teacherComment = '', annotations = [], all = false, pointTag = null) {
   if (!viewedItems.has(no)) { toast('请先在核对窗口查看这份原卷', true); return false; }
@@ -2902,28 +2910,32 @@ async function applyDecision(no, act, scoreOverride, teacherComment = '', annota
   if (!Number.isFinite(score)) { toast('AI 没有给出分数，难卷请用教师打分', true); return false; }
 
   let submitted = '';
+  const queuedForWrite = act === 'correct' && queuesForOfflineWrite(rec);
   if (act === 'correct') {
-    // F281（2026-12-10 假成功bug）：原先用 siteAlreadyHasScore(rec,score) 拿**本地分**当网站分，
-    // 本地分==目标分就跳过网站提交→今天170份"本地有真分、网站还是0"被误判"网站已是这个分"直接跳过，
-    // 假成功写回。改为一律走 siteReviewRescore；它在提交后回读回评表同一行，确认分数确实变成目标分才算成功。
-    const reviewed = await siteReviewRescore(no, score, rec);
-    if (!reviewed.ok) { toast(reviewed.error, true); return false; }
-    submitted = `已通过网站回评将 ${score} 分改到答题卡 ${no}；`;
+    if (queuedForWrite) {
+      // 教师分先持久落 GRADED，不碰网站。随后的自动回写/看门狗会按 offline-rescore-plan 串行录入，
+      // 写完并逐份回读通过后才变 rescored；这段时间界面会显示待回写，不会假装已录完。
+      submitted = `已记下教师分 ${score} 分，已加入待回写队列，将由软件按顺序录入网站；`;
+    } else {
+      // F281（2026-12-10 假成功bug）：不能拿本地分当网站分跳过提交；必须回读确认。
+      const reviewed = await siteReviewRescore(no, score, rec);
+      if (!reviewed.ok) { toast(reviewed.error, true); return false; }
+      submitted = `已通过网站回评将 ${score} 分改到答题卡 ${no}；`;
+    }
   }
-  // 改分已经通过网站回评提交，写回时用 session-review-score：
-  // 它会保留 siteSubmitted=true，并同样保存教师意见、标注、闸门状态和新意见复核标记。
+  // 已直接回评的卷传 siteReviewed:true；待写队列里的难卷不传，让主进程保持 GRADED+offlineScore。
+  // 两条路都保存教师意见、标注、闸门状态和新意见复核标记。
   const r = act === 'confirm'
     ? await window.api.sessionConfirm({ no, teacherComment, annotations, all, pointTag })
     : await window.api.sessionReviewScore({ no, score, reason: '教师看原卷后核对改分', teacherComment, annotations, all, pointTag,
-        // 核对页改分已经由 siteReviewRescore 写回网站，主进程别再把它塞进回评队列重录一遍
-        siteReviewed: true });
+        siteReviewed: !queuedForWrite });
   if (!r.ok) { toast(r.error, true); return false; }
   // F224（老师要求）：三类改分（核对卷/难卷/尾卷）产生判例导致的复核，都要明确提醒进二评，
   // 不能只说"标出N份待复核"——软件绝不自己按判例改分（那等于绕过二评、AI 自己给自己打分）。
   const fbTip = r.feedbackCount
     ? `；已标出 ${r.feedbackCount} 份同类卷待按判例复核——请重开 WorkBuddy 会话进二评，由新子代理复核（软件不会自己改分）`
     : '';
-  toast(submitted + (act === 'confirm' ? '已确认，没问题' : '已按教师分通过') + fbTip, false, r.feedbackCount ? 8000 : undefined);
+  toast(submitted + (act === 'confirm' ? '已确认，没问题' : queuedForWrite ? '正在排队' : '已按教师分通过') + fbTip, false, r.feedbackCount ? 8000 : undefined);
   await refreshSession();
   return true;
 }
@@ -2944,18 +2956,22 @@ async function submitReviewScore(no) {
     : null;
   const note = String((noteEl && noteEl.value) || '').trim();
   const finalScore = clampMaxScore(roundStep(score, cfg.scoreStep));
-  // F281：不再用 siteAlreadyHasScore（拿本地分当网站分→假成功跳过提交）。一律走 siteReviewRescore；
-  // 它内部 review:true 对 0 分不硬等确认框，并会在提交后回读回评表同一行，确认分数真变了才返回成功。
-  const reviewed = await siteReviewRescore(no, finalScore, rec);
-  if (!reviewed.ok) { toast(reviewed.error || '回评失败', true); return; }
+  const queuedForWrite = queuesForOfflineWrite(rec);
+  if (!queuedForWrite) {
+    // 已出分的抽查/复核改分才当场回评；AI判不了的难卷先入库排队，避免与自动回写抢网站。
+    const reviewed = await siteReviewRescore(no, finalScore, rec);
+    if (!reviewed.ok) { toast(reviewed.error || '回评失败', true); return; }
+  }
   const r = await window.api.sessionReviewScore({
     no, score: finalScore,
     reason: note ? '教师看原卷后回评难卷：' + note : '教师看原卷后回评难卷',
     teacherComment: note || rec.teacherComment || '', annotations: rec.annotations || [],
-    siteReviewed: true
+    siteReviewed: !queuedForWrite
   });
   if (!r.ok) { toast(r.error || '回评写回失败', true); return; }
-  toast(`已将 ${finalScore} 分回评提交到答题卡 ${no}`);
+  toast(queuedForWrite
+    ? `已记下教师分 ${finalScore} 分，已加入待回写队列，将由软件按顺序录入答题卡 ${no}`
+    : `已将 ${finalScore} 分回评提交到答题卡 ${no}`);
   await refreshSession();
 }
 
@@ -4954,7 +4970,7 @@ function rescorePaceMs(recs) {
   if (ts.length < 2) return 0;
   return (ts[ts.length - 1] - ts[0]) / (ts.length - 1);
 }
-function gradingSpeedText() {
+function legacyGradingSpeedText() {
   const rate = doneRatePerMin();
   const swapTxt = siteSwap.n >= 3 ? `（换卷 ${(siteSwap.avgMs / 1000).toFixed(1)} 秒/份）` : '';
   const rateTxt = rate > 0 ? `约 ${fmtRate(rate)} 份/分钟${swapTxt}` : '';
@@ -4992,7 +5008,7 @@ function gradingSpeedText() {
 }
 
 // 完整口径放悬浮说明里，不占版面
-function gradingSpeedTitle() {
+function legacyGradingSpeedTitle() {
   const rate = doneRatePerMin();
   const rateTxt = rate > 0
     ? `近 3 分钟 AI 真分写回净增 ${fmtRate(rate)} 份/分钟`
@@ -5006,6 +5022,109 @@ function gradingSpeedTitle() {
   const scope = '只统计本次开始后由 AI 判完并写回的真分；教师回评/定分、尾卷人工确认、已过卷占位均不计入';
   if (!off) return `${rateTxt}；${scope}；单份耗时只统计本次开始后的 evalMs，中断后重新开始会清零`;
   return `${rateTxt}；${scope}；判分均耗=子代理自报从看图到得出结论（有 ${judged} 份样本，取近 20 份平均）；写回间隔=相邻两次 AI 真分写完的时间间隔（近 ${Math.min(20, off)} 份），不是单次数据库写入延时，也不含排队等待；本轮均值=本次全部 AI 已写回份的平均写回间隔（${off} 份）；换卷耗时另看“换卷”`;
+}
+
+// ---------- 真实录入速度（离线模式唯一口径）----------
+// 不用 AI 判定的速率，也不从页面计数差值猜速度：只用主进程记录的、已成功写入网站真分的完成时间。
+// 教师先定分排队的卷，在软件实际回写成功后才拿到 offlineRescoredAt，因此也自然计入；排队等待不计入。
+let liveWriteMetrics = { ok: false, sessionId: '', generatedAt: '', count: 0, lastAt: '', recent: [] };
+function normalizeWriteMetrics(wm) {
+  const recent = (Array.isArray(wm && wm.recent) ? wm.recent : [])
+    .map(v => Number.isFinite(Number(v)) ? Number(v) : Date.parse(String(v || '')))
+    .filter(Number.isFinite).sort((a, b) => a - b);
+  let lastMs = Date.parse(String((wm && wm.lastAt) || ''));
+  if (!Number.isFinite(lastMs)) lastMs = recent.length ? recent[recent.length - 1] : 0;
+  return {
+    ok: true,
+    sessionId: String((wm && wm.sessionId) || ''),
+    generatedAt: String((wm && wm.generatedAt) || ''),
+    count: Math.max(0, Number(wm && wm.count) || recent.length),
+    lastAt: lastMs ? new Date(lastMs).toISOString() : '',
+    recent: recent.slice(-40).map(t => new Date(t).toISOString())
+  };
+}
+function rememberWriteMetrics(st) {
+  const wm = st && st.writeMetrics;
+  if (!wm || !wm.ok) return false;
+  const next = normalizeWriteMetrics(wm);
+  const prev = liveWriteMetrics;
+  // 轻量轮询与整包刷新可能并发返回：同一会话只接受不早于已应用快照的结果。
+  if (prev.ok && prev.sessionId && next.sessionId === prev.sessionId) {
+    const nt = Date.parse(next.generatedAt || ''), pt = Date.parse(prev.generatedAt || '');
+    if (Number.isFinite(nt) && Number.isFinite(pt) && nt < pt) return false;
+  }
+  liveWriteMetrics = next;
+  return true;
+}
+function writeMetricsFromLoadedSession() {
+  const recs = (currentSession && currentSession.records) || [];
+  const times = recs.filter(r => r && r.score != null && r.score !== '' && Number.isFinite(Number(r.score)))
+    .map(r => Date.parse(String(r.offlineRescoredAt || ''))).filter(Number.isFinite).sort((a, b) => a - b);
+  return normalizeWriteMetrics({
+    sessionId: String((currentSession && currentSession.id) || ''),
+    count: times.length,
+    lastAt: times.length ? new Date(times[times.length - 1]).toISOString() : '',
+    recent: times.slice(-40).map(t => new Date(t).toISOString())
+  });
+}
+function activeWriteMetrics() {
+  return liveWriteMetrics.ok ? liveWriteMetrics : writeMetricsFromLoadedSession();
+}
+function writeSpeedStats(metrics) {
+  const m = metrics || activeWriteMetrics();
+  const ts = ((m && m.recent) || []).map(v => Date.parse(v)).filter(Number.isFinite).sort((a, b) => a - b);
+  const lastAtMs = ts.length ? ts[ts.length - 1] : Date.parse((m && m.lastAt) || '') || 0;
+  const count = Math.max(0, Number(m && m.count) || 0);
+  if (ts.length < 2) return { ok: false, count: Math.max(count, ts.length), lastAtMs, sample: 0, avgGapMs: 0, ratePerMin: 0 };
+  // 最多取最近 20 个间隔（21 个完成时间点），相邻间隔的真实平均就是这批写入的吞吐。
+  const pts = ts.slice(-21);
+  const gaps = [];
+  for (let i = 1; i < pts.length; i++) if (pts[i] > pts[i - 1]) gaps.push(pts[i] - pts[i - 1]);
+  if (!gaps.length) return { ok: false, count: Math.max(count, ts.length), lastAtMs, sample: 0, avgGapMs: 0, ratePerMin: 0 };
+  const avgGapMs = gaps.reduce((a, b) => a + b, 0) / gaps.length;
+  return { ok: true, count: Math.max(count, ts.length), lastAtMs, sample: gaps.length, avgGapMs, ratePerMin: 60000 / avgGapMs };
+}
+function fmtWallClock(ms) {
+  if (!Number.isFinite(Number(ms)) || Number(ms) <= 0) return '—';
+  const d = new Date(Number(ms));
+  const p = n => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function gradingSpeedText() {
+  if (!offlineOn()) return legacyGradingSpeedText();
+  const sp = writeSpeedStats(activeWriteMetrics());
+  if (!sp.count) return '—';
+  if (!sp.ok) return `已录入 ${sp.count} 份真分 · 暂未形成两次写入间隔`;
+  return `真实录入 约 ${fmtRate(sp.ratePerMin)} 份/分钟 · 最后写入 ${fmtWallClock(sp.lastAtMs)}`;
+}
+function gradingSpeedTitle() {
+  if (!offlineOn()) return legacyGradingSpeedTitle();
+  const sp = writeSpeedStats(activeWriteMetrics());
+  const scope = '只统计已经成功写入网站真分并记录完成时间的答卷：包含 AI 判分后的实际录入和教师定分后由软件排队实际录入的答卷；不含 AI 思考/判分耗时、等待老师时间、0 分过卷占位和待回写数量';
+  if (!sp.count) return `${scope}；目前还没有真实分数写入，不给假速度`;
+  if (!sp.ok) return `已真实写入 ${sp.count} 份，但目前不足两次写入，暂不能计算稳定速率；${scope}`;
+  return `按最近 ${sp.sample} 次真实写入的平均间隔 ${fmtPerPaper(sp.avgGapMs)} 计算，约 ${fmtRate(sp.ratePerMin)} 份/分钟；最后一份实际写入成功于 ${fmtWallClock(sp.lastAtMs)}；${scope}`;
+}
+
+function offlineWriteEtaInfo(status) {
+  const cv = canonicalView(currentView || {});
+  const judging = Math.max(0, Number(cv.queued) || 0);
+  const rescoring = Math.max(0, Number(cv.awaitingRescore) || 0);
+  const undecided = Math.max(0, Number(cv.awaitingTeacher) || 0);
+  const tailN = Math.max(0, Number(cv.tailPending) || 0);
+  const pending = judging + rescoring;
+  const todo = Math.max(0, Number(cv.todo) || 0);
+  if (!pending) return { done: true, pending: 0, judging: 0, rescoring: 0, undecided, tailN, todo };
+  if (status) rememberWriteMetrics(status);
+  const speed = writeSpeedStats(activeWriteMetrics());
+  const etaAtMs = speed.ok ? speed.lastAtMs + rescoring * speed.avgGapMs : 0;
+  return {
+    done: false, pending, judging, rescoring, undecided, tailN, todo,
+    confident: !!speed.ok, speed, lastWriteMs: speed.lastAtMs || 0, etaAtMs,
+    basis: speed.ok
+      ? `最近 ${speed.sample} 个真实写入间隔平均 ${fmtPerPaper(speed.avgGapMs)}；预计时间 = 最后一次实际写入 ${fmtWallClock(speed.lastAtMs)} + 待回写 ${rescoring} 份 × 实测间隔`
+      : '真实写入样本不足两笔，暂不预计完成时间'
+  };
 }
 
 // ---------- 预计完成时间 ----------
@@ -5103,7 +5222,7 @@ function onlineEtaInfo() {
   const sec = todo * (avg || 30);
   return { done: false, pending: todo, sec, basis: avg ? `单份评分 ${fmtEtaDur(avg)}` : '还没有实测速度，暂按每份 30 秒估' };
 }
-function renderEta(status) {
+function renderEtaLegacy(status) {
   const chip = $('etaChip'), line = $('offlineEta');
   if (!chip && !line) return;
   // 离线池还有活就按「多路并行」算；切到尾卷模式（最后十几份用软件自己判）就按单路算
@@ -5199,6 +5318,73 @@ function renderEta(status) {
   ].filter(Boolean).join('；');
   if (chip) chip.title = title;
   if (line) line.title = title;
+}
+// 离线模式预计完成时间只拥抱实测：没有两笔真实写入就不报时间；AI 还在判的份数单独列明、不假装能预测。
+function renderEta(status) {
+  if (!offlineOn()) { renderEtaLegacy(status); return; }
+  const chip = $('etaChip'), line = $('offlineEta');
+  if (!chip && !line) return;
+  const cvNow = canonicalView(currentView || {});
+  if (cvNow.collecting && currentView && !currentView.archived && currentView.phase !== 'done') {
+    const cap = Math.max(0, Number(cvNow.collectTarget) || 0);
+    const passed = Math.max(0, Number(cvNow.passed) || 0);
+    const left = Math.max(0, cap - passed);
+    const txt = left > 0 ? `正在收集原卷 · 待收集 ${left} 份（只下载不判分，收集完成再分8路判分）` : '收集完成 · 待分8路判分';
+    if (chip) { chip.textContent = txt; chip.hidden = false; }
+    if (line) { line.textContent = txt; line.hidden = false; }
+    return;
+  }
+  const info = offlineWriteEtaInfo(status);
+  if (chip) chip.hidden = false;
+  if (line) line.hidden = false;
+  if (info.done) {
+    const c0 = canonicalView(currentView || {});
+    const teacherLeft = Math.max(0, Number(c0.awaitingTeacher) || 0);
+    const tailLeft = Math.max(0, Number(c0.tailPending) || 0);
+    let txt = '本轮批改已完成';
+    if (Number(c0.todo) > 0) {
+      const waits = [];
+      if (teacherLeft > 0) waits.push(`待老师定分 ${teacherLeft} 份`);
+      if (tailLeft > 0) waits.push(`待确认尾卷 ${tailLeft} 份`);
+      txt = `AI 批改已结束${waits.length ? ' · ' + waits.join('、') : ` · 待批改 ${c0.todo} 份`}`;
+    }
+    if (chip) { chip.textContent = txt; chip.hidden = false; }
+    if (line) { line.textContent = txt; line.hidden = false; }
+    return;
+  }
+  const sp = info.speed || writeSpeedStats(activeWriteMetrics());
+  let txt = '';
+  if (Number(info.rescoring) <= 0 && Number(info.judging) > 0) {
+    txt = `AI 判分中 · 待AI判 ${info.judging} 份 · 暂无待回写真分，不估算判分时间`;
+    if (sp.ok) txt += ` · 最后写入 ${fmtWallClock(sp.lastAtMs)}`;
+  } else if (!info.confident) {
+    const bits = [`正在录入真分 ${info.rescoring} 份`];
+    if (sp.lastAtMs) bits.push(`已写入 ${sp.count} 份 · 最后写入 ${fmtWallClock(sp.lastAtMs)}`);
+    else bits.push('尚无真实写入');
+    bits.push('样本不足两笔，暂不预计完成时间');
+    if (Number(info.judging) > 0) bits.push(`另有 ${info.judging} 份待AI判分，不计时`);
+    txt = bits.join(' · ');
+  } else {
+    const eta = fmtWallClock(info.etaAtMs);
+    const overdue = info.etaAtMs < Date.now();
+    const bits = [overdue
+      ? `按最近真实写入节奏预计 ${eta} 已到点 · 仍待回写 ${info.rescoring} 份`
+      : `按最近真实写入节奏 · 预计 ${eta} 真分录完 · 待回写 ${info.rescoring} 份`];
+    bits.push(`最后写入 ${fmtWallClock(info.lastWriteMs)}`);
+    if (Number(info.judging) > 0) bits.push(`另有 ${info.judging} 份待AI判分，不计时`);
+    txt = bits.join(' · ');
+  }
+  if (chip) chip.textContent = txt;
+  if (line) line.textContent = txt;
+  const detail = [
+    `口径：${info.basis}`,
+    '只按最后一份真实写入时间和实测平均间隔预测待回写真分；不把AI判分、老师思考等待、0分过卷占位或页面倒计时当作速度',
+    info.judging ? `待AI判 ${info.judging} 份尚无实际写入时间，不并入预计` : '',
+    info.undecided ? `另有 ${info.undecided} 份待老师定分` : '',
+    info.tailN ? `另有 ${info.tailN} 份尾卷待老师确认` : ''
+  ].filter(Boolean).join('；');
+  if (chip) chip.title = detail;
+  if (line) line.title = detail;
 }
 async function refreshEta() {
   if (!offlineOn()) { renderEta(null); return; }
