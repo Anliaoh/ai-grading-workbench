@@ -89,12 +89,69 @@
     return { ok: true, identity: first };
   }
 
+  /* 回评只允许改动已绑定的那一行；重新全量盘点后核对整个列表。
+   * 除了目标学生分数必须等于 targetScore，其余学生的分数和名单都必须原样保留。
+   * 即使界面回读确认因翻页/重排而超时，调用方也能据此判断网站最终是否产生了越界副作用。 */
+  function verifyReviewOutcome(before, after, bound, targetScore) {
+    if (!Array.isArray(before) || !Array.isArray(after)) {
+      return { ok: false, code: 'review-inventory-invalid', error: '回评前后的阅卷记录盘点不完整' };
+    }
+    var expected = identityOf(bound);
+    if (!expected) return { ok: false, code: 'identity-unbound', error: '没有已绑定的学生身份，不能确认回评结果' };
+    var want = Number(targetScore);
+    if (!Number.isFinite(want)) return { ok: false, code: 'review-target-invalid', error: '回评目标分数无效' };
+    var oldRows = normalizeRows(before);
+    var nowRows = normalizeRows(after);
+    if (oldRows.length !== before.length || nowRows.length !== after.length) {
+      return { ok: false, code: 'review-inventory-invalid', error: '回评前后盘点含缺少稳定身份或分数的记录' };
+    }
+    var oldMap = {};
+    var nowMap = {};
+    var i;
+    for (i = 0; i < oldRows.length; i++) {
+      var oldKey = rowKey(oldRows[i]);
+      if (oldMap[oldKey]) return { ok: false, code: 'duplicate-row-identity', error: '回评前阅卷记录已存在重复身份' };
+      oldMap[oldKey] = oldRows[i];
+    }
+    for (i = 0; i < nowRows.length; i++) {
+      var nowKey = rowKey(nowRows[i]);
+      if (nowMap[nowKey]) return { ok: false, code: 'duplicate-row-identity', error: '回评后阅卷记录出现重复身份' };
+      nowMap[nowKey] = nowRows[i];
+    }
+    var targetKey = rowKey(expected);
+    if (!oldMap[targetKey]) return { ok: false, code: 'identity-not-found', error: '回评前盘点中找不到已绑定身份' };
+    var missing = oldRows.filter(function (row) { return !nowMap[rowKey(row)]; });
+    if (missing.length) {
+      return { ok: false, code: 'review-row-missing', error: '回评后原有阅卷记录消失或被替换（缺少 ' + missing.length + ' 条），请立即核对网站名单' };
+    }
+    var added = nowRows.filter(function (row) { return !oldMap[rowKey(row)]; });
+    if (added.length) {
+      return { ok: false, code: 'review-rows-added', error: '回评后网站新增了 ' + added.length + ' 条阅卷记录（原 ' + oldRows.length + ' 条，现 ' + nowRows.length + ' 条），可能产生重复/多余成绩，请立即核对' };
+    }
+    if (Math.abs(nowMap[targetKey].score - want) >= 0.001) {
+      return { ok: false, code: 'review-target-score-mismatch', error: '回评后绑定学生实际分数为 ' + nowMap[targetKey].score + '，目标为 ' + want, score: nowMap[targetKey].score };
+    }
+    var collateral = [];
+    for (i = 0; i < oldRows.length; i++) {
+      var row = oldRows[i];
+      if (rowKey(row) === targetKey) continue;
+      if (Math.abs(nowMap[rowKey(row)].score - row.score) >= 0.001) {
+        collateral.push({ userCode: row.userCode, before: row.score, after: nowMap[rowKey(row)].score });
+      }
+    }
+    if (collateral.length) {
+      return { ok: false, code: 'review-other-score-changed', error: '回评改动了目标以外的 ' + collateral.length + ' 条学生成绩，请立即核对网站成绩', changed: collateral };
+    }
+    return { ok: true, row: nowMap[targetKey] };
+  }
+
   return {
     normalizeRow: normalizeRow,
     normalizeRows: normalizeRows,
     identityOf: identityOf,
     rowKey: rowKey,
     verifyBoundRow: verifyBoundRow,
-    bindNewRow: bindNewRow
+    bindNewRow: bindNewRow,
+    verifyReviewOutcome: verifyReviewOutcome
   };
 });

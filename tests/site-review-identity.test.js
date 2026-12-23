@@ -48,3 +48,32 @@ test('旧行消失后出现另一行不能冒充唯一新增', () => {
   assert.equal(api.bindNewRow(before, replaced).code, 'baseline-row-missing');
   assert.equal(api.bindNewRow(before, [row('c', 3, 0)]).code, 'baseline-row-missing');
 });
+
+const withPosition = (rows) => rows.map((r, i) => ({ ...r, rowNo: i + 1 }));
+
+test('回评后学生行号移动、仅绑定学生分数变化时可以确认', () => {
+  const bound = { id: 'row-a', userCode: 'u1' };
+  const before = withPosition([row('a', 1, 0), row('b', 2, 1)]);
+  const after = withPosition([row('b', 2, 1), row('a', 1, 0.5)]);
+  const checked = api.verifyReviewOutcome(before, after, bound, 0.5);
+  assert.deepEqual(checked, { ok: true, row: { id: 'row-a', userCode: 'u1', score: 0.5, rowNo: 2 } });
+});
+
+test('回评若新增或删除任何行，即使目标分数变了也不得记为成功', () => {
+  const bound = { id: 'row-a', userCode: 'u1' };
+  const before = [row('a', 1, 0), row('b', 2, 1)];
+  const after = [row('a', 1, 0.5), row('b', 2, 1)];
+  assert.equal(api.verifyReviewOutcome(before, after, bound, 0.5).ok, true);
+  assert.equal(api.verifyReviewOutcome(before, [row('new', 9, 1), ...after], bound, 0.5).code, 'review-rows-added');
+  assert.equal(api.verifyReviewOutcome(before, [row('a', 1, 0.5)], bound, 0.5).code, 'review-row-missing');
+});
+
+test('回评误改其他学生或目标没到分均不能记为成功', () => {
+  const bound = { id: 'row-a', userCode: 'u1' };
+  const before = [row('a', 1, 0), row('b', 2, 1)];
+  const collateral = api.verifyReviewOutcome(before, [row('a', 1, 0.5), row('b', 2, 0.5)], bound, 0.5);
+  assert.equal(collateral.code, 'review-other-score-changed');
+  assert.deepEqual(collateral.changed, [{ userCode: 'u2', before: 1, after: 0.5 }]);
+  assert.equal(api.verifyReviewOutcome(before, [row('a', 1, 0), row('b', 2, 1)], bound, 0.5).code, 'review-target-score-mismatch');
+  assert.equal(api.verifyReviewOutcome(before, [row('a', 1, 0.5), { id: 'bad' }], bound, 0.5).code, 'review-inventory-invalid');
+});

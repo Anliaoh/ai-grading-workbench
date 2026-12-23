@@ -408,9 +408,26 @@ function ledgerIssueOf(v) {
   return r && r.anomalous && !(v && v.archived) ? r : null;
 }
 
+function writebackQuarantineOf(v) {
+  const c = canonicalView(v);
+  return c && Array.isArray(c.writebackQuarantine) && c.writebackQuarantine.length ? c.writebackQuarantine : null;
+}
+
 function renderLedgerBanner(v) {
   const el = $('ledgerBanner');
   if (!el) return null;
+  const quarantined = writebackQuarantineOf(v);
+  if (quarantined) {
+    el.hidden = false;
+    el.className = 'gate-banner ledger-banner bad';
+    if ($('ledgerTitle')) $('ledgerTitle').textContent = `自动回写已锁定：${quarantined.length} 份需要核对网站成绩`;
+    if ($('ledgerDesc')) {
+      const q = quarantined[0];
+      $('ledgerDesc').textContent = `提交后的全表核验未通过，软件已停止自动回写和重试，未把本次操作记为成功。${String(q.error || q.code || '请核对网站记录')}。请先在智学网核对相关学生成绩；不要解除锁定后直接重试。`;
+    }
+    return null; // 不把隔离当成普通台账差异：优先显示并等待人工核对。
+  }
+  if (el.classList) el.classList.remove('bad');
   const r = ledgerIssueOf(v);
   el.hidden = !r;
   if (r) {
@@ -425,6 +442,7 @@ function sessionCountText(v) {
   const c = canonicalView(view);
   if (!c.total) return '';
   if (c.collecting) return `原卷已收 ${c.passed}/${c.total}`;
+  if (writebackQuarantineOf(view)) return '自动回写已锁定 · 请先核对网站相关学生成绩';
   const r = ledgerIssueOf(view);
   if (r) return `本机已核对 ${r.localFinalDone}/${r.total} · 网站已阅 ${r.siteDone}/${r.total} · 多出 ${r.unattributedSite} 条待核对`;
   return `已批改 ${c.finalDone}/${c.total} · 待批改 ${c.todo}`;
@@ -8099,6 +8117,7 @@ async function mainAction() {
   if (act.kind === 'rescore') {
     const st = await offlineRescoreBatch(999);
     if (st.busy) toast('回评正在写，请稍等', false, 2500);
+    else if (st.integrityHeld) toast('自动回写已锁定，本次没有继续提交：' + (st.stopped || '请先核对网站成绩'), true, 15000);
     else if (st.done) toast(`离线补分：已写回 ${st.done} 份` + (st.fail ? `，${st.fail} 份没写进去` : ''));
     else if (st.fail) toast(`${st.fail} 份没写进去，请检查阅卷窗口登录和回评列表`, true);
     await refreshSession();
@@ -8318,6 +8337,15 @@ function updateStartButton() {
     b.title = '本任务已归档，不能再操作阅卷网站；请新建任务';
     b.classList.remove('main-act-judge');
     if ($('btnAuditNow')) { $('btnAuditNow').disabled = true; $('btnAuditNow').title = '任务已归档，不能抽检'; }
+    return;
+  }
+  const quarantined = writebackQuarantineOf(currentView);
+  if (b && quarantined) {
+    b.dataset.act = 'writeback-quarantined';
+    b.disabled = true;
+    b.textContent = `自动回写已锁定（${quarantined.length} 份待核对）`;
+    b.title = '提交后的全表核验未通过；软件不会再自动提交/重试。请先在智学网核对相应学生成绩：' + String(quarantined[0].error || quarantined[0].code || '');
+    b.classList.remove('main-act-judge');
     return;
   }
   if (b) {
@@ -9434,6 +9462,8 @@ async function bindSiteReviewRowAfterSubmit(recNo) {
 
 let rescoreBatchRunning = false;
 async function offlineRescoreBatch(limit) {
+  const held = writebackQuarantineOf(currentView);
+  if (held) return { done: 0, fail: 0, dropped: 0, total: 0, integrityHeld: true, stopped: '任务已锁定：请先核对网站成绩' };
   if (tailStageOwnsSite()) return { done: 0, fail: 0, dropped: 0, total: 0, stopped: 'tail-stage', busy: false };
   if (rescoreBatchRunning) return { done: 0, fail: 0, dropped: 0, total: 0, stopped: 'busy', busy: true };
   rescoreBatchRunning = true;
@@ -9445,6 +9475,11 @@ async function offlineRescoreBatchImpl(limit) {
   let plan = null;
   try { plan = await window.api.offlineRescorePlan(); } catch (e) { plan = null; }
   if (!plan || !plan.ok) { st.stopped = (plan && plan.error) || '读离线队列失败'; return st; }
+  if (Number(plan.quarantineCount) > 0 || (Array.isArray(plan.quarantined) && plan.quarantined.length)) {
+    st.integrityHeld = true;
+    st.stopped = '任务已锁定：存在回写提交后未能证明全表未改他人的记录，请先核对网站成绩';
+    return st;
+  }
   // 原来每批只录 rollSize（8 路=8 份），录入时软件会离开阅卷页，恢复一次就是 3 秒左右，
   // 100 份要恢复十几次。现在只要判分已经攒出 backlog，就把这一批扩到「两路一轮」；
   // 仍是「够一路一轮就录」，不会为了凑批推迟第一次回评。过完卷/全掉线时照旧全录。
@@ -9473,9 +9508,24 @@ async function offlineRescoreBatchImpl(limit) {
       // 与其为了这一份把整轮挂死，不如记成失败、继续下一份。
       const rr = await withTimeout(siteReviewRescore(it.no, it.score, rec, true), 150000, '回评' + String(it.no).slice(0, 8));
       r = rr && rr.__timeout
-        ? { ok: false, error: '回评这一步超时（网页没响应），先跳过这一份' }
+        ? { ok: false, code: 'review-call-timeout', localUncertain: true, error: '回评调用等待超时，主进程操作是否已提交尚不确定；已锁定写回，不能自动重试' }
         : rr;
-    } catch (e) { r = { ok: false, error: e.message }; }
+    } catch (e) { r = { ok: false, code: 'review-call-exception', localUncertain: true, error: '回评调用异常，主进程操作是否已提交尚不确定；已锁定写回：' + String((e && e.message) || e) }; }
+    if (r && !r.ok && (r.quarantined || r.localUncertain)) {
+      // 主进程已落库的情况不再重复写。渲染层超时/异常可能只是不再等待主进程，
+      // 实际提交仍可能继续，因此必须通过持久隔离让重启后也不会自动重试。
+      if (r.localUncertain && !r.quarantined) {
+        try {
+          await window.api.sessionOfflineScore({ no: it.no, failNote: r.error, generation: it.generation,
+            quarantine: true, quarantineCode: r.code || 'review-call-unconfirmed' });
+        } catch (e) {}
+      }
+      st.identityBlocked = true;
+      st.integrityHeld = true;
+      st.identityCode = String(r.code || 'post-submit-unverified');
+      st.stopped = String(r.error || '回写提交后的全表核对未通过，已锁定自动回写');
+      break;
+    }
     if (r && !r.ok && /^(identity-|site-review-identity-|review-inventory)/.test(String(r.code || ''))) {
       // 目标学生无法证明时绝不再猜行号，也不把这种保护性停下记成一份“失败回写”去递增代号。
       st.identityBlocked = true;
@@ -10285,6 +10335,15 @@ async function offlineStep(paper) {
     const cap = (feedDone || deadLong) ? plan.items.length : (Number(plan.rollSize) || offlineBatchN());
     if (deadLong && !feedDone) toast(`离线子代理全掉线（${laneState.online}/${laneState.lanes} 路在线），先把已判的 ${plan.items.length} 份录回网站；没判的会交回老师`, true);
     const st = await offlineRescoreBatch(cap);
+    if (st && st.integrityHeld) {
+      running = false;
+      const qmsg = '自动回写已锁定，不会再自动提交或重试：' + String(st.stopped || '请先在智学网核对相关学生成绩');
+      toast(qmsg, true, 20000);
+      try { await refreshSession(); } catch (e) {}
+      try { await refreshStats(true); } catch (e) {}
+      updateStartButton();
+      return 'integrity-hold';
+    }
     if (st && st.identityBlocked) {
       // 旧记录没有交卷时的网站行绑定，或绑定已对不上：暂停自动回写并明确告知，不能用旧序号继续猜。
       if (window.__offlineIdentityPauseMsg !== st.stopped) {
@@ -10672,6 +10731,13 @@ async function runGradingLoop(opts = {}) {
   const collectStageEntry = collectPipelineStage();
   if (recheckRunning && !atTailPause() && !collectStageEntry) { toast('复核还没跑完，先等它判完再继续批改', true); return; }
   if (!currentSession || (currentView && currentView.phase === 'done')) { toast('请先通过阅卷向导新建任务', true); return; }
+  const quarantineAtEntry = writebackQuarantineOf(currentView);
+  if (quarantineAtEntry) {
+    running = false;
+    toast('自动回写已锁定，本次没有继续提交：' + String(quarantineAtEntry[0].error || quarantineAtEntry[0].code || '请先核对网站成绩'), true, 20000);
+    updateStartButton();
+    return;
+  }
   const ledgerAtEntry = ledgerIssueOf(currentView);
   if (ledgerAtEntry) { toast(ledgerAtEntry.message, true, 15000); updateStartButton(); return; }
   // 所有自动续跑路径的最后一道闸：没有 WorkBuddy 评分会话就不读卷、不过卷、不写占位。
@@ -10761,6 +10827,13 @@ async function runGradingLoop(opts = {}) {
       // 回评批次结束时 offlineRescoreBatchImpl 已做过完整刷新；紧接着的主循环
       // 不再马上重复拉一次整包会话。距上次完整渲染超过 1 秒才在这里补刷新。
       if (!lastFullRefreshAt || Date.now() - lastFullRefreshAt >= 1000) await refreshSession();
+      const quarantineInLoop = writebackQuarantineOf(currentView);
+      if (quarantineInLoop) {
+        running = false;
+        updateStartButton();
+        toast('自动回写已锁定，已停止批改和自动重试：' + String(quarantineInLoop[0].error || quarantineInLoop[0].code || '请先核对网站成绩'), true, 20000);
+        break;
+      }
       const ledgerInLoop = ledgerIssueOf(currentView);
       if (ledgerInLoop) {
         running = false;
@@ -13249,10 +13322,10 @@ function bindAll() {
       // 回评写网站由独立看门狗驱动；只在主循环没在跑（静态判分/整轮停等）时兜底。
       // 主循环 running 时由它独占录分：否则看门狗先拿到锁，主循环下一轮会拿到 busy，
       // 旧代码把 busy 当“中断”并 restoreMarkingView()，等于每 5 秒把老师从回评记录踢回阅卷页。
-      if (!running && !apiAutoPaused && !tailStageOwnsSite()) {
+      if (!running && !apiAutoPaused && !tailStageOwnsSite() && !writebackQuarantineOf(currentView)) {
         let plan = null;
         try { plan = await window.api.offlineRescorePlan(); } catch (e) {}
-        if (plan && plan.ok && Array.isArray(plan.items) && plan.items.length) {
+        if (plan && plan.ok && !(plan.quarantineCount > 0) && Array.isArray(plan.items) && plan.items.length) {
           await offlineRescoreBatch(Math.min(16, plan.items.length));
         }
       }
@@ -13707,6 +13780,11 @@ function bindAll() {
   if ($('offlineOn')) $('offlineOn').onchange = async () => {
     syncOfflineUI();
     const on = $('offlineOn').checked;
+    if (writebackQuarantineOf(currentView)) {
+      syncOfflineUI();
+      toast('自动回写已锁定：请先在智学网核对相关学生成绩，当前不会继续回写或退回记录', true, 15000);
+      return;
+    }
     cfg.offline = { ...(cfg.offline || {}), enabled: on };
     try { await window.api.writeConfig(collectConfig()); } catch (e) {}
     if (on) {

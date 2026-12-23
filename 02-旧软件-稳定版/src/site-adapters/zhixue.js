@@ -677,7 +677,12 @@
       // 绝不能算就绪：旧版用 `i >= 7` 兜底，约半秒就带着未稳定的选中状态去提交，
       // 真实考试出现过写到邻行、没有落库却先读到旧值。现在只接受连续稳定观察到
       // “选中行=目标行，输入值=该行原分”，绝不降级放行。
-      const stableNeed = 10;
+      // 普通定位沿用约0.7秒的界面稳定门槛；回写后的最终回读由主进程显式要求≥2.1秒，
+      // 不能用提交确认框的短暂乐观值给最终结账背书。
+      const requestedStableMs = Number(arg && arg.stableMs);
+      const stableTargetMs = Number.isFinite(requestedStableMs) && requestedStableMs >= 700
+        ? Math.min(10000, requestedStableMs) : 700;
+      const stableNeed = Math.max(10, Math.ceil(stableTargetMs / 70));
       let scoreReadyStreak = 0;
       for (let i = 0; i < 250; i++) {
         await sleep(70);
@@ -689,8 +694,9 @@
         const inputScore = selected ? Number(String(input.value == null ? '' : input.value).trim()) : NaN;
         const valueMatches = selected && rowScore != null && Number.isFinite(inputScore) && Math.abs(inputScore - Number(rowScore)) < 0.001;
         const identityMatches = !wantIdentity || (selected && reviewPageHasIdentity(wantIdentity).rowNo === rowNo);
-        if (valueMatches && identityMatches) scoreReadyStreak++; else scoreReadyStreak = 0;
-        if (valueMatches && identityMatches && scoreReadyStreak >= stableNeed) {
+        const readyForFinal = valueMatches && identityMatches && !reviewLoading();
+        if (readyForFinal) scoreReadyStreak++; else scoreReadyStreak = 0;
+        if (readyForFinal && scoreReadyStreak >= stableNeed) {
           return { ok: true, row: rowNo, page: targetPage, questionNo: currentQuestionNo(),
             beforeScore: beforeScore, currentScore: reviewRowScore(current),
             inputId: String(input.id || ''), scoreStable: true, stableMs: scoreReadyStreak * 70,
@@ -721,21 +727,27 @@
         refresh();
         continueRecheck();
         const loading = qa('.change_content').some(el => visible(el) && /数据获取中/.test(String(el.textContent || '')));
-        const li = reviewRows().find(el => reviewRowNo(el) === String(rowNo));
-        const got = reviewRowScore(li);
-        lastGot = got == null ? null : got;
         const identityHere = reviewPageHasIdentity(wantIdentity);
         if (!identityHere.ok) { matchedAt = 0; lastGot = null; await sleep(70); continue; }
-        if (!loading && identityHere.rowNo === rowNo && got != null && Math.abs(got - want) < 0.001) {
+        // 提交后列表可能因新收录/排序变化而把同一学生移到本页另一个行号。
+        // 以稳定身份找到当前行，不能用提交前的旧 rowNo 否定目标已落分；
+        // 若学生被挤到其他页，这里暂不确认，主进程随后会全量盘点并重新打开回读。
+        const liveRowNo = identityHere.rowNo;
+        const li = reviewRows().find(el => reviewRowNo(el) === String(liveRowNo));
+        const got = reviewRowScore(li);
+        lastGot = got == null ? null : got;
+        if (!loading && got != null && Math.abs(got - want) < 0.001) {
           if (!matchedAt) matchedAt = Date.now();
-          if (Date.now() - matchedAt >= holdMs) return { ok: true, row: rowNo, score: got, stableMs: Date.now() - matchedAt };
+          if (Date.now() - matchedAt >= holdMs) return { ok: true, row: liveRowNo, requestedRow: rowNo, score: got, stableMs: Date.now() - matchedAt };
         } else matchedAt = 0;
         await sleep(70);
       }
       refresh();
-      const li = reviewRows().find(el => reviewRowNo(el) === String(rowNo));
+      const lastHere = reviewPageHasIdentity(wantIdentity);
+      const lastRowNo = lastHere.ok ? lastHere.rowNo : rowNo;
+      const li = reviewRows().find(el => reviewRowNo(el) === String(lastRowNo));
       const got = reviewRowScore(li) ?? lastGot;
-      return { ok: false, error: '回评后在 ' + Math.round(confirmTimeoutMs / 100) / 10 + ' 秒内未能稳定回读到目标分数 ' + want + '，当前 ' + (got == null ? '未知' : got) + '（未记为成功）', row: rowNo, currentScore: got, timeoutMs: confirmTimeoutMs };
+      return { ok: false, error: '回评后在 ' + Math.round(confirmTimeoutMs / 100) / 10 + ' 秒内未能稳定回读到目标分数 ' + want + '，当前 ' + (got == null ? '未知' : got) + '（未记为成功）', row: lastRowNo, currentScore: got, timeoutMs: confirmTimeoutMs };
     }
     if (op === 'reviewClose') {
       refresh();
