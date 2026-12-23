@@ -12891,6 +12891,28 @@ function bindAll() {
       toast('已保存，下一批生效');
     };
   });
+  // 留尾份数直接影响正在跑的收集上限，需同步更新内存 cfg 并保存进当前会话；
+  // 不能只写磁盘等人手动刷新：采集循环每轮都读 offlineKeepTail()。
+  if ($('offlineKeepTail')) $('offlineKeepTail').onchange = async () => {
+    const el = $('offlineKeepTail');
+    const prev = offlineKeepTail();
+    const next = Math.max(0, Math.min(40, Math.floor(num(el.value, prev))));
+    el.value = next;
+    cfg = { ...cfg, offline: { ...(cfg.offline || {}), keepTail: next } };
+    let saved = false;
+    try {
+      const r = await window.api.writeConfig(collectConfig());
+      saved = !!(r && r.ok !== false);
+    } catch (e) {}
+    if (!saved) {
+      el.value = prev;
+      cfg = { ...cfg, offline: { ...(cfg.offline || {}), keepTail: prev } };
+      toast(`留尾份数未保存，仍为 ${prev} 份`, true);
+      return;
+    }
+    toast(`留尾份数已保存为 ${next} 份；已收的卷不会撤回，后续取卷按新值执行`);
+    try { await refreshStats(); } catch (e) {}
+  };
   if ($('btnOfflineAgents')) $('btnOfflineAgents').onclick = startOfflineAgents;
   if ($('offlineAgentsClose')) $('offlineAgentsClose').onclick = closeOfflineAgents;
   if ($('offlineAgentsView')) $('offlineAgentsView').addEventListener('click', e => {
