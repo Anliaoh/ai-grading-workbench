@@ -3082,6 +3082,22 @@ let tailWatchPaused = false;
 let tailWatchMiss = 0;
 let tailWatchRecovering = false;
 let tailSiteSyncBusy = false;
+// 智学网批改结束后常把「阅卷记录」浮层留在当前题上。此时底层答题卡就是软件刚才
+// 操作的题，首次进尾卷只需关掉浮层即可直接抓当前卷；旧流程却把 ready=false 当成
+// 不在阅卷页，合成点击侧栏回任务列表，再盲等多轮固定延时后重新点「阅卷」。
+async function tailZhixueResumeCurrent(tailAd) {
+  if (!tailAd || tailAd.id !== 'zhixue' || !window.api.siteReadStatus || !window.api.siteEval) return false;
+  let st = await window.api.siteReadStatus().catch(() => null);
+  if (!st || st.loginPage || st.taskList) return false;
+  if (st.reviewOpen) {
+    let closed = null;
+    try { closed = await window.api.siteEval(tailAd.code('reviewClose')); } catch (e) { closed = null; }
+    if (!closed || !closed.ok || !closed.value || !closed.value.ok) return false;
+    st = await window.api.siteReadStatus().catch(() => null);
+  }
+  return !!(st && st.ok && st.hasPaper && st.ready && !st.reviewOpen && !st.loginPage && !st.taskList);
+}
+
 // F212（老师「点主按钮进去尾卷，不应该是新卷吗？」）：抽成唯一共用函数——
 // 点主按钮首次进入 / 提交后进下一份，都走同一套「回任务列表→点开始阅卷→抓最新卷」。
 // 保证每次点进去拿到的都是网站新分配的卷，不会停在刚判过/回评页的旧卷。
@@ -3092,6 +3108,7 @@ async function fetchNextTailPaper(label) {
   const isFirst = label === 'first';
   const deadline = Date.now() + (isFirst ? 15000 : 30000);
   let tries = 0;
+  let triedCurrentPage = false;
   while (Date.now() < deadline) {
     // F219：换卷模式下老师中途停止（tailDirectLoop=false）→ 立即退出，不空转30秒
     if (!isFirst && !tailDirectLoop) return null;
@@ -3099,14 +3116,24 @@ async function fetchNextTailPaper(label) {
     // ① 回任务列表页——智学网新版是单页容器，不能再硬跳旧站 /mark/（会空白）。
     //    点顶栏「考试阅卷」回到任务列表；进入考试/题号仍走站点适配器。
     const tailAd = currentSiteAdapter();
+    let resumedCurrent = false;
     if (tailAd && tailAd.id === 'zhixue') {
-      for (let k = 0; k < 4; k++) {
-        const st0 = await window.api.siteReadStatus().catch(() => null);
-        if (st0 && st0.taskList) break;
-        await window.api.siteEval("(()=>{const els=[...document.querySelectorAll('a,span,li,button')].filter(e=>((e.innerText||e.textContent||'').trim()==='考试阅卷')); const e=els.find(x=>x.getBoundingClientRect().width>0)||els[0]; if(e){e.click();return true;} return false;})()").catch(() => null);
-        await new Promise(r => setTimeout(r, 900));
+      // 首次进入且网站仍在当前答题卡：关掉残留回评层后直接复用当前卷。
+      // 只有不是这种情形才回任务列表；自动换卷(next)仍保持原路径，避免误抓已交卷。
+      if (isFirst && !triedCurrentPage) {
+        triedCurrentPage = true;
+        resumedCurrent = await tailZhixueResumeCurrent(tailAd);
       }
-      await new Promise(r => setTimeout(r, 500));
+      if (!resumedCurrent) {
+        let atTaskList = false;
+        for (let k = 0; k < 4; k++) {
+          const st0 = await window.api.siteReadStatus().catch(() => null);
+          if (st0 && st0.taskList) { atTaskList = true; break; }
+          await window.api.siteEval("(()=>{const els=[...document.querySelectorAll('a,span,li,button')].filter(e=>((e.innerText||e.textContent||'').trim()==='考试阅卷')); const e=els.find(x=>x.getBoundingClientRect().width>0)||els[0]; if(e){e.click();return true;} return false;})()").catch(() => null);
+          await new Promise(r => setTimeout(r, 900));
+        }
+        if (!atTaskList) await new Promise(r => setTimeout(r, 500));
+      }
     } else {
       try { await window.api.siteEval("(()=>{if(location.pathname.indexOf('/mark/')<0||location.pathname.indexOf('/view/')>=0)location.href='/mark/';return 1;})()"); } catch (e) {}
       await new Promise(r => setTimeout(r, isFirst ? 1200 : 2200));
@@ -3169,12 +3196,24 @@ async function fetchNextTailPaper(label) {
     }
     // ② 点「开始阅卷」进阅卷页——网站分配当前最新的一份
     const clicked = await siteClickTaskForCurrent().catch(() => null);
-    await new Promise(r => setTimeout(r, isFirst ? 1200 : 1800));
+    if (!resumedCurrent) {
+      await new Promise(r => setTimeout(r, isFirst ? 1200 : 1800));
+    } else if (!clicked || !clicked.ok) {
+      // 当前题切换失败时不抓错卷，下一轮走原来的回任务列表路径。
+      continue;
+    }
     // ③ 抓当前页的图
     const r = await window.api.tailDirectFetch();
     try { await window.api.tailDiagWrite('fetch-next-cycle', { label, tries, clicked: !!(clicked && clicked.ok), ok: !!(r && r.ok), reused: !!(r && r.reused), no: r && r.no, error: r && r.error }); } catch (e) {}
+    if (r && r.ok && resumedCurrent && r.reused) {
+      // 当前页只是之前已经判过/交过的旧卷：主进程已按核心URL命中原记录，
+      // 不会建重复记录。此时不能把它当“下一份新尾卷”，改回任务列表重新取卷。
+      resumedCurrent = false;
+      try { await window.api.tailDiagWrite('resume-current-already-graded', { label, tries, no: r.no || '' }); } catch (e) {}
+      continue;
+    }
     if (r && r.ok && (isFirst || !r.reused)) {
-      // 首次：任何卷都进（已判过的显示真成绩）；换卷：只进新图
+      // 首次：当前页确认是新图，或旧流程/外部情形仍按 F213 展示已有真成绩；换卷：只进新图
       await refreshSession();
       openTailReviewInPlace(r.no);
       return r;
@@ -3202,7 +3241,13 @@ async function tailDirectFetchAndShow() {
   tailWatchPaused = true;
   try {
     // F209：抓新卷前先清掉上次没给分就退出的假记录，避免"退出一次多一份"累积
-    if (window.api.tailCleanUnscored) { try { await window.api.tailCleanUnscored(); } catch (e) {} }
+    // 走主按钮首次进尾卷时，若当前会话本来就没有未给分的尾卷记录，就无需再让
+    // 主进程重新解析整份十几 MB 的会话并白等一次 IPC。确有残留时才清理。
+    const tailNeedsClean = ((currentSession && currentSession.records) || []).some(r => {
+      if (!r || r.score != null || r.siteSubmitted || r.siteSubmitState === 'submitted') return false;
+      return !!(r.tailDirect || /^尾卷-[A-Z0-9]+$/.test(String(r.no || '')));
+    });
+    if (tailNeedsClean && window.api.tailCleanUnscored) { try { await window.api.tailCleanUnscored(); } catch (e) {} }
     toast('正在进入阅卷网站，读取最新一份尾卷…');
     const r = await fetchNextTailPaper('first');
     if (!r) { tailDirectLoop = false; return false; }
