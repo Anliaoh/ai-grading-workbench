@@ -828,10 +828,10 @@
   </div>
 </div>
 
-<!-- 成绩差异只读核对：主按钮的对账保护入口。只并排展示两本账，不提交分数、不绑定归属、不解除保护。 -->
+<!-- 成绩差异核对：并排展示两本账；只有无本机归属的旧记录，才可在老师看过原卷后手动给分。 -->
 <div class="mini-modal" id="gradeReconcileView" hidden>
   <div class="mini-box reconcile-box" role="dialog" aria-modal="true" aria-labelledby="gradeReconcileTitle">
-    <div class="mini-head"><b id="gradeReconcileTitle">成绩核对 · 只读</b><button class="btn tiny" id="gradeReconcileClose" type="button">关闭</button></div>
+    <div class="mini-head"><b id="gradeReconcileTitle">成绩核对</b><button class="btn tiny" id="gradeReconcileClose" type="button">关闭</button></div>
     <div class="mini-body">
       <div class="reconcile-warning" id="gradeReconcileSummary"></div>
       <div class="reconcile-toolbar">
@@ -839,7 +839,7 @@
         <button class="btn tiny" id="gradeReconcileRefresh" type="button">重新读取网站记录</button>
         <button class="btn tiny ghost" id="gradeReconcileOpenSite" type="button">查看网站（人工核对）</button>
       </div>
-      <div class="reconcile-columns">
+      <div class="reconcile-columns" id="gradeReconcileColumns">
         <section class="reconcile-pane" aria-label="本机记录">
           <div class="reconcile-pane-head"><b>本机已确认的记录</b><span id="gradeReconcileLocalCount"></span></div>
           <div class="reconcile-table-wrap" id="gradeReconcileLocal"></div>
@@ -849,7 +849,28 @@
           <div class="reconcile-table-wrap" id="gradeReconcileSite"></div>
         </section>
       </div>
-      <div class="mini-note reconcile-note">这里只读取并展示两边的记录，不会提交分数、改分或恢复尾卷，也不能仅凭分数给记录认领学生。本机这些旧记录没有保存学生学号；请点「查看网站（人工核对）」→「阅卷记录」，对照网站上的考生编号、得分和原卷逐条确认。核清前主流程保持暂停。</div>
+      <div class="manual-review" id="gradeManualReview" hidden>
+        <div class="manual-review-head">
+          <div><b id="gradeManualStudent"></b><span id="gradeManualMeta"></span></div>
+          <button class="btn tiny ghost" id="gradeManualBack" type="button">返回名单</button>
+        </div>
+        <div class="manual-review-body">
+          <div class="manual-image-wrap"><img id="gradeManualImage" alt="当前考生的网站原卷"></div>
+          <aside class="manual-side">
+            <div class="manual-score-line"><span>网站当前得分</span><b id="gradeManualCurrentScore"></b></div>
+            <div class="mini-note" id="gradeManualHint"></div>
+            <div class="manual-prior" id="gradeManualPrior"></div>
+            <label class="manual-label" for="gradeManualScore">老师给分（按网站原卷）</label>
+            <div class="manual-input-row"><input id="gradeManualScore" type="number" inputmode="decimal" min="0" autocomplete="off" placeholder="填写老师给分"><span id="gradeManualMax"></span></div>
+            <div class="manual-actions">
+              <button class="btn primary" id="gradeManualSave" type="button">确认按老师给分保存</button>
+              <button class="btn ghost" id="gradeManualCancel" type="button">取消</button>
+            </div>
+            <div class="reconcile-status" id="gradeManualResult" role="status"></div>
+          </aside>
+        </div>
+      </div>
+      <div class="mini-note reconcile-note" id="gradeReconcileNote">这里不会按分数、行号或考生编号猜本机旧记录的归属，也不会自动认领或恢复尾卷。没有本机归属的记录可点「看原卷给分」：原卷与考生来自网站当前阅卷记录，老师确认分数后软件才写入，并重新打开该学生记录、全表核对后才能记入已核对。已由老师核过的同一记录可再次查看并更正。核清前主流程保持暂停。</div>
     </div>
   </div>
 </div>

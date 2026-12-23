@@ -11662,21 +11662,56 @@ async function openSiteExceptions() {
   } catch (e) { list.innerHTML = '<div class="mini-hint">读取失败：' + escHtml(String(e && e.message || e)) + '</div>'; }
 }
 
-// 成绩差异只读核对：只并排展示本机与网站的记录。没有写入、绑定或解锁动作。
+// 成绩差异核对：读取两本账；只有没有本机归属的网站旧记录才允许老师看原卷后手动给分。
+// 教师核对记录独立于本机 AI 记录保存，不按分数/行号认领，也不自动解除网站差异保护。
 let gradeReconcileTicket = 0;
+let lastGradeReconcileModel = null;
+let gradeManualDraft = null;
+let gradeManualBusy = false;
 
-function paintGradeReconcile(inventory, statusText, isError) {
-  const modelApi = window.GradeReconcileView;
+function setGradeReconcileStatus(text, kind) {
   const status = $('gradeReconcileStatus');
+  if (!status) return;
+  status.textContent = text || '';
+  status.className = 'reconcile-status' + (kind ? ' ' + kind : '');
+}
+
+function resetGradeManualDraft() {
+  gradeManualDraft = null;
+  if ($('gradeManualReview')) $('gradeManualReview').hidden = true;
+  if ($('gradeManualImage')) $('gradeManualImage').removeAttribute('src');
+  if ($('gradeManualScore')) $('gradeManualScore').value = '';
+  if ($('gradeManualResult')) { $('gradeManualResult').textContent = ''; $('gradeManualResult').className = 'reconcile-status'; }
+  if ($('gradeReconcileColumns')) $('gradeReconcileColumns').hidden = false;
+  if ($('gradeReconcileNote')) $('gradeReconcileNote').hidden = false;
+  if ($('gradeReconcileRefresh')) $('gradeReconcileRefresh').hidden = false;
+  if ($('gradeReconcileOpenSite')) $('gradeReconcileOpenSite').hidden = false;
+  if ($('gradeReconcileTitle')) $('gradeReconcileTitle').textContent = '成绩核对';
+}
+
+function syncGradeManualControls() {
+  const existing = gradeManualDraft && gradeManualDraft.existing;
+  const locked = !!(existing && existing.status !== 'verified');
+  ['gradeReconcileClose', 'gradeManualBack', 'gradeManualCancel'].forEach(id => { if ($(id)) $(id).disabled = gradeManualBusy; });
+  if ($('gradeManualScore')) $('gradeManualScore').disabled = gradeManualBusy || locked;
+  if ($('gradeManualSave')) $('gradeManualSave').disabled = gradeManualBusy || locked;
+  if ($('gradeReconcileRefresh')) $('gradeReconcileRefresh').disabled = gradeManualBusy;
+  document.querySelectorAll('#gradeReconcileSite .reconcile-act').forEach(b => { b.disabled = gradeManualBusy; });
+}
+
+function paintGradeReconcile(inventory, statusText, statusKind) {
+  const modelApi = window.GradeReconcileView;
   if (!modelApi) {
-    if (status) { status.textContent = '核对页面脚本没有加载，请刷新软件后重试'; status.className = 'reconcile-status error'; }
+    setGradeReconcileStatus('核对页面脚本没有加载，请刷新软件后重试', 'error');
     return null;
   }
   const model = modelApi.build({
     localRecords: (currentSession && Array.isArray(currentSession.records)) ? currentSession.records : [],
+    manualRecords: (currentSession && Array.isArray(currentSession.siteManualReviews)) ? currentSession.siteManualReviews : [],
     inventory,
     issue: ledgerIssueOf(currentView) || {}
   });
+  lastGradeReconcileModel = model;
   const esc = v => escHtml(String(v === undefined || v === null ? '' : v));
   const empty = '<div class="reconcile-empty">暂无可展示的记录</div>';
   const localTable = model.local.length
@@ -11684,35 +11719,33 @@ function paintGradeReconcile(inventory, statusText, isError) {
       + model.local.map(r => `<tr><td>${r.order}</td><td>${esc(r.no)}</td><td class="num">${esc(r.score)}</td><td>${esc(r.state)}</td></tr>`).join('')
       + '</tbody></table>'
     : empty;
+  const actionLabel = r => ({ 'manual-grade': '看原卷给分', 'manual-correct': '查看 / 更正给分', 'manual-view-locked': '查看原卷（已锁定）' })[r.action] || '';
   const siteTable = model.inventoryOk
     ? (model.site.length
-      ? '<table class="reconcile-table"><thead><tr><th>网站行号</th><th>考生编号</th><th class="num">网站得分</th><th>记录 ID</th></tr></thead><tbody>'
-        + model.site.map(r => `<tr><td>${esc(r.rowNo)}</td><td>${esc(r.userCode)}</td><td class="num">${esc(r.score)}</td><td>${esc(r.id)}</td></tr>`).join('')
+      ? '<table class="reconcile-table"><thead><tr><th>网站行号</th><th>考生编号 / 记录 ID</th><th class="num">网站得分</th><th>归属</th><th>操作</th></tr></thead><tbody>'
+        + model.site.map((r, i) => `<tr><td>${esc(r.rowNo)}</td><td><div>${esc(r.userCode)}</div><div class="mini-note">${esc(r.id)}</div></td><td class="num">${esc(r.score)}</td><td><span class="reconcile-owner ${esc(r.ownership)}">${esc(r.ownerLabel)}</span></td><td>${r.action === 'none' ? '<span class="mini-note">—</span>' : `<button type="button" class="reconcile-act" data-grade-site-index="${i}"${gradeManualBusy ? ' disabled' : ''}>${esc(actionLabel(r))}</button>`}</td></tr>`).join('')
         + '</tbody></table>'
       : '<div class="reconcile-empty">网站返回成功，但没有读到任何阅卷记录</div>')
     : '<div class="reconcile-empty">还没有读到网站记录<br>请确认网站已登录、停留在本次阅卷任务，再点「重新读取网站记录」</div>';
   if ($('gradeReconcileSummary')) $('gradeReconcileSummary').textContent = model.summary;
   if ($('gradeReconcileLocal')) $('gradeReconcileLocal').innerHTML = localTable;
   if ($('gradeReconcileSite')) $('gradeReconcileSite').innerHTML = siteTable;
-  if ($('gradeReconcileLocalCount')) $('gradeReconcileLocalCount').textContent = model.localCount + ' 条';
+  if ($('gradeReconcileLocalCount')) $('gradeReconcileLocalCount').textContent = model.localCount + ' 条 · 已绑定 ' + model.localBoundCount;
   if ($('gradeReconcileSiteCount')) $('gradeReconcileSiteCount').textContent = model.inventoryOk
-    ? model.siteCount + ' 条已阅'
+    ? model.siteCount + ' 条已阅 · 老师已核 ' + model.manualVerifiedCount
     : '未读到';
-  if (status) {
-    status.textContent = statusText || '';
-    status.className = 'reconcile-status' + (isError ? ' error' : '');
-  }
+  setGradeReconcileStatus(statusText || '', statusKind || '');
   return model;
 }
 
-async function refreshGradeReconcile() {
+async function refreshGradeReconcile(notice, noticeKind) {
   const ticket = ++gradeReconcileTicket;
   const btn = $('gradeReconcileRefresh');
   if (btn) btn.disabled = true;
-  paintGradeReconcile(null, '正在只读读取网站阅卷记录…', false);
+  paintGradeReconcile(null, '正在读取网站阅卷记录…', '');
   let inventory;
   try {
-    if (!window.api || !window.api.siteReviewInventory) inventory = { ok: false, error: '当前环境没有提供只读盘点接口' };
+    if (!window.api || !window.api.siteReviewInventory) inventory = { ok: false, error: '当前环境没有提供网站阅卷记录读取接口' };
     else inventory = await window.api.siteReviewInventory();
     if (!inventory || typeof inventory !== 'object') inventory = { ok: false, error: '网站盘点没有返回有效结果' };
   } catch (e) {
@@ -11721,26 +11754,145 @@ async function refreshGradeReconcile() {
   if (ticket !== gradeReconcileTicket) return;
   if (inventory.ok === true) {
     const n = Array.isArray(inventory.rows) ? inventory.rows.length : 0;
-    paintGradeReconcile(inventory, `只读盘点完成：网站读到 ${n} 条阅卷记录。本次仅读取清单，没有改分或提交，也没有恢复尾卷。`, false);
-  } else {
-    const why = inventory.error || '网站阅卷记录读取失败';
-    paintGradeReconcile(inventory, '读取失败：' + why + '。本次没有改分；可检查网站登录状态后重试。', true);
+    const model = paintGradeReconcile(inventory, notice || `盘点完成：网站读到 ${n} 条阅卷记录。只有标为「无本机归属」的记录才能点「看原卷给分」；其他记录未改动。`, noticeKind || '');
+    if (btn) btn.disabled = gradeManualBusy;
+    return model;
   }
-  if (btn) btn.disabled = false;
+  const why = inventory.error || '网站阅卷记录读取失败';
+  paintGradeReconcile(inventory, notice || ('读取失败：' + why + '。尚未改分；请检查网站登录状态后重试。'), noticeKind || (notice ? '' : 'error'));
+  if (btn) btn.disabled = gradeManualBusy;
 }
 
 function openGradeReconcile() {
   const box = $('gradeReconcileView');
   if (!box) { toast('成绩核对面板没有加载，请刷新软件后重试', true, 10000); return false; }
+  gradeManualBusy = false;
+  resetGradeManualDraft();
   box.hidden = false;
   refreshGradeReconcile();
   return true;
 }
 
 function closeGradeReconcile() {
+  if (gradeManualBusy) return false;
   gradeReconcileTicket++;
+  resetGradeManualDraft();
   if ($('gradeReconcileView')) $('gradeReconcileView').hidden = true;
   if ($('gradeReconcileRefresh')) $('gradeReconcileRefresh').disabled = false;
+  if ($('gradeReconcileClose')) $('gradeReconcileClose').disabled = false;
+  return true;
+}
+
+function backFromGradeManualReview() {
+  if (gradeManualBusy) return;
+  gradeReconcileTicket++;
+  resetGradeManualDraft();
+  syncGradeManualControls();
+  setGradeReconcileStatus('已返回网站记录名单；尚未提交任何分数。', '');
+}
+
+async function openGradeManualReviewForSite(index) {
+  if (gradeManualBusy) return;
+  const row = lastGradeReconcileModel && lastGradeReconcileModel.site[Number(index)];
+  if (!row || !row.identity || row.action === 'none' || row.action === 'local') return;
+  if (!window.api || typeof window.api.siteReviewEvidence !== 'function') { setGradeReconcileStatus('当前版本不支持查看原卷，请刷新软件后重试。', 'error'); return; }
+  const ticket = gradeReconcileTicket;
+  gradeManualBusy = true;
+  syncGradeManualControls();
+  setGradeReconcileStatus('正在定位考生 ' + row.identity.userCode + ' 并读取网站原卷（只读）…', '');
+  let resp;
+  try { resp = await window.api.siteReviewEvidence({ identity: row.identity }); }
+  catch (e) { resp = { ok: false, error: (e && e.message) || String(e) }; }
+  gradeManualBusy = false;
+  if (ticket !== gradeReconcileTicket || !$('gradeReconcileView') || $('gradeReconcileView').hidden) return;
+  if (!resp || !resp.ok || !resp.evidence || !resp.evidence.imageDataUrl) {
+    syncGradeManualControls();
+    setGradeReconcileStatus((resp && resp.error) || '未能读取到当前学生的原卷，请重试。', 'error');
+    return;
+  }
+  const ev = resp.evidence;
+  const existing = ev.existingReview || null;
+  gradeManualDraft = { identity: row.identity, evidence: ev, existing };
+  if ($('gradeReconcileColumns')) $('gradeReconcileColumns').hidden = true;
+  if ($('gradeReconcileNote')) $('gradeReconcileNote').hidden = true;
+  if ($('gradeReconcileRefresh')) $('gradeReconcileRefresh').hidden = true;
+  if ($('gradeReconcileOpenSite')) $('gradeReconcileOpenSite').hidden = true;
+  if ($('gradeReconcileTitle')) $('gradeReconcileTitle').textContent = '成绩核对 · 看原卷给分';
+  if ($('gradeManualReview')) $('gradeManualReview').hidden = false;
+  if ($('gradeManualStudent')) $('gradeManualStudent').textContent = '考生 ' + row.identity.userCode;
+  if ($('gradeManualMeta')) $('gradeManualMeta').textContent = '阅卷记录第 ' + ev.rowNo + ' 行 · 已核对当前选中考生身份';
+  if ($('gradeManualImage')) { $('gradeManualImage').src = ev.imageDataUrl; $('gradeManualImage').alt = '考生 ' + row.identity.userCode + ' 的网站原卷'; }
+  if ($('gradeManualCurrentScore')) $('gradeManualCurrentScore').textContent = window.GradeReconcileView.scoreLabel(ev.currentScore) + ' / ' + ev.maxScore + ' 分';
+  if ($('gradeManualMax')) $('gradeManualMax').textContent = '满分 ' + ev.maxScore + ' 分 · 步长 ' + ev.scoreStep + ' 分';
+  const input = $('gradeManualScore');
+  if (input) { input.max = String(ev.maxScore); input.step = String(ev.scoreStep); input.value = existing && existing.status === 'verified' ? String(existing.score) : ''; }
+  const prior = $('gradeManualPrior');
+  const result = $('gradeManualResult');
+  if (result) { result.textContent = ''; result.className = 'reconcile-status'; }
+  if (existing && existing.status === 'verified') {
+    if (prior) { prior.hidden = false; prior.className = 'manual-prior'; prior.textContent = '此前已登记老师给分 ' + window.GradeReconcileView.scoreLabel(existing.score) + ' 分。如需更正，请修改分数后保存；保存会更新这条老师核对记录。'; }
+    if ($('gradeManualHint')) $('gradeManualHint').textContent = '请再次对照网站原卷和考生，确认或更正分数。保存时会重新确认当前原卷与本次所见一致，写入后重新打开回读并全表核对。';
+    if ($('gradeManualSave')) $('gradeManualSave').textContent = '保存老师给分更正';
+  } else if (existing) {
+    if (prior) { prior.hidden = false; prior.className = 'manual-prior locked'; prior.textContent = '上次提交后的结果尚未确认，这条老师核对已锁定，不会自动再次写入。网站当前显示 ' + window.GradeReconcileView.scoreLabel(ev.currentScore) + ' 分；请先到网站阅卷记录核实实际分数后再处理。'; }
+    if ($('gradeManualHint')) $('gradeManualHint').textContent = '原卷仅供查看；锁定状态禁止在此提交或覆盖分数。';
+    if ($('gradeManualSave')) $('gradeManualSave').textContent = '结果待确认，已锁定';
+  } else {
+    if (prior) { prior.hidden = true; prior.textContent = ''; prior.className = 'manual-prior'; }
+    if ($('gradeManualHint')) $('gradeManualHint').textContent = '请只按网站显示的这名考生的原卷给分，不要用本地 AI 分数代替老师判断。保存时会写入网站这名学生，并重新打开回读；无法确认只改了该学生就立即锁定。';
+    if ($('gradeManualSave')) $('gradeManualSave').textContent = '确认按老师给分保存';
+  }
+  syncGradeManualControls();
+  setGradeReconcileStatus('已定位考生 ' + row.identity.userCode + ' 的原卷。查看原卷不会改分；填写老师给分并确认后才会保存。', '');
+  if (input && !input.disabled) setTimeout(() => { try { input.focus(); } catch (e) {} }, 50);
+}
+
+async function saveGradeManualReview() {
+  if (gradeManualBusy || !gradeManualDraft) return;
+  const input = $('gradeManualScore');
+  const result = $('gradeManualResult');
+  const fail = msg => { if (result) { result.textContent = msg; result.className = 'reconcile-status error'; } if (input && !input.disabled) { try { input.focus(); } catch (e) {} } };
+  if (!input) return;
+  const raw = String(input.value == null ? '' : input.value).trim();
+  if (raw === '') { fail('请先填写老师给分。'); return; }
+  const score = Number(raw);
+  const ev = gradeManualDraft.evidence;
+  const max = Number(ev.maxScore);
+  const step = Number(ev.scoreStep) > 0 ? Number(ev.scoreStep) : 0.5;
+  if (!Number.isFinite(score) || score < 0 || score > max + 1e-9) { fail('老师给分必须在 0–' + max + ' 分之间。'); return; }
+  if (Math.abs(score / step - Math.round(score / step)) > 1e-8) { fail('老师给分必须是 ' + step + ' 分的整数倍。'); return; }
+  if (!window.api || typeof window.api.siteReviewManualGrade !== 'function') { fail('当前版本不支持老师核对写入，请刷新软件后重试。'); return; }
+  const draft = gradeManualDraft;
+  gradeManualBusy = true;
+  syncGradeManualControls();
+  if (result) { result.textContent = '正在提交老师给分，并重新打开核验、全表对账…请稍候。'; result.className = 'reconcile-status'; }
+  setGradeReconcileStatus('正在保存老师给分并回读核对，请勿关闭窗口…', '');
+  let resp;
+  try { resp = await window.api.siteReviewManualGrade({ identity: draft.identity, score, evidenceSha256: draft.evidence.sha256 }); }
+  catch (e) { resp = { ok: false, error: (e && e.message) || String(e) }; }
+  gradeManualBusy = false;
+  if (!resp || !resp.ok) {
+    if (resp && resp.record) gradeManualDraft.existing = resp.record;
+    syncGradeManualControls();
+    const msg = (resp && resp.error) || (resp && resp.quarantined ? '提交结果尚未确认，已锁定，不会自动重试。' : '保存失败，请重试。');
+    if (result) { result.textContent = msg; result.className = 'reconcile-status error'; }
+    setGradeReconcileStatus(msg, 'error');
+    return;
+  }
+  if (currentSession && Array.isArray(resp.manualReviews)) currentSession.siteManualReviews = resp.manualReviews;
+  if (Number.isFinite(Number(resp.externalRead))) {
+    if (typeof cfg === 'object' && cfg) cfg.siteExternalRead = Number(resp.externalRead);
+    if (currentSession && currentSession.config) currentSession.config.siteExternalRead = Number(resp.externalRead);
+  }
+  const successText = resp.skipped
+    ? '网站原本已是老师给分 ' + resp.verifiedScore + ' 分，未重复提交；已保存老师核对记录并回读确认。'
+    : '已保存老师给分 ' + resp.verifiedScore + ' 分，并重新打开回读、全表核对通过。';
+  gradeReconcileTicket++;
+  resetGradeManualDraft();
+  syncGradeManualControls();
+  try { await refreshStats(true); } catch (e) {}
+  await refreshGradeReconcile(successText, 'success');
+  toast(successText, false, 6000);
 }
 
 function openAuditLevel() {
@@ -13834,6 +13986,17 @@ function bindAll() {
   if ($('gradeReconcileClose')) $('gradeReconcileClose').onclick = closeGradeReconcile;
   if ($('gradeReconcileRefresh')) $('gradeReconcileRefresh').onclick = () => refreshGradeReconcile();
   if ($('gradeReconcileOpenSite')) $('gradeReconcileOpenSite').onclick = async () => { await openSiteForTeacherView(); };
+  if ($('gradeReconcileSite')) $('gradeReconcileSite').addEventListener('click', e => {
+    const b = e.target.closest('[data-grade-site-index]');
+    if (!b || b.disabled) return;
+    openGradeManualReviewForSite(Number(b.getAttribute('data-grade-site-index')));
+  });
+  if ($('gradeManualBack')) $('gradeManualBack').onclick = backFromGradeManualReview;
+  if ($('gradeManualCancel')) $('gradeManualCancel').onclick = backFromGradeManualReview;
+  if ($('gradeManualSave')) $('gradeManualSave').onclick = saveGradeManualReview;
+  if ($('gradeManualScore')) $('gradeManualScore').addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); saveGradeManualReview(); }
+  });
   if ($('gradeReconcileView')) $('gradeReconcileView').addEventListener('click', e => {
     if (e.target === $('gradeReconcileView')) closeGradeReconcile();
   });
@@ -14290,7 +14453,11 @@ function bindAll() {
   $('lightbox').onclick = e => { if (e.target === $('lightbox')) closeLightbox(); };
   document.addEventListener('keydown', e => {
     if (e.key !== 'Escape') return;
-    if ($('gradeReconcileView') && !$('gradeReconcileView').hidden) { closeGradeReconcile(); return; }
+    if ($('gradeReconcileView') && !$('gradeReconcileView').hidden) {
+      if ($('gradeManualReview') && !$('gradeManualReview').hidden) backFromGradeManualReview();
+      else closeGradeReconcile();
+      return;
+    }
     if ($('siteExceptionView') && !$('siteExceptionView').hidden) { $('siteExceptionView').hidden = true; return; }
     if ($('auditLevelView') && !$('auditLevelView').hidden) { closeAuditLevel(); return; }
     if ($('classifyView') && !$('classifyView').hidden) { closeClassifyView(); return; }

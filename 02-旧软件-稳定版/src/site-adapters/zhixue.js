@@ -705,6 +705,28 @@
       }
       return { ok: false, error: '定位回评记录失败：点击第' + rowNo + '行后选中状态/分数输入未稳定，未提交' };
     }
+    if (op === 'reviewImage') {
+      // 老师核对原卷专用：只读取当前已按稳定身份选中那一行的原卷地址，不提交分数。
+      // 调用方必须先成功执行 reviewSelect(row, identity)，这里再次核对选中行仍是同一身份。
+      const wantIdentity = reviewIdentityWant(arg && arg.identity);
+      if (!wantIdentity) return { ok: false, code: 'identity-unbound', error: '查看原卷缺少绑定身份' };
+      for (let i = 0; i < 160; i++) {
+        refresh();
+        const current = qa('li[name="reMarkTopic"]').find(el => el.classList && el.classList.contains('cur'));
+        const input = qa('input[id^="txt_marking_"]').find(visible) || q('input[id^="txt_marking_"]');
+        const rowNow = current ? reviewRowNo(current) : '';
+        const checked = rowNow ? reviewPageHasIdentity(wantIdentity) : { ok: false };
+        const img = q('img.marking-answer-image');
+        const src = img ? String(img.currentSrc || img.getAttribute('src') || img.src || '').trim() : '';
+        if (checked.ok && checked.rowNo === Number(rowNow) && input && src) {
+          return { ok: true, imageUrl: src, row: checked.rowNo, page: checked.page, score: reviewRowScore(current),
+            naturalWidth: Number(img.naturalWidth) || 0, naturalHeight: Number(img.naturalHeight) || 0,
+            identity: wantIdentity };
+        }
+        await sleep(60);
+      }
+      return { ok: false, code: 'review-image-unavailable', error: '已定位到考生，但原卷图片尚未显示或选中行发生变化' };
+    }
     if (op === 'reviewConfirm') {
       // arg: { row: 编号, score: 期望在列表回读到的分数, identity: { id, userCode } }
       const rowNo = Number(arg && arg.row);

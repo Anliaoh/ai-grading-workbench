@@ -179,6 +179,8 @@ contextBridge.exposeInMainWorld('api', {
   siteSubmitScore: (score, opts) => ipcRenderer.invoke('site-submit-score', (opts && opts.review) ? { score, review: true } : score),
   siteZhixueReview: (p) => ipcRenderer.invoke('site-zhixue-review', p),
   siteReviewInventory: () => ipcRenderer.invoke('site-review-inventory'),
+  siteReviewEvidence: (p) => ipcRenderer.invoke('site-review-evidence', p),
+  siteReviewManualGrade: (p) => ipcRenderer.invoke('site-review-manual-grade', p),
   siteWaitNext: (no, timeout) => ipcRenderer.invoke('site-wait-next', no, timeout),
   paperRefetchImages: (p) => ipcRenderer.invoke('paper-refetch-images', p),
 
