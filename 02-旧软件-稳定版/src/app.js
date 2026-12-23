@@ -1326,7 +1326,107 @@ function pulseNum(el) {
   void el.offsetWidth;   // 强制重排，动画才能重放
   el.classList.add('num-pulse');
 }
-async function refreshStats(force) {
+// 批内回写只更新轻量进度文字，以前的卡片/副标题要等整轮结束才 refreshStats，
+// 会长时间停在旧数字。这里每秒向主进程要一份新的统计快照，只改数字和文字，
+// 不重载 session、不重绘记录/图片，也不触发复核、预判等重活。
+let liveStatsBusy = false;
+let fullStatsInFlight = false;
+function applyLiveStats(st) {
+  if (!st || !st.ok || !currentView || currentView.archived) return;
+  noteDoneSample(st.speedDone != null ? st.speedDone : st.done);
+  Object.assign(currentView, {
+    recheckTodo: st.recheckTodo, boxRedraw: st.boxRedraw,
+    pendingJudgement: st.pendingJudgement, syncPending: st.syncPending,
+    changedReview: st.changedReview, changedPending: st.changedPending,
+    caseStale: st.caseStale, pending: st.pending, feedbackPending: st.feedbackPending,
+    done: st.done, todo: st.todo, total: st.total, hard: st.hard,
+    testMode: !!st.testMode, avgScore: st.avgScore, siteDone: st.siteDone,
+    offlinePassedOnly: !!st.offlinePassedOnly
+  });
+  if (st.canonical) {
+    Object.assign(currentView, {
+      canonical: st.canonical, statusLabel: st.statusLabel,
+      hardTodo: st.hardTodo, localDone: st.localDone, passed: st.passed,
+      offline: st.offline || currentView.offline, speedDone: st.speedDone
+    });
+    // 快照来自主进程当前会话；不要再用渲染进程里旧的 currentSession.records 重算覆盖它。
+    currentView.pendingJudgement = Math.max(0, Number(st.hardTodo) || 0);
+    currentView.hardTodo = currentView.pendingJudgement;
+  }
+  const cv = canonicalView(currentView);
+  const set = (id, val) => {
+    const el = $(id);
+    if (!el) return;
+    const text = String(val);
+    if (el.textContent === text) return;
+    el.textContent = text;
+    pulseNum(el);
+  };
+  const inCollect = !!cv.collecting && currentView.phase !== 'done';
+  set('mTotal', st.total);
+  if (inCollect) {
+    set('mDoneLabel', '已收集'); set('mDone', cv.passed);
+    set('mTodoLabel', '待收集'); set('mTodo', Math.max(0, Number(cv.collectTarget || 0) - Number(cv.passed || 0)));
+    set('mAvgLabel', '均分(未判)'); set('mAvg', '—');
+  } else {
+    if ($('mDoneLabel')) $('mDoneLabel').textContent = '已批改';
+    if ($('mTodoLabel')) $('mTodoLabel').textContent = '待批改';
+    if ($('mAvgLabel')) $('mAvgLabel').textContent = '批改均分';
+    set('mDone', cv.finalDone);
+    set('mTodo', cv.todo);
+    set('mAvg', st.avgScore != null && Number.isFinite(Number(st.avgScore))
+      ? Number(st.avgScore).toFixed(1) : '—');
+  }
+  const marked = Number(currentView.auditSampled || 0);
+  set('mCheck', marked > 0 ? marked : Number(st.pending || 0));
+  set('mHard', Math.max(0, Number(cv.awaitingTeacher) || 0));
+  const partsEl = $('mTodoParts');
+  if (partsEl) {
+    if (inCollect) {
+      partsEl.textContent = `留尾 ${offlineKeepTail()}`; partsEl.hidden = false;
+    } else {
+      const hardNow = Math.max(0, Number(cv.awaitingTeacher) || 0);
+      const tailNow = Math.max(0, Number(cv.tailPending) || 0);
+      const todoN = Math.max(0, Number(cv.todo) || 0);
+      const jobs = [];
+      if (Number(cv.queued) > 0) jobs.push(`待AI判 ${Number(cv.queued)}`);
+      if (Number(cv.awaitingRescore) > 0) jobs.push(`待回写 ${Number(cv.awaitingRescore)}`);
+      if (hardNow > 0) jobs.push(`难卷 ${hardNow}`);
+      if (tailNow > 0) jobs.push(`尾卷 ${tailNow}`);
+      const rest = Math.max(0, todoN - Number(cv.queued || 0) - Number(cv.awaitingRescore || 0) - hardNow - tailNow);
+      if (rest > 0) jobs.push(`未批 ${rest}`);
+      if (todoN > 0 && !jobs.length) jobs.push(`未批 ${todoN}`);
+      partsEl.textContent = jobs.join(' + '); partsEl.hidden = !jobs.length;
+    }
+  }
+  if ($('dashSub')) {
+    const secondReady = !!(currentView.secondRecheck && currentView.phase !== 'done');
+    $('dashSub').textContent = secondReady
+      ? '【二评已就绪】请重开一个 WorkBuddy 会话 → 点主按钮复制复核指令 → 粘贴派新代理复核（不连 WB 也能点主按钮看提示）'
+      : [sessionTaskLabel(currentSession), cv.statusLabel || currentView.phaseLabel, sessionCountText(currentView)].filter(Boolean).join(' · ');
+  }
+  if ($('progressBar')) $('progressBar').style.width = Math.round((Number(cv.progress) || 0) * 100) + '%';
+  // 回写批内有更细的“本批已写 n/m”文字，保留不动；不在批内时用同一快照纠正通用进度文字。
+  if (!running && $('progressTxt') && !inCollect) {
+    $('progressTxt').textContent = `已批改 ${cv.finalDone}/${cv.total} · 待批改 ${cv.todo} · 难卷 ${Math.max(0, Number(cv.awaitingTeacher) || 0)}`;
+  }
+  renderTodoBar();
+  if ($('speedChip')) {
+    $('speedChip').textContent = `阅卷速度 ${gradingSpeedText()}`;
+    $('speedChip').title = gradingSpeedTitle();
+  }
+  updateStartButton();
+}
+async function syncLiveStats() {
+  if (liveStatsBusy || fullStatsInFlight || !window.api.sessionStats || !currentView || currentView.archived || document.hidden) return;
+  liveStatsBusy = true;
+  try {
+    const st = await window.api.sessionStats();
+    if (st && st.ok) applyLiveStats(st);
+  } catch (e) {} finally { liveStatsBusy = false; }
+}
+
+async function refreshStatsInner(force) {
   if (!window.api.sessionStats) return null;
   const now = Date.now();
   if (!force && now - lastStatsAt < 900) return null;   // 1 秒节流：判得快时合并刷新
@@ -1503,6 +1603,12 @@ async function refreshStats(force) {
     }
   }
   return st;
+}
+
+async function refreshStats(force) {
+  if (liveStatsBusy || fullStatsInFlight) return null;
+  fullStatsInFlight = true;
+  try { return await refreshStatsInner(force); } finally { fullStatsInFlight = false; }
 }
 
 // 回写期间的后台数字刷新：同一时刻只留一个统计任务，期间再有新分也只补跑一轮。
@@ -13938,6 +14044,13 @@ registerStageJob({
   run: async () => { await tailDirectWatchTick(); }
 });
 setInterval(() => { stageDispatcherTick().catch(() => {}); }, 500);
+// 批改/回写在跑时，卡片与副标题跟随主进程的轻量快照（约 1 秒）；切回前台立即补一次。
+setInterval(() => {
+  if (running || offlineOn() || recheckRunning) syncLiveStats();
+}, 1000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && (running || offlineOn() || recheckRunning)) syncLiveStats();
+});
 // 调试探针：只读查看当前阶段和注册模块，不参与业务流程。
 window.__stageDebug = () => ({
   stage: pipelineStageName(),
