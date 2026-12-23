@@ -3787,6 +3787,11 @@ function openReview(startNo, all = false, onlyNos = null, pick = false, pointTag
 // 「改完某一种卷中途退出核对页，则变成当时对应的按钮」——switchView 本身不刷按钮，
 // 所以这里补一次 refreshStats + updateStartButton，否则退出来还写着进去前那一类的文案。
 function closeReview() {
+  // 老师离开核对页后，尾卷阶段不再独占站点。否则提交后网站没自动换卷、或老师手动
+  // 关闭核对页时，reviewTailMode/tailDirectLoop 会一直为真，普通回评队列被迫让路，
+  // 最后一份教师分就会永远停在“待回写”。
+  reviewTailMode = false;
+  tailDirectLoop = false;
   // F209：退出核对页时清掉没给分的直判假记录（老师「没给分的尾卷不要进记录」「退出一次多一份」）
   if (window.api.tailCleanUnscored) {
     window.api.tailCleanUnscored().then((r) => {
