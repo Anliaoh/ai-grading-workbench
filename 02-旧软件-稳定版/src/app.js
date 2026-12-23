@@ -3010,12 +3010,27 @@ function renderReviewRubric(boxId = 'reviewRubricText', metaId = 'reviewRubricMe
       const hint = $('rubricToggleHint');
       if (hint) hint.textContent = '▾ 收起';
     }
-    let html = '';
+    // 答案文字和图形必须保持原始顺序：不能因为要突出图片就把它整体挪到 (1) 前面。
+    // 图形按图注里的题内序号（如“（3）答案调控关系图”）放在对应段落之后，再继续后面的 (4)；
+    // 没写序号、对不上段落的图只能按原顺序附在文字之后，不能提前。
+    const figs = [];
     for (const im of ai.images) {
       if (!im || !/^data:image\/(?:png|jpeg|webp);base64,/.test(String(im.dataURL || ''))) continue;
-      html += '<figure class="rb-ai-fig"><img alt="原答案中需要画图的图形裁片" src="' + String(im.dataURL) + '"><figcaption>' + escHtml(String(im.caption || '原答案裁图')) + '</figcaption></figure>';
+      const mk = String(im.caption || '').match(/^\s*[（(]\s*(\d+)\s*[)）]/);
+      figs.push({ label: mk ? mk[1] : '', html: '<figure class="rb-ai-fig"><img alt="原答案中需要画图的图形裁片" src="' + String(im.dataURL) + '"><figcaption>' + escHtml(String(im.caption || '原答案裁图')) + '</figcaption></figure>' });
     }
-    html += '<div class="rb-ai-text">' + escHtml(ai.rubric) + '</div>';
+    let html = '';
+    const used = new Set();
+    const paras = String(ai.rubric).split(/\r?\n/);
+    for (const para of paras) {
+      if (para.trim()) html += '<div class="rb-ai-text">' + escHtml(para) + '</div>';
+      const mk = para.match(/^\s*[（(]\s*(\d+)\s*[)）]/);
+      if (!mk) continue;
+      for (let j = 0; j < figs.length; j++) {
+        if (figs[j].label === mk[1]) { html += figs[j].html; used.add(j); }
+      }
+    }
+    for (let j = 0; j < figs.length; j++) if (!used.has(j)) html += figs[j].html;
     box.innerHTML = html;
     return;
   }

@@ -303,7 +303,8 @@ h1 { font-size:21px; font-weight:600; letter-spacing:.2px; }
 .review-rubric-title #reviewRubricMeta { margin-left:auto; font-size:12px; font-weight:400; color:#64748b; }
 /* F202：改单列——双列(column-count:2)会把逐行转抄的细则拆成左右错位碎片（老师截图），
    评分标准要通顺可读、优先准确，不要为了一屏看全牺牲排版。 */
-.review-rubric-body { flex:1; min-height:0; overflow-y:auto; overflow-x:hidden; padding:8px 14px; font-size:13px; line-height:1.6; color:#334155; white-space:normal; overflow-wrap:anywhere; word-break:normal; column-count:1; }
+/* 这里不能开 CSS 多栏。Chromium 在固定高度、可滚动的 flex 区里给含大幅图片的内容分栏时，会把正文排到容器右侧被裁剪，肉眼整块空白。 */
+.review-rubric-body { flex:1; min-height:0; overflow-y:auto; overflow-x:hidden; padding:8px 14px; font-size:13px; line-height:1.6; color:#334155; white-space:normal; overflow-wrap:anywhere; word-break:normal; }
 .review-rubric-body .rb-h { font-weight:700; color:#1e3a5f; margin:4px 0 2px; break-after:avoid; }
 .review-rubric-body .rb-li { margin:1px 0; break-inside:avoid; }
 .review-rubric-body strong { font-weight:700; color:#1d4ed8; }
@@ -312,7 +313,7 @@ h1 { font-size:21px; font-weight:600; letter-spacing:.2px; }
 .review-rubric-body .rb-ai-text { white-space:pre-wrap; font-size:14px; line-height:1.85; color:#1f2937; }
 .review-rubric-body .rb-ai-pending { color:#64748b; padding:4px 0; }
 .review-rubric-body .rb-ai-fig { margin:10px 0 4px; padding:8px; border:1px solid #dbe4ef; border-radius:8px; background:#fff; text-align:center; break-inside:avoid; }
-.review-rubric-body .rb-ai-fig img { display:block; max-width:100%; height:auto; margin:0 auto; border-radius:4px; }
+.review-rubric-body .rb-ai-fig img { display:block; max-width:100%; max-height:200px; width:auto; height:auto; margin:0 auto; border-radius:4px; }
 .review-rubric-body .rb-ai-fig figcaption { margin-top:6px; font-size:12px; color:#64748b; }
 
 /* 开始改卷工作区：四步流程，一次只显示一步 */
