@@ -379,7 +379,7 @@ const OFFLINE_RUBRIC_IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 
 // AI 主控才是评分标准的整理者。软件只保存原始材料信息、验证主控提交的答案，并原样展示；
 // 旧 OCR / sliceRubricForAssignment / rules.json 不再作为判分或核对页的权威来源。
-function writeOfflineRubricSource(cfg, s) {
+function writeOfflineRubricSource(cfg, s, opts) {
   const sid = String((s && s.id) || '');
   const questionNo = String((cfg && cfg.selectedTaskNo) || '').trim();
   const materials = (cfg && cfg.materials) || {};
@@ -405,18 +405,42 @@ function writeOfflineRubricSource(cfg, s) {
     materials: sourceMaterials,
     note: '请以 materials 中 exists=true 的原始答案文件为准（PDF/图片看原版，文字 OCR 仅索引）。只提取当前题的标准答案/评分要点，不抄题干；仅当答案本身包含需要画图的图形时，从原答案裁剪对应图片。'
   };
-  let changed = false;
   const oldMeta = readJson(OFFLINE_RUBRIC_SOURCE_FILE, null);
   const sourceKey = JSON.stringify({ sid, questionNo, maxScore: meta.maxScore, step: meta.scoreStep, materials: sourceMaterials });
+  // OCR 文本长度等派生字段会随配置保存变化，不能仅凭它把老师已经验收的答案删掉。
+  // 将“材料是否真的变了”和“source 元数据是否落后于当前任务”分开判断。
+  const semantic = (obj) => JSON.stringify({
+    sid: obj && obj.sid, questionNo: obj && obj.questionNo,
+    maxScore: obj && obj.maxScore, step: obj && obj.step,
+    materials: ((obj && obj.materials) || []).map(m => ({
+      kind: m.kind, name: m.name, path: m.path, type: m.type, exists: m.exists, bytes: m.bytes
+    }))
+  });
+  let oldKeyObj = null;
+  try { oldKeyObj = oldMeta && oldMeta.sourceKey ? JSON.parse(oldMeta.sourceKey) : null; } catch (e) {}
+  const sameSemantic = !!oldKeyObj && semantic(oldKeyObj) === semantic({ sid, questionNo, maxScore: meta.maxScore, step: meta.scoreStep, materials: sourceMaterials });
+  const staleSourceFile = !!oldMeta && oldMeta.sourceKey !== sourceKey && !sameSemantic;
   if (!oldMeta || oldMeta.sourceKey !== sourceKey) {
     writeJson(OFFLINE_RUBRIC_SOURCE_FILE, { ...meta, sourceKey, at: new Date().toISOString() });
-    changed = true;
-    // 原始答案/题号/满分变了，上一份 AI 答案和裁图就不再对应当前任务。只清评分标准缓存，绝不清学生卷或历史。
-    for (const f of [OFFLINE_RUBRIC_AI_FILE, OFFLINE_RUBRIC_ACCEPTED_FILE, OFFLINE_RUBRIC_ERROR_FILE, OFFLINE_RUBRIC_FILE, OFFLINE_RUBRIC_OCR_FILE]) {
-      try { fs.rmSync(f, { force: true }); } catch (e) {}
+    // 只有原始材料确实换了、且当前任务没有一份已验收的答案时才清缓存。
+    // ① AI 刚提交并验收的答案（opts.accepted）要保留，用它把旧题号的 source 对齐；
+    // ② source 还停在旧任务/旧会话，但 rubric.json 已通过当前任务严格校验，也要保留。
+    if (staleSourceFile) {
+      let sameTaskAsOldSource = false;
+      try {
+        sameTaskAsOldSource = !!(oldKeyObj && String(oldKeyObj.sid || '') === sid && String(oldKeyObj.questionNo || '').trim() === questionNo);
+      } catch (e) {}
+      const acceptedForCurrent = readAcceptedRubric(sid, cfg);
+      const preserveAccepted = !!(opts && opts.accepted) || (!!acceptedForCurrent && !sameTaskAsOldSource);
+      if (!preserveAccepted) {
+        // 切题/换答案了：只清评分标准缓存，绝不清学生卷或历史。
+        for (const f of [OFFLINE_RUBRIC_AI_FILE, OFFLINE_RUBRIC_ACCEPTED_FILE, OFFLINE_RUBRIC_ERROR_FILE, OFFLINE_RUBRIC_FILE, OFFLINE_RUBRIC_OCR_FILE]) {
+          try { fs.rmSync(f, { force: true }); } catch (e) {}
+        }
+        try { fs.rmSync(OFFLINE_RUBRIC_ASSETS_DIR, { recursive: true, force: true }); } catch (e) {}
+        _rubricAiErrorKey = '';
+      }
     }
-    try { fs.rmSync(OFFLINE_RUBRIC_ASSETS_DIR, { recursive: true, force: true }); } catch (e) {}
-    _rubricAiErrorKey = '';
   }
   try { fs.mkdirSync(OFFLINE_RUBRIC_ASSETS_DIR, { recursive: true }); } catch (e) {}
   return meta;
@@ -540,6 +564,9 @@ function ingestAiRubric(s) {
     images: v.images.map(x => x.file), lanes: bb.lanes, total: bb.total, at: new Date().toISOString()
   };
   try { writeJson(OFFLINE_RUBRIC_ACCEPTED_FILE, receipt); } catch (e) {}
+  // 验收成功即把 source 元数据同步到当前题。否则新题首次验收后 source 仍可能停在旧题，
+  // 下次任何唤醒调用都会把“题号变了”误判成换题并清掉刚验收的答案。
+  try { writeOfflineRubricSource(s.config || readConfig(), s, { accepted: true }); } catch (e) {}
   try { fs.rmSync(OFFLINE_RUBRIC_ERROR_FILE, { force: true }); } catch (e) {}
   return { ...receipt, accepted: true };
 }

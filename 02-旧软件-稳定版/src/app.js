@@ -7537,17 +7537,11 @@ async function mainAction() {
   await refreshStats(true);
   const act = nextAction();
   try { window.api.tailDiagWrite('main-action-after-refresh', { actKind: act && act.kind, running: !!running, syncing: !!syncing, recheckRunning: !!recheckRunning }); } catch (e) {}
-  // F131（2026-12-07 23:25，老师定）：尾卷期三个按钮（核对/难卷/尾卷）都要能唤醒 WB 复制指令、
-  // 继续第三批——会话中断时点任意一个都能把会话和子代理拉回来。
-  // F119 原来只在核对按钮做了唤醒（无条件），难卷/尾卷没做；这里把唤醒收敛到一处、三类按钮同款无条件唤醒。
-  // 无条件和 F119 核对按钮现状一致：点按钮就是「确保第三批会话活着 + 进对应核对页」。
-  const tailThreeActs = ['review', 'judge', 'grade'];
-  // F138：API 模式没有 WB 会话——不 wakeWb（不弹 WorkBuddy/不复制 WB 指令），
-  // 内置 worker 继续 tick、主循环继续过卷；老师只在核对页确认即可。WB 模式保持原唤醒。
-  if (atTailPause() && tailThreeActs.includes(act.kind) && !apiAutoMode) {
-    try { await window.api.batch3MarkStart(); } catch (e) {}
-    try { await wakeWb(); } catch (e) {}
-  }
+  // 核对/难卷只是打开本地已收到的卷，绝不能顺手 wakeWorkbuddy：
+  // wake 会删 start.flag/hello、重发总控指令，还可能刷新 rubric-source；
+  // 2026-12-23 实测：AI 已验收第21题并回写84份，点“判37份AI判不了的”却触发这里，
+  // 把状态拉回等待 WB，并误清已验收的标准答案缓存。需要重发指令时用明确的唤醒按钮。
+  // 真正的 grade 入口在下方有自己的 wake 逻辑，API 模式另走内置 worker。
   // F098（2026-12-07 18:38）：老师定强制每批 500 份+主按钮改"复制指令"——
   // grade 状态（非尾卷）点主按钮 = 复制本次改卷指令并打开 WorkBuddy，老师开新会话续下一批，
   // 不在本会话继续过卷（单会话跑到 ~650 必崩 WB，分 500 一批换会话避开）。
