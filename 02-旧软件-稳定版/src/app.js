@@ -9019,7 +9019,6 @@ async function offlineRescoreBatchImpl(limit) {
   if (!items.length) return st;
   const opened = await ensureSiteOpen();
   if (!opened.ok) { st.stopped = opened.error || '阅卷窗口打不开'; return st; }
-  const progressJobs = [];
   let reviewReadRows = 0;
   try {
     const sr = await window.api.siteReadStatus();
@@ -9075,14 +9074,17 @@ async function offlineRescoreBatchImpl(limit) {
       continue;
     }
     st.consecutiveFail = 0;
-    // 回写下一份不用等界面数字查询完；统计在后台合并更新，批次结束等齐后再整包刷新。
-    // 统计本身要读会话/站点状态并重绘列表，不能在每成功一份后连续空转抢占主线程
-    // （写入间隔只有几百毫秒时，上一轮统计还没结束，下一轮就又排上，录入反而被拖出停顿）。
-    // 第一份后让界面尽快显示“已开始入账”，之后每 4 份校准一次；批次末尾 refreshSession 兜底。
-    if (st.done === 1 || st.done % 4 === 0) progressJobs.push(scheduleBackgroundStats());
+    // 老师 2026-12-23：只在本批录入完成后再核对/刷新一次，不在中途每 4 份统计或重绘。
+    // 回评时受控窗口与主线程都留给网站；中间只轻量写进度文本，不抢 UI/站点。
+    try {
+      const p = Number(((currentView || {}).offline || {}).rescored || 0) + st.done;
+      const txt = $('progressTxt');
+      if (txt) txt.textContent = `正在回写真分 ${p} 份 · 本批已写 ${st.done}/${st.total}`;
+    } catch (e) {}
   }
-  await Promise.allSettled(progressJobs);
+  // 录入全部结束后只做一次完整核对；结果以网站回读和持久化会话为准。
   await refreshSession();
+  try { await refreshStats(true); } catch (e) {}
   return st;
 }
 
