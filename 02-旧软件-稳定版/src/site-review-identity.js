@@ -17,7 +17,10 @@
     if (!raw || typeof raw !== 'object') return null;
     var id = text(raw.id != null ? raw.id : raw.rowId);
     var userCode = text(raw.userCode != null ? raw.userCode : raw.studentCode);
-    var score = raw.totalScore != null ? Number(raw.totalScore) : NaN;
+    // 网站原始行用 totalScore；盘点归一化后的内部行用 score。
+    // 主进程盘点返回的是内部行，核验已绑定行与前后对比都必须能再次归一化。
+    var rawScore = raw.totalScore != null ? raw.totalScore : raw.score;
+    var score = rawScore != null ? Number(rawScore) : NaN;
     if (!id || !userCode || !Number.isFinite(score)) return null;
     var rowNo = Number(raw.rowNo);
     var row = { id: id, userCode: userCode, score: score };

@@ -28,6 +28,22 @@ test('重复身份与畸形记录不会放行', () => {
   assert.equal(api.verifyBoundRow([{ id: 7 }, { totalScore: 1 }], bound).code, 'identity-not-found');
 });
 
+test('网站原始行和盘点归一化行都能用于核验及前后对比', () => {
+  const bound = { id: 'row-a', userCode: 'u1' };
+  const raw = [row('a', 1, 1), row('b', 2, 0.5)];
+  const normalized = api.normalizeRows(raw).map((r, i) => ({ ...r, rowNo: i + 1 }));
+  assert.equal(normalized[0].totalScore, undefined);
+  assert.equal(normalized[0].score, 1);
+  assert.deepEqual(api.verifyBoundRow(normalized, bound), {
+    ok: true, rowNo: 1, row: { id: 'row-a', userCode: 'u1', score: 1, rowNo: 1 }
+  });
+  const after = normalized.map(r => r.id === 'row-a' ? { ...r, score: 0.5 } : r);
+  assert.equal(api.verifyReviewOutcome(normalized, after, bound, 0.5).ok, true);
+  assert.equal(api.verifyReviewOutcome(normalized, [normalized[0]], bound, 0.5).code, 'review-row-missing');
+  assert.equal(api.verifyReviewOutcome(normalized, [{ ...normalized[0], score: undefined }], bound, 0.5).code, 'review-inventory-invalid');
+  assert.equal(api.verifyBoundRow([{ id: 'row-a', userCode: 'u1' }], bound).ok, false);
+});
+
 test('正常交卷只能由前后唯一新增行绑定', () => {
   const before = [row('c', 3, 0), row('b', 2, 0)];
   const after = [row('d', 4, 0), ...before];
