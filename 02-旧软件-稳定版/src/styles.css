@@ -47,6 +47,9 @@ h1 { font-size:21px; font-weight:600; letter-spacing:.2px; }
 .gate-banner { background:#faeeda; border:1px solid #efc77a; border-radius:10px; padding:12px 16px; margin-bottom:18px; }
 .gate-title { font-weight:600; color:#854f0b; }
 .gate-desc { color:#633806; font-size:12px; margin-top:2px; }
+.ledger-banner { background:#fcebeb; border-color:#f0a6a6; }
+.ledger-banner .gate-title { color:#991b1b; font-size:14px; }
+.ledger-banner .gate-desc { color:#7f1d1d; line-height:1.7; }
 .gate-actions { margin-top:8px; }
 /* 卡住卡片：红色系，和闸门（黄）区分开，一眼能看出是故障不是流程等待 */
 .stuck-card { background:#fcebeb; border:1px solid #f0a6a6; border-radius:10px; padding:12px 16px; margin-bottom:18px; }

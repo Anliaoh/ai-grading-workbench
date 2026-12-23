@@ -10,6 +10,7 @@ const SiteControlReview = require('./src/site-control/review.js');
 const RecheckState = require('./src/recheck/state.js');
 const GradingState = require('./src/grading/state.js');
 const GradingMachine = require('./src/grading/machine.js');
+const GradingProgress = require('./src/grading/progress-reconcile.js');
 const SiteReviewIdentity = require('./src/site-review-identity.js');
 const WritebackRetryPolicy = require('./src/writeback-retry-policy.js');
 const RecordsPackage = require('./src/records/package.js');
@@ -9982,7 +9983,22 @@ function buildViewCore(s) {
   const canonicalCollecting = !!(offlineAny && s.offlinePhase === 'collect');
   const canonicalKeepRaw = Number((((s.config || {}).offline) || {}).keepTail);
   const canonicalKeepTail = Math.max(0, Math.min(40, Number.isFinite(canonicalKeepRaw) ? Math.floor(canonicalKeepRaw) : 12));
-  const canonicalCollectTarget = Math.max(0, total - canonicalKeepTail - Math.max(0, Number((s.config && s.config.siteExternalRead) || 0)));
+  const canonicalExternalRead = Math.max(0, Number((s.config && s.config.siteExternalRead) || 0));
+  const canonicalCollectTarget = Math.max(0, total - canonicalKeepTail - canonicalExternalRead);
+  // 本地账本只统计有本地归属的卷；网站记录多出无主条目时不能把它继续算成“尾卷待办”。
+  const canonicalLocalAccounted = Math.max(passed, canonicalFinalDone + canonicalQueued + canonicalAwaitingRescore + canonicalUnscoredTeacher);
+  const progressReconcile = GradingProgress.reconcile({
+    enabled: offlineAny,
+    archived: !!s.archived,
+    total,
+    localFinalDone: canonicalFinalDone,
+    localAccounted: canonicalLocalAccounted,
+    siteDone,
+    externalRead: canonicalExternalRead,
+    keepTail: canonicalKeepTail,
+    tailPending: canonicalTailPending,
+    pendingLocal: canonicalQueued + canonicalAwaitingRescore + canonicalUnscoredTeacher
+  });
   let canonicalStatus = s.archived ? '已归档' : ({
     trial: '试阅批改中', running: '正式批改中', done: '已完成',
     trial_gate: '试阅闸门', audit_gate: '抽检闸门', hard_gate: '难卷闸门', tail_gate: '尾卷核对'
@@ -9996,6 +10012,7 @@ function buildViewCore(s) {
     else if (canonicalTailPending > 0) canonicalStatus = '待确认尾卷';
     else canonicalStatus = '待继续AI批改';
   }
+  if (progressReconcile.anomalous) canonicalStatus = '需核对网站成绩差异';
   const canonical = {
     total,
     passed,
@@ -10020,6 +10037,7 @@ function buildViewCore(s) {
       // 非收集阶段才使用它：真分写回数 / 总份数。
       progress: total > 0 ? Math.min(1, canonicalFinalDone / total) : 0
     }, s.phase),
+    progressReconcile,
     statusLabel: canonicalStatus
   };
   return {

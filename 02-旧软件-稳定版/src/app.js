@@ -379,11 +379,54 @@ function canonicalView(v) {
   };
 }
 
+// 两本账：本机确认回写的分数，不等于网站上的阅卷记录数。只有主进程能判断“多出来的记录”是否有本地归属；
+// 实时快照缺字段（旧主进程/热更新窗口）时用同一纯函数兜底，不在渲染层另编一套分母。
+function progressReconcileOf(v) {
+  const o = v || currentView || {};
+  const c = canonicalView(o);
+  if (!c || !c.total) return null;
+  if (c.progressReconcile) return c.progressReconcile;
+  if (!window.GradingProgress || !window.GradingProgress.reconcile) return null;
+  const off = o.offline || {};
+  return window.GradingProgress.reconcile({
+    enabled: !!off.enabled,
+    archived: !!o.archived,
+    total: c.total,
+    localFinalDone: c.finalDone,
+    localAccounted: Math.max(Number(c.passed) || 0, (Number(c.finalDone) || 0)
+      + (Number(c.queued) || 0) + (Number(c.awaitingRescore) || 0) + (Number(c.unscoredTeacher) || 0)),
+    siteDone: Number(o.siteDone) || 0,
+    externalRead: Math.max(0, Number((cfg && cfg.siteExternalRead) || 0)),
+    keepTail: offlineKeepTail(),
+    tailPending: c.tailPending,
+    pendingLocal: (Number(c.queued) || 0) + (Number(c.awaitingRescore) || 0) + (Number(c.unscoredTeacher) || 0)
+  });
+}
+
+function ledgerIssueOf(v) {
+  const r = progressReconcileOf(v);
+  return r && r.anomalous && !(v && v.archived) ? r : null;
+}
+
+function renderLedgerBanner(v) {
+  const el = $('ledgerBanner');
+  if (!el) return null;
+  const r = ledgerIssueOf(v);
+  el.hidden = !r;
+  if (r) {
+    if ($('ledgerTitle')) $('ledgerTitle').textContent = `先核对：网站记录比本机多 ${r.unattributedSite} 条`;
+    if ($('ledgerDesc')) $('ledgerDesc').textContent = r.message;
+  }
+  return r;
+}
+
 function sessionCountText(v) {
   const view = v || currentView || {};
   const c = canonicalView(view);
   if (!c.total) return '';
   if (c.collecting) return `原卷已收 ${c.passed}/${c.total}`;
+  const r = ledgerIssueOf(view);
+  if (r) return `本机已核对 ${r.localFinalDone}/${r.total} · 网站已阅 ${r.siteDone}/${r.total} · 多出 ${r.unattributedSite} 条待核对`;
   return `已批改 ${c.finalDone}/${c.total} · 待批改 ${c.todo}`;
 }
 
@@ -1360,11 +1403,19 @@ function applyLiveStats(st) {
     pulseNum(el);
   };
   const inCollect = !!cv.collecting && currentView.phase !== 'done';
+  const ledgerIssue = inCollect ? null : renderLedgerBanner(currentView);
   set('mTotal', st.total);
   if (inCollect) {
     set('mDoneLabel', '已收集'); set('mDone', cv.passed);
     set('mTodoLabel', '待收集'); set('mTodo', Math.max(0, Number(cv.collectTarget || 0) - Number(cv.passed || 0)));
     set('mAvgLabel', '均分(未判)'); set('mAvg', '—');
+  } else if (ledgerIssue) {
+    // 不把网站上多出来、无法归属本机记录的条目算成“本机已批改”，也不拿两份账硬凑成总数。
+    set('mDoneLabel', '本机已确认'); set('mDone', cv.finalDone);
+    set('mTodoLabel', '网站未阅'); set('mTodo', ledgerIssue.siteRemaining);
+    set('mAvgLabel', '批改均分');
+    set('mAvg', st.avgScore != null && Number.isFinite(Number(st.avgScore))
+      ? Number(st.avgScore).toFixed(1) : '—');
   } else {
     if ($('mDoneLabel')) $('mDoneLabel').textContent = '已批改';
     if ($('mTodoLabel')) $('mTodoLabel').textContent = '待批改';
@@ -1381,6 +1432,8 @@ function applyLiveStats(st) {
   if (partsEl) {
     if (inCollect) {
       partsEl.textContent = `留尾 ${offlineKeepTail()}`; partsEl.hidden = false;
+    } else if (ledgerIssue) {
+      partsEl.textContent = `含 ${ledgerIssue.unattributedSite} 条差异待核对`; partsEl.hidden = false;
     } else {
       const hardNow = Math.max(0, Number(cv.awaitingTeacher) || 0);
       const tailNow = Math.max(0, Number(cv.tailPending) || 0);
@@ -1406,7 +1459,9 @@ function applyLiveStats(st) {
   const liveProgress = window.GradingState.progressFraction(cv, currentView.phase);
   if ($('progressBar')) $('progressBar').style.width = Math.round(liveProgress * 100) + '%';
   // 回写批内有更细的“本批已写 n/m”文字，保留不动；不在批内时用同一快照纠正通用进度文字。
-  if (!running && $('progressTxt') && !inCollect) {
+  if (!running && $('progressTxt') && ledgerIssue) {
+    $('progressTxt').textContent = `本机已确认 ${ledgerIssue.localFinalDone}/${ledgerIssue.total} · 网站已阅 ${ledgerIssue.siteDone}/${ledgerIssue.total} · 多出 ${ledgerIssue.unattributedSite} 条待核对 · 网站剩余 ${ledgerIssue.siteRemaining} 份未阅`;
+  } else if (!running && $('progressTxt') && !inCollect) {
     $('progressTxt').textContent = `已批改 ${cv.finalDone}/${cv.total} · 待批改 ${cv.todo} · 难卷 ${Math.max(0, Number(cv.awaitingTeacher) || 0)}`;
   }
   renderTodoBar();
@@ -3411,6 +3466,8 @@ async function fetchNextTailPaper(label) {
 }
 
 async function tailDirectFetchAndShow() {
+  const ledgerIssue = ledgerIssueOf(currentView);
+  if (ledgerIssue) { toast(ledgerIssue.message, true, 15000); return false; }
   if (TailLease.fetching) return false;
   const epochAtEntry = TailLease.epoch();
   // 老师临时跳去抽检/难卷时，手里的尾卷还在：不要清掉它，优先回到那份未提交尾卷。
@@ -5528,6 +5585,7 @@ function renderSession() {
     $('dashSub').textContent = '请先走阅卷向导新建任务';
     fillDashSummary();
     $('gateBanner').hidden = true;
+    renderLedgerBanner(null);
     if ($('reviewPanel')) $('reviewPanel').hidden = true;
     $('checkBody').innerHTML = '<tr><td colspan="5" class="empty">暂无待核对答卷</td></tr>';
     $('recordBody').innerHTML = '<tr><td colspan="4" class="empty">暂无记录</td></tr>';
@@ -5545,6 +5603,7 @@ function renderSession() {
   // F312/F313（老师「上下数字不统一」）：收集期顶部三个卡也走"收集"口径，与下方进度条一致——
   // 已收集=passed、待收集=cap-passed、均分=—（还没判分），label 同步改成"已收集/待收集"。
   const inCollect = !!cv.collecting && !v.archived && v.phase !== 'done';
+  const ledgerIssue = inCollect ? null : renderLedgerBanner(v);
   if (inCollect) {
     const cap = Number(cv.collectTarget) || 0;
     const passed = Number(cv.passed) || 0;
@@ -5555,6 +5614,14 @@ function renderSession() {
     const tp = $('mTodoParts'); if (tp) tp.textContent = `留尾 ${offlineKeepTail()}`;
     $('mAvgLabel') && ($('mAvgLabel').textContent = '均分(未判)');
     $('mAvg').textContent = '—';
+  } else if (ledgerIssue) {
+    $('mDoneLabel') && ($('mDoneLabel').textContent = '本机已确认');
+    $('mTodoLabel') && ($('mTodoLabel').textContent = '网站未阅');
+    $('mAvgLabel') && ($('mAvgLabel').textContent = '批改均分');
+    $('mDone').textContent = cv.finalDone;
+    $('mTodo').textContent = ledgerIssue.siteRemaining;
+    const tp = $('mTodoParts');
+    if (tp) { tp.textContent = `含 ${ledgerIssue.unattributedSite} 条差异待核对`; tp.hidden = false; }
   } else {
     $('mDoneLabel') && ($('mDoneLabel').textContent = '已批改');
     $('mTodoLabel') && ($('mTodoLabel').textContent = '待批改');
@@ -5617,7 +5684,9 @@ function renderSession() {
   // 旧口径 siteDone−done 把「网站已交、本地未录入的同步滞后差」当难卷——那3份其实是
   // 已提交的尾卷/占位卷，不是难卷，误导老师。改用真实待定分难卷数（和顶部卡片/难卷列表同源）。
   const hardForText = Math.max(0, Number(cv.awaitingTeacher || 0));
-  $('progressTxt').textContent = `已批改 ${cv.finalDone}/${cv.total} · 待批改 ${cv.todo} · 难卷 ${hardForText}`;
+  $('progressTxt').textContent = ledgerIssue
+    ? `本机已确认 ${ledgerIssue.localFinalDone}/${ledgerIssue.total} · 网站已阅 ${ledgerIssue.siteDone}/${ledgerIssue.total} · 多出 ${ledgerIssue.unattributedSite} 条待核对 · 网站剩余 ${ledgerIssue.siteRemaining} 份未阅`
+    : `已批改 ${cv.finalDone}/${cv.total} · 待批改 ${cv.todo} · 难卷 ${hardForText}`;
   // F283（1期 collectFirst）：收集模式显示"已收集N/上限"，进度条按收集数走（过卷到留尾点）
   if (inCollect) {
     const collected = Number(cv.passed) || 0;
@@ -5630,6 +5699,8 @@ function renderSession() {
     // F309：判满目标扣外部基线（与2期nextAction一致）
     const cap = Math.max(0, (Number(v.total) || 0) - offlineKeepTail() - Math.max(0, Number((cfg && cfg.siteExternalRead) || 0)));
     $('progressTxt').title = `一评重构2期：8路评分+红框+分类判分中，已批改 ${cv.finalDone}/${v.total}；判满后点主按钮切尾卷`;
+  } else if (ledgerIssue) {
+    $('progressTxt').title = ledgerIssue.message;
   } else if ($('progressTxt')) {
     $('progressTxt').title = `已批改 ${cv.finalDone}/${v.total}（本机已写回真分） · 待批改 ${cv.todo}：待AI判 ${cv.queued}、待回写 ${cv.awaitingRescore}、待老师定分 ${cv.awaitingTeacher}、待确认尾卷 ${cv.tailPending}。网站已阅 ${v.siteDone}/${v.total} 只作换卷/流程参考，不等同于真分进度。`;
   }
@@ -7090,6 +7161,9 @@ function allWorkDone(v) {
 // 例外是尾卷暂停期：那一段固定走 tailQueueAction()（核对卷 → 难卷 → 尾卷）。
 function nextAction() {
   const v = currentView || {};
+  // 网站记录已经超出本机可归属的范围：两本账没核清之前，不继续按“本机还剩 N 份尾卷”催录。
+  const ledgerIssue = ledgerIssueOf(v);
+  if (ledgerIssue) return { kind: 'ledger-blocked', n: ledgerIssue.unattributedSite, siteRemaining: ledgerIssue.siteRemaining };
   // 二评已判满但网站回评还没写完时，即使会话已被标成 done，也不能直接跳到下一题。
   const offLeft = v.offline || {};
   if (v.secondRecheck && Number(offLeft.waitingRescore || 0) > 0) return { kind: 'rescore', n: Number(offLeft.waitingRescore || 0) };
@@ -7583,6 +7657,7 @@ function mainButtonText(act) {
   const _offPending = Number(_offNow.wait || 0) + Number(_offNow.sent || 0);
   if (laneStandby && running && _offPending > 0) return '等待子代理接管（进度已保住）';
   switch (act.kind) {
+    case 'ledger-blocked': return `先核对网站多出的 ${act.n} 条记录（暂勿继续判尾卷）`;
     case 'agentdown': return '复制指令（唤醒新会话续批）';
     // 尾卷不是抽检：它还没交给网站，要老师逐份看原卷放行，文案必须说清楚。
     // 尾卷暂停期这三类按老师定的顺序出现：核对卷 → 难卷 → 尾卷，文案直接写清是哪一类。
@@ -7627,6 +7702,7 @@ function mainButtonText(act) {
 
 function mainButtonTip(act) {
   switch (act.kind) {
+    case 'ledger-blocked': return `网站记录与本机账不一致：多出 ${act.n} 条无本地归属的已阅记录，网站还剩 ${act.siteRemaining} 份未阅。请先逐条核对网站成绩；系统不会猜着归属、继续回写或按旧尾卷数取卷`;
     case 'agentdown': return act.waitingStart
       ? `已复制新会话指令，评分会话还没心跳（等老师粘贴发送并回复「开始」）；${act.inflight} 份卷顶在缓冲里，不会丢。回复「开始」后自动接着判，别点「继续批改」空等`
       : `评分会话心跳 ${act.ageSec} 秒没刷新，${act.inflight} 份卷顶在判分缓冲里。点这里复制新会话指令并打开 WorkBuddy；回复「开始」后这批卷会接着判，不会丢`;
@@ -7726,6 +7802,8 @@ function openAuditOnly() {
 
 // 独立入口：「尾卷」直接进尾卷闸门/待交尾卷/老师直判；不改变主按钮的 抽检→难卷→尾卷 顺序。
 async function openTailOnly() {
+  const ledgerIssue = ledgerIssueOf(currentView);
+  if (ledgerIssue) { toast(ledgerIssue.message, true, 15000); return false; }
   if (!currentSession) { toast('请先新建任务', true); return false; }
   if (TailLease.fetching) { toast('正在进入/抓取尾卷，请稍候…'); return false; }
   if (TailLease.loop) {
@@ -7810,6 +7888,8 @@ async function mainAction() {
     });
   } catch (e) {}
   if (currentView && currentView.archived) { toast('本任务已归档，不能继续操作；请新建任务', true); return; }
+  const ledgerAtEntry = ledgerIssueOf(currentView);
+  if (ledgerAtEntry) { toast(ledgerAtEntry.message, true, 15000); return; }
   // 老师 2026-12-04 00:44/01:56：running=true 时如果 nextAction 是老师的活（judge/blocker/review/tail，
   // 以及尾卷判卷 grade+tailRun），不能一句"正在批改中"拦掉——尾卷暂停期主循环常驻 running=true，
   // 老师点按钮是进核对页（尾卷页准备好才能跳），不冲突。只有真正过卷判分（grade 非 tailRun / agentdown）才拦。
@@ -7837,6 +7917,11 @@ async function mainAction() {
   // 先拉一次轻量数字：按钮上写的是哪一步，就真的做哪一步，不按过期状态派活
   await refreshStats(true);
   const act = nextAction();
+  if (act.kind === 'ledger-blocked') {
+    const issue = ledgerIssueOf(currentView);
+    toast(issue ? issue.message : '网站记录与本机账不一致，请先核对成绩，暂勿继续尾卷录入', true, 15000);
+    return;
+  }
   try { window.api.tailDiagWrite('main-action-after-refresh', { actKind: act && act.kind, running: !!running, syncing: !!syncing, recheckRunning: !!recheckRunning }); } catch (e) {}
   // 核对/难卷只是打开本地已收到的卷，绝不能顺手 wakeWorkbuddy：
   // wake 会删 start.flag/hello、重发总控指令，还可能刷新 rubric-source；
@@ -8275,17 +8360,18 @@ function updateStartButton() {
     // 老师点按钮是进核对页（尾卷页准备好才能跳转），两者不冲突。
     // 只有非尾卷期的普通批改才禁用防连点。
     const tailPhase = atTailPause();
+    const ledgerBlocked = act.kind === 'ledger-blocked';
     // F328：收集四态（收集中/待派8路/8路判分中/判满待切尾卷）必须始终可点——
     // 主循环running、后台复核、同步都不能把主按钮锁成「批改中…」；点击由mainAction按真实阶段恢复。
     const collectAction = COLLECT_ACTION_KINDS.includes(act.kind);
     // F249：表单期(reconcile/second-enter)不被 running 残留禁用——一评已结束，
     // 主循环若还没退干净也不该挡住老师建表单/进二评。
-    b.disabled = formPhase || collectAction ? false
+    b.disabled = formPhase || collectAction || ledgerBlocked ? false
       : (tailPhase ? (recheckBlocking || !!syncing) : (!!running || recheckBlocking || !!syncing));
-    b.textContent = formPhase || collectAction ? mainButtonText(act)
+    b.textContent = formPhase || collectAction || ledgerBlocked ? mainButtonText(act)
       : ((!tailPhase && running) ? '批改中…'
       : (recheckBlocking ? '正在复核…' : (syncing ? '同步中…' : mainButtonText(act))));
-    b.title = (formPhase || collectAction) ? mainButtonTip(act)
+    b.title = (formPhase || collectAction || ledgerBlocked) ? mainButtonTip(act)
       : ((!tailPhase && running) ? '正在批改，先别重复点'
       : (recheckBlocking ? '复核子代理正在逐份判，判完会自动往下走'
         : (syncing ? '正在逐份改回网站，等这一批走完再点' : mainButtonTip(act))));
@@ -8312,6 +8398,7 @@ function renderTodoBar() {
   bar.hidden = !v;
   if (!v) return;
   const cv = canonicalView(v);
+  const ledgerIssue = ledgerIssueOf(v);
   // F129：抽检只数真正待核对的抽检卷，不再混入尾卷闸门——尾卷有了自己的独立入口。
   const auditAction = tailQueueAction();
   const reviewTodoN = (auditAction && auditAction.audit) ? (Number(auditAction.n) || 0) : 0;
@@ -8323,7 +8410,8 @@ function renderTodoBar() {
   const tailUnsentN = ((currentSession && currentSession.records) || []).filter(r =>
     r && (r.tailPred || r.tailConfirm) && r.score != null && !r.siteSubmitted && r.siteSubmitState !== 'submitted'
   ).length;
-  const tailTodoN = Math.max(tailGateN, tailUnsentN, tailLeftN);
+  // 两本账有差异时，不能一边显示“网站还剩 8 份未阅”，一边按本机旧账挂出“尾卷 12 份”入口。
+  const tailTodoN = ledgerIssue ? 0 : Math.max(tailGateN, tailUnsentN, tailLeftN);
   const items = v ? [
     { kind: 'review', el: 'todoReview', n: reviewTodoN },
     // 「未给分归类」是分类入口，不是催办：老师想看就看，不看不影响批改
@@ -8372,7 +8460,9 @@ function renderTodoBar() {
   if ($('todoNone')) {
     $('todoNone').hidden = any;
     // F313：收集期这句"点主按钮继续批改"会误导（没派子代理、没在批改）
-    if (!any && collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done') {
+    if (ledgerIssue) {
+      $('todoNone').textContent = `先核对网站多出的 ${ledgerIssue.unattributedSite} 条已阅记录；核清前不继续尾卷录入`;
+    } else if (!any && collectFirstOn() && currentView && !currentView.archived && currentView.phase !== 'done') {
       $('todoNone').textContent = '正在过卷收集，不用动手；收集完成后点主按钮「收集完成·分8路」再判分';
     } else if (!any) {
       $('todoNone').textContent = '没有要你动手的，点右边主按钮继续批改就行';
@@ -10568,6 +10658,8 @@ async function runGradingLoop(opts = {}) {
   const collectStageEntry = collectPipelineStage();
   if (recheckRunning && !atTailPause() && !collectStageEntry) { toast('复核还没跑完，先等它判完再继续批改', true); return; }
   if (!currentSession || (currentView && currentView.phase === 'done')) { toast('请先通过阅卷向导新建任务', true); return; }
+  const ledgerAtEntry = ledgerIssueOf(currentView);
+  if (ledgerAtEntry) { toast(ledgerAtEntry.message, true, 15000); updateStartButton(); return; }
   // 所有自动续跑路径的最后一道闸：没有 WorkBuddy 评分会话就不读卷、不过卷、不写占位。
   // F283（1期 collectFirst）：收集模式不派活、不需要评分会话，跳过这道闸直接过卷收集。
   // 8路静态判分期同样不需要主会话心跳：子代理已各自读 pK/batch.json 在判，监控循环要能重启。
@@ -10655,6 +10747,13 @@ async function runGradingLoop(opts = {}) {
       // 回评批次结束时 offlineRescoreBatchImpl 已做过完整刷新；紧接着的主循环
       // 不再马上重复拉一次整包会话。距上次完整渲染超过 1 秒才在这里补刷新。
       if (!lastFullRefreshAt || Date.now() - lastFullRefreshAt >= 1000) await refreshSession();
+      const ledgerInLoop = ledgerIssueOf(currentView);
+      if (ledgerInLoop) {
+        running = false;
+        updateStartButton();
+        toast(ledgerInLoop.message, true, 15000);
+        break;
+      }
 
       // F137（老师 2026-12-07 23:59 定「暂停要停过卷+停判分、结束保进度」）：
       // F156 扩展到 WB 模式：暂停/结束按钮两种模式都可用。
@@ -13682,7 +13781,11 @@ function bindAll() {
     if (kind === 'review') openAuditOnly();
     else if (kind === 'classify') openClassifyView();
     else if (kind === 'judge') openUndecidedReview();
-    else if (kind === 'tail') openTailOnly();
+    else if (kind === 'tail') {
+      const ledgerIssue = ledgerIssueOf(currentView);
+      if (ledgerIssue) toast(ledgerIssue.message, true, 15000);
+      else openTailOnly();
+    }
     // 老师 2026-12-03 21:00：changed（看改分）/sync（同步）入口已删，忽略
     else if (kind === 'recheck') mainAction();
   });

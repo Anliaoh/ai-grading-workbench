@@ -254,6 +254,11 @@
         <div class="gate-desc" id="gateDesc"></div>
       </div>
 
+      <div class="gate-banner ledger-banner" id="ledgerBanner" hidden role="alert">
+        <div class="gate-title" id="ledgerTitle"></div>
+        <div class="gate-desc" id="ledgerDesc"></div>
+      </div>
+
       <div class="progress-panel panel">
         <div class="panel-head progress-head"><h2>批改进度</h2><div class="toolbar"><span class="speed-chip" id="speedChip">阅卷速度 —</span><button class="btn tiny ghost" id="btnStuckReport" hidden title="打开最近一份卡单排查报告">查看排查报告</button><button class="btn tiny" id="btnAuditNow" title="立刻抽一批已批改的卷交老师核对，不影响原有抽检节奏">立即抽检</button><button class="btn tiny" id="btnExport">导出成绩表 CSV</button></div></div>
         <div class="progress"><div class="progress-bar" id="progressBar"><span class="progress-shine"></span></div></div>
@@ -903,6 +908,7 @@
 <script src="site-control/review.js"></script>
 <script src="recheck/state.js"></script>
 <script src="grading/state.js"></script>
+<script src="grading/progress-reconcile.js"></script>
 <script src="site-review-identity.js"></script>
 <script src="tail-lease.js"></script>
 <script src="site-stage.js"></script>
