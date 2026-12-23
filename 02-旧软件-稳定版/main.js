@@ -9717,9 +9717,9 @@ function buildViewCore(s) {
   // 待判（AI 判不了、等老师定分）/ 待同步（复核改过分还没回评到网站）
   // 统一“还要老师定夺”的队列：复核判不了，以及离线/尾卷判不了。三类可能有重叠，按卷去重。
   // 已由老师亲手定分的卷（含教师回评）立即移出，即使它曾经是 hard 或 recheckState=undecided。
-  const pendingJudgementRecs = s.records.filter(r => r && !isTeacherScored(r) && (
-    r.recheckState === 'undecided' || r.offlineState === OFFLINE_UNDECIDED || r.offlineState === 'hard-review'
-  ));
+  // 复核标记 undecided 只是“请老师看回评意见”，分数已经写回，不是未出分的难卷。
+  const pendingJudgementRecs = s.records.filter(r => r && !isTeacherScored(r)
+    && (r.offlineState === OFFLINE_UNDECIDED || r.offlineState === 'hard-review'));
   const pendingJudgement = pendingJudgementRecs.length;
   // 其中「离线并行批改判不了」的那部分：网站上已经交过 0 分、不会卡住换卷，
   // 所以卷子还没过完时不该抢主按钮、也不该停下批改；等过完卷再一起催老师定分。

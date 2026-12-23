@@ -1366,6 +1366,19 @@ async function refreshStats(force) {
       offline: st.offline || currentView.offline, speedDone: st.speedDone
     });
   }
+  // 复核意见待看带 recheckState=undecided，但分数早已写回，不是未出分的难卷。
+  // 只按当前会话里真正还没定分的离线难卷计数，避免复核意见盖住尾卷入口。
+  const realHard = hardTodoOf(currentView);
+  currentView.pendingJudgement = realHard;
+  currentView.hardTodo = realHard;
+  if (currentView.canonical) {
+    const cvHard = Object.assign({}, currentView.canonical, {
+      awaitingTeacher: realHard, unscoredTeacher: realHard, hardTodo: realHard
+    });
+    cvHard.tailPending = Math.max(0, Number(cvHard.todo || 0) - Number(cvHard.queued || 0)
+      - Number(cvHard.awaitingRescore || 0) - realHard);
+    currentView.canonical = cvHard;
+  }
   const cv = canonicalView(currentView);
   // 评分会话掉线 + 缓冲顶满时，主按钮不能再写「继续批改」，否则老师会一直空点。
   await checkGradeSessionDown(force);
@@ -6670,7 +6683,8 @@ function tailPointReached(v) {
   // 旧版用本地 done 且多减1（done>=total-keep-1），和阶段判断的 siteDone 口径并存会在边界打架。
   // 已阅量跟随网站（老师定的权威源）；难卷/未交的保护由 stage 的 tailUnfinished 负责，不在这里堆。
   const siteDoneN = Number(o.siteDone != null ? o.siteDone : 0);
-  return siteDoneN >= totalN - keep;
+  const extBase = Math.max(0, Number((cfg && cfg.siteExternalRead) || 0));
+  return siteDoneN >= Math.max(0, totalN - keep - extBase);
 }
 
 // 是否已经进入尾卷暂停期：到留尾点（或已在尾卷模式）。
@@ -11087,15 +11101,9 @@ async function confirmWorkspaceInfo() {
   // F255d：新任务走完向导、信息确认时，最后再钉一次 siteReadCount=0——
   // 之前向导第2步读题目/全局 cfg 可能把网站的旧已阅量（826）带进来，这里彻底清掉。
   if (newTaskWizard) cfg.siteReadCount = 0;
-  // F309（老师「收集前网站已有的外部卷要排除，否则留尾点失准」）：
-  // 第2步确认这一刻，快照网站"本轮开始前就已被判"的外部卷数作基线。过卷判留尾时把
-  // 网站已阅减去这个基线，才等于本轮自己过卷交0分的份数——外部卷不占留尾名额。
-  // 只读快照、不改显示口径（界面"已阅"仍跟随网站真实值）。
-  if (newTaskWizard) {
-    let ext = 0;
-    try { const ti = await window.api.readTaskInfo(); if (ti && ti.ok) ext = Number(ti.readCount) || 0; } catch (e) {}
-    cfg.siteExternalRead = Math.max(0, ext);
-  }
+  // 留尾只按这一轮实际收到的卷计算；不拿可能属于上一题的 task-info 旧已阅量当基线，
+  // 否则会误扣外部卷、提前进入尾卷且整题卡死。
+  cfg.siteExternalRead = 0;
   // 钉死份数只是测试版跑 50 份小批量的手段；老师版不钉，份数跟网站走。
   // 不加这个标记，测试版接管时（会话里还没有记录）会被网站整站量覆盖：实测 5 份被写成 1085，
   // 主循环按 1085 - keepTail 一路过卷，58 秒就多交了 4 份 0 分出去。
