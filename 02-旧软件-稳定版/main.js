@@ -9488,7 +9488,9 @@ function buildView(s) {
   const canonicalTailPending = offlineAny
     ? Math.max(0, canonicalTodo - canonicalQueued - canonicalAwaitingRescore - canonicalAwaitingTeacher) : 0;
   const canonicalCollecting = !!(offlineAny && s.offlinePhase === 'collect');
-  const canonicalCollectTarget = Math.max(0, total - offlineKeepTail() - Math.max(0, Number((s.config && s.config.siteExternalRead) || 0)));
+  const canonicalKeepRaw = Number((((s.config || {}).offline) || {}).keepTail);
+  const canonicalKeepTail = Math.max(0, Math.min(40, Number.isFinite(canonicalKeepRaw) ? Math.floor(canonicalKeepRaw) : 12));
+  const canonicalCollectTarget = Math.max(0, total - canonicalKeepTail - Math.max(0, Number((s.config && s.config.siteExternalRead) || 0)));
   let canonicalStatus = s.archived ? '已归档' : ({
     trial: '试阅批改中', running: '正式批改中', done: '已完成',
     trial_gate: '试阅闸门', audit_gate: '抽检闸门', hard_gate: '难卷闸门', tail_gate: '尾卷核对'
