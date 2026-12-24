@@ -23,6 +23,56 @@
     return { ok: true, accepted: true, readCount: now };
   }
 
+  // 重启/断点恢复前先核对整条收集流水。只允许“前面都是已确认的卷，末尾最多一份待确认”。
+  // 旧版 blocked/未知收据必须交回人工核对，绝不因为新流程不认识这个状态就把它删掉重交。
+  function validateCollectionProgress(records) {
+    if (!Array.isArray(records)) return { ok: false, code: 'invalid-input', error: '原卷收集记录格式不对' };
+    const last = records.length - 1;
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      if (!rec || !String(rec.no || '').trim()) return { ok: false, code: 'invalid-local-record', index: i, error: `第 ${i + 1} 份原卷缺少记录号` };
+      const receipt = rec.collectReceipt;
+      const phase = receipt && String(receipt.phase || '');
+      if (receipt && !['prepared', 'accepted', 'done'].includes(phase)) {
+        return { ok: false, code: 'legacy-receipt-blocked', index: i, error: `原卷 ${rec.no} 留有旧版“${phase || '未知'}”收据，必须先核对网站结果` };
+      }
+      const bound = !!(rec.siteIdentity && identityOf(rec.siteIdentity));
+      const confirmed = rec.siteSubmitted === true && rec.siteSubmitState === 'submitted';
+      if (rec.siteIdentity && !bound) return { ok: false, code: 'bound-identity-invalid', index: i, error: `原卷 ${rec.no} 已有的学生身份不完整` };
+      if (bound) {
+        if (!confirmed) return { ok: false, code: 'bound-not-submitted', index: i, error: `原卷 ${rec.no} 已有身份但不是已确认的提交` };
+        if (phase === 'prepared') return { ok: false, code: 'legacy-receipt-inconsistent', index: i, error: `原卷 ${rec.no} 已有身份却仍是未确认的旧收据` };
+        continue;
+      }
+      const count = rec.collectCount;
+      if (count && count.confirmedAt && confirmed) {
+        const baseline = Number(count.baseline);
+        const seen = Number(count.readCount);
+        if (!Number.isInteger(baseline) || baseline < 0 || seen !== baseline + 1) return { ok: false, code: 'count-proof-invalid', index: i, error: `原卷 ${rec.no} 的已阅数确认记录不一致` };
+        continue; // 已确认但还没做收齐后的批量绑定。
+      }
+      if (i !== last) return { ok: false, code: 'earlier-unconfirmed', index: i, error: `前面第 ${i + 1} 份原卷还没有确认提交成功，不能跳过它继续收下一份` };
+      if (count && rec.siteSubmitState === 'collecting' && !rec.siteSubmitted) {
+        const baseline = Number(count.baseline);
+        if (!Number.isInteger(baseline) || baseline < 0) return { ok: false, code: 'baseline-invalid', index: i, error: `原卷 ${rec.no} 的交卷前已阅数无效` };
+        continue;
+      }
+      if (receipt && phase === 'prepared' && rec.siteSubmitState === 'prepared' && !rec.siteSubmitted) {
+        const baseline = Number(receipt.beforeReadCount);
+        if (!Number.isInteger(baseline) || baseline < 0) return { ok: false, code: 'baseline-invalid', index: i, error: `原卷 ${rec.no} 的旧版交卷前已阅数无效` };
+        continue;
+      }
+      // 新流程只在本进程写完原卷、尚未保存基线前可能留下这一种空记录（显式标记 collectByCount）。
+      // 它还没有点过 0 分，重启后可以安全地重新读取当前已阅数再开始；不带标记的旧 unknown 不得这样重试。
+      if (!receipt && !count && rec.collectByCount === true && rec.siteSubmitState === 'unknown' && rec.siteSubmitted !== true
+          && rec.offlineState === 'wait' && !rec.offlineProof) {
+        continue;
+      }
+      return { ok: false, code: 'last-state-unknown', index: i, error: `原卷 ${rec.no} 处于未提交/失败等无法确认的状态，不能自动重交` };
+    }
+    return { ok: true };
+  }
+
   function planBatchBind(records, rows) {
     if (!Array.isArray(records) || !Array.isArray(rows)) return { ok: false, code: 'invalid-input', error: '名单或原卷记录格式不对' };
     const seenIds = new Set();
@@ -72,7 +122,7 @@
     return { ok: true, assignments, done: false };
   }
 
-  const api = { classifyReadCount, planBatchBind };
+  const api = { classifyReadCount, validateCollectionProgress, planBatchBind };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.CollectCount = api;
 })(typeof window !== 'undefined' ? window : globalThis);

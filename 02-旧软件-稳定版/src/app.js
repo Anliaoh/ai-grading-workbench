@@ -10282,23 +10282,38 @@ function rememberCollectRecord(rec) {
   try { renderSession(); } catch (e) {}
 }
 async function readCollectCountStatus(waitMs) {
-  const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
+  const wait = waitMs === undefined ? 5000 : Math.max(0, Number(waitMs) || 0);
+  const deadline = Date.now() + wait;
   let last = { ok: false, error: '暂时读不到阅卷页的已阅数' };
+  let candidate = null;
   while (true) {
     try {
       const st = await window.api.siteReadStatus();
       if (!st || !st.ok) last = { ok: false, error: (st && st.error) || '暂时读不到阅卷页的已阅数' };
       else if (st.loginPage || st.stage === 'login') return { ok: false, error: '阅卷网站需要重新登录' };
-      else if (!st.ready || !st.hasPaper || !Number.isInteger(Number(st.readCount)) || Number(st.readCount) < 0) last = { ok: false, error: '阅卷页还在加载，暂时读不到有效的已阅数' };
-      else return st;
-    } catch (e) { last = { ok: false, error: (e && e.message) || String(e) }; }
+      else {
+        const read = Number(st.readCount);
+        const total = Number(st.totalPapers);
+        const valid = st.ready === true && st.hasPaper === true && Number.isInteger(read) && read >= 0
+          && Number.isInteger(total) && total > 0 && read <= total;
+        if (!valid) { candidate = null; last = { ok: false, error: '阅卷页还在加载，暂时读不到有效的已阅数' }; }
+        else if (candidate && candidate.readCount === read && candidate.total === total) {
+          return { ...st, readCount: read, totalPapers: total };
+        } else {
+          // 页面异步刷新/换卷的瞬间可能短暂显示旧数字或0；连续两次一致才当成可用的当前值。
+          candidate = { readCount: read, total };
+          last = { ok: false, error: '阅卷页正在刷新，正在确认已阅数' };
+        }
+      }
+    } catch (e) { candidate = null; last = { ok: false, error: (e && e.message) || String(e) }; }
     if (Date.now() >= deadline) return last;
-    await sleep(300);
+    await sleep(350);
   }
 }
 function collectFeedTarget() {
   const total = Number((currentSession && currentSession.config && currentSession.config.totalPapers) || (currentView && currentView.total) || 0);
-  const tail = Number((cfg && cfg.offline && cfg.offline.keepTail) || (cfg && cfg.keepTail) || 3);
+  // 与界面的留尾保护使用同一个口径：0 合法，缺失才用默认12，绝不能用 || 把0换成3。
+  const tail = offlineKeepTail();
   const external = Math.max(0, Number((cfg && cfg.siteExternalRead) || 0));
   return Math.max(0, total - tail - external);
 }
@@ -10310,9 +10325,9 @@ async function waitCollectReadCount(rec, timeoutMs) {
     const st = await readCollectCountStatus(5000);
     if (st.ok) {
       const checked = window.CollectCount.classifyReadCount(baseline, st.readCount);
-      if (!checked.ok) return checked;
       if (checked.accepted) return { ...checked, status: st };
-      last = { ok: false, error: `阅卷页已阅数仍是 ${baseline}` };
+      // 页面过渡中偶尔会短暂读到旧值/跳变；在总超时内继续确认，不把瞬时读数当成最终结论。
+      last = checked.ok ? { ok: false, error: `阅卷页已阅数仍是 ${baseline}` } : { ok: false, error: checked.error };
     } else last = st;
     if (Date.now() >= deadline) return last;
     await sleep(500);
@@ -10370,25 +10385,35 @@ async function bindCollectedIdentitiesOnce() {
 async function offlineCollectOnlyStep(paper) {
   const records = (currentSession && currentSession.records) || [];
   const target = collectFeedTarget();
-  if (target > 0 && records.length >= target) {
-    return await bindCollectedIdentitiesOnce() ? 'continue' : 'break';
+  const progress = window.CollectCount.validateCollectionProgress(records);
+  if (!progress.ok) {
+    toast('过卷记录需要人工核对：' + progress.error + '。已暂停，没有重新提交任何 0 分。', true, 20000);
+    return 'break';
+  }
+  if (records.length >= target) {
+    // 到留尾点只做一次名单盘点绑定；之后停下交回老师「收集完成」，不能空转继续找下一份。
+    await bindCollectedIdentitiesOnce();
+    return 'break';
   }
   const last = records[records.length - 1];
+  const freshCountRecord = !!(last && last.collectByCount === true && last.siteSubmitState === 'unknown'
+    && !last.collectCount && !last.collectReceipt);
   let rec = null;
   let retrying = false;
   let baseline = NaN;
-  if (last && !(last.siteSubmitted && last.siteSubmitState === 'submitted')) {
+  if (last && !(last.siteSubmitted && last.siteSubmitState === 'submitted') && !freshCountRecord) {
     // 上一份已经点过 0 分，但还没确认交上。只读已阅数，不盘点名单、不猜学生。
     const st = await readCollectCountStatus(5000);
     if (!st.ok) { toast(st.error + '。已暂停，登录或恢复阅卷页后点继续；不会重复提交。', true, 18000); return 'break'; }
     baseline = Number(last.collectCount && last.collectCount.baseline);
     if (!Number.isInteger(baseline) || baseline < 0) baseline = Number(last.collectReceipt && last.collectReceipt.beforeReadCount);
-    if (!Number.isInteger(baseline) || baseline < 0) baseline = Math.max(0, records.length - 1);
+    // 绝不按记录条数/行号猜基线，否则会把后来的已阅份数算到这一份头上并错误重交。
+    if (!Number.isInteger(baseline) || baseline < 0) { toast('这份原卷没有可核对的有效提交前已阅数；已暂停，不会自动重交。', true, 18000); return 'break'; }
     const checked = window.CollectCount.classifyReadCount(baseline, st.readCount);
     if (!checked.ok) { toast(checked.error + '。已暂停，不会再次提交 0 分。', true, 18000); return 'break'; }
     if (checked.accepted) {
       if (!await confirmCollectedByCount(last, checked.readCount)) return 'break';
-      if (records.length >= target) return await bindCollectedIdentitiesOnce() ? 'continue' : 'break';
+      if (records.length >= target) { await bindCollectedIdentitiesOnce(); return 'break'; }
       const next = await waitNextPaper(last.no);
       if (!next || !next.ok) { toast('阅卷页已阅数已增加，这份 0 分占位已交上；但还没确认网站切到新原卷。稍后点继续，不会重复提交。', true, 18000); return 'break'; }
       return 'continue';
@@ -10409,7 +10434,7 @@ async function offlineCollectOnlyStep(paper) {
       const img = await window.api.siteImage();
       if (!img || !img.ok) throw new Error('取图失败：' + ((img && img.error) || '没有读到原卷'));
       const no = paper.no || `第${records.length + 1}份`;
-      const saved = await window.api.sessionRecord({ no, score: 0, aiScore: null, image: img.dataURL, paperUrl: paper.url || '', paperTitle: paper.title || paper.pageTitle || '', paperSecret: paper.secret || '', reason: '智学网过卷收集：原卷已下载，等待老师正式批改', annotations: [], points: [], offlineWait: true });
+      const saved = await window.api.sessionRecord({ no, score: 0, aiScore: null, image: img.dataURL, paperUrl: paper.url || '', paperTitle: paper.title || paper.pageTitle || '', paperSecret: paper.secret || '', reason: '智学网过卷收集：原卷已下载，等待老师正式批改', annotations: [], points: [], offlineWait: true, collectByCount: true });
       if (!saved || !saved.ok) throw new Error((saved && saved.error) || '保存原卷记录失败');
       if (saved.view) currentView = saved.view;
       await refreshSession();
@@ -10430,7 +10455,7 @@ async function offlineCollectOnlyStep(paper) {
   if (!proof.ok) { toast('已点提交 0 分，但还没确认已阅数增加：' + (proof.error || '') + '。稍后点继续会再确认；不会自动提交下一份。', true, 18000); return 'break'; }
   if (!await confirmCollectedByCount(rec, proof.readCount)) return 'break';
   const after = (currentSession && currentSession.records) || [];
-  if (after.length >= target) return await bindCollectedIdentitiesOnce() ? 'continue' : 'break';
+  if (after.length >= target) { await bindCollectedIdentitiesOnce(); return 'break'; }
   const next = await waitNextPaper(rec.no);
   if (!next || !next.ok) { toast('已确认这份 0 分占位交上（已阅数已增加），但还没确认网站切到新原卷。稍后点继续，不会重复提交这份。', true, 18000); return 'break'; }
   return 'continue';

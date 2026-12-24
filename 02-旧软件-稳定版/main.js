@@ -11042,6 +11042,7 @@ ipcMain.handle('session-record', (e, p) => {
     tailConfirm: !!p.tailConfirm || undefined,
     // 离线队列状态机（见 offline-* 一节）：这份卷过完卷就等一路子代理来接
     offlineQueuedAt: offlineWait ? new Date().toISOString() : undefined,
+    collectByCount: p.collectByCount === true ? true : undefined,
     siteSubmitted: false,
     siteSubmitState: 'unknown',
     createdAt: new Date().toISOString()
@@ -14674,6 +14675,11 @@ ipcMain.handle('session-collect-count', (e, p) => {
   const now = new Date().toISOString();
   if (op === 'prepare') {
     if (rec.siteIdentity || rec.offlineState !== OFFLINE_WAIT || rec.offlineProof) return { ok: false, code: 'not-collecting', error: '这份原卷已不是待收集的占位记录，不能重建交卷基线' };
+    // 旧版封存/异常的收据不是本流程的迁移入口；只有旧 prepared（尚未提交）可取它自己保存的基线。
+    if (rec.collectReceipt && rec.collectReceipt.phase !== 'prepared') return { ok: false, code: 'receipt-' + rec.collectReceipt.phase, error: '这份原卷留有旧版未结案/异常收据，必须先核对网站结果，不能删掉后重新提交0分' };
+    if (!rec.collectCount && rec.siteSubmitState && !['unknown', 'prepared'].includes(rec.siteSubmitState)) {
+      return { ok: false, code: 'submit-state-' + rec.siteSubmitState, error: '这份原卷的提交状态不是可开始收集的状态，不能再交一次' };
+    }
     let baseline = Number(rec.collectCount && rec.collectCount.baseline);
     if (!Number.isInteger(baseline) || baseline < 0) {
       // 兼容现场唯一一份旧的“待盘点收据”：只取它提交前已经保存的已阅数，不再打开回评列表。

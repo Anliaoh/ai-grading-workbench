@@ -99,3 +99,84 @@ test('main count handler persists baseline atomically and only confirms exactly 
   assert.match(h, /rec\.siteSubmitState = 'submitted';\s*rec\.siteSubmitted = true;/);
   assert.doesNotMatch(h, /ReviewInventory|CollectReceipt\.classify/);
 });
+
+const legacyPrepared = () => {
+  const records = local(9, 10);
+  const last = records[9];
+  last.siteSubmitted = false; last.siteSubmitState = 'prepared'; delete last.submittedAt;
+  last.collectReceipt = { phase: 'prepared', beforeReadCount: 9 };
+  return records;
+};
+
+test('resume accepts the real legacy tail and every valid new count state', () => {
+  assert.deepEqual(CollectCount.validateCollectionProgress(legacyPrepared()), { ok: true });
+  const confirmed = legacyPrepared(); const a = confirmed[9];
+  delete a.collectReceipt; a.siteSubmitted = true; a.siteSubmitState = 'submitted';
+  a.collectCount = { baseline: 9, readCount: 10, confirmedAt: 'now' };
+  assert.deepEqual(CollectCount.validateCollectionProgress(confirmed), { ok: true });
+  const pending = legacyPrepared(); const b = pending[9];
+  delete b.collectReceipt; b.siteSubmitState = 'collecting';
+  b.collectCount = { baseline: 9, preparedAt: 'now' };
+  assert.deepEqual(CollectCount.validateCollectionProgress(pending), { ok: true });
+});
+
+test('crash after saving a tagged paper but before prepare is recoverable; untagged old unknown is not', () => {
+  const fresh = legacyPrepared(); const a = fresh[9];
+  delete a.collectReceipt; a.siteSubmitState = 'unknown'; a.collectByCount = true;
+  assert.deepEqual(CollectCount.validateCollectionProgress(fresh), { ok: true });
+  delete a.collectByCount;
+  assert.equal(CollectCount.validateCollectionProgress(fresh).code, 'last-state-unknown');
+  a.collectByCount = true; a.siteSubmitted = true;
+  assert.equal(CollectCount.validateCollectionProgress(fresh).code, 'last-state-unknown');
+});
+
+test('legacy blocked or unknown receipts never resume as fresh work', () => {
+  const blocked = legacyPrepared(); blocked[9].collectReceipt.phase = 'blocked'; blocked[9].siteSubmitState = 'failed';
+  assert.equal(CollectCount.validateCollectionProgress(blocked).code, 'legacy-receipt-blocked');
+  blocked[9].collectReceipt.phase = 'mystery';
+  assert.equal(CollectCount.validateCollectionProgress(blocked).code, 'legacy-receipt-blocked');
+  const failed = legacyPrepared(); delete failed[9].collectReceipt; failed[9].siteSubmitState = 'failed';
+  assert.equal(CollectCount.validateCollectionProgress(failed).code, 'last-state-unknown');
+});
+
+test('resume stops on unresolved earlier papers, inconsistent identities and count proofs', () => {
+  const earlier = legacyPrepared(); earlier[4].siteSubmitted = false;
+  assert.equal(CollectCount.validateCollectionProgress(earlier).code, 'bound-not-submitted');
+  const badIdentity = legacyPrepared(); badIdentity[2].siteIdentity = { id: 'row-3' };
+  assert.equal(CollectCount.validateCollectionProgress(badIdentity).code, 'bound-identity-invalid');
+  const badProof = legacyPrepared(); const rec = badProof[9];
+  delete rec.collectReceipt; rec.siteSubmitted = true; rec.siteSubmitState = 'submitted';
+  rec.collectCount = { baseline: 9, readCount: 11, confirmedAt: 'now' };
+  assert.equal(CollectCount.validateCollectionProgress(badProof).code, 'count-proof-invalid');
+  const badBaseline = legacyPrepared(); badBaseline[9].collectReceipt.beforeReadCount = -1;
+  assert.equal(CollectCount.validateCollectionProgress(badBaseline).code, 'baseline-invalid');
+});
+
+test('collector uses the real tail setting, stops at target, and never guesses a baseline', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/src/app.js'), 'utf8');
+  const start = source.indexOf('async function offlineCollectOnlyStep(');
+  const end = source.indexOf('\nasync function offlineStep(', start);
+  const fn = source.slice(start, end);
+  assert.match(source, /function collectFeedTarget\(\)[\s\S]*?const tail = offlineKeepTail\(\);/);
+  assert.doesNotMatch(source.slice(source.indexOf('function collectFeedTarget()'), source.indexOf('async function waitCollectReadCount')), /\|\| 3\b/);
+  assert.match(fn, /window\.CollectCount\.validateCollectionProgress\(records\)/);
+  assert.match(fn, /if \(records\.length >= target\) \{\s*\/\/[^\n]*\n\s*await bindCollectedIdentitiesOnce\(\);\s*return 'break';/);
+  assert.match(fn, /if \(after\.length >= target\) \{ await bindCollectedIdentitiesOnce\(\); return 'break'; \}/);
+  assert.doesNotMatch(fn, /return await bindCollectedIdentitiesOnce\(\) \? 'continue' : 'break'/);
+  assert.doesNotMatch(fn, /records\.length - 1\)/);
+  assert.match(fn, /collectByCount: true/);
+  assert.match(source, /candidate\.readCount === read && candidate\.total === total/);
+  assert.match(source, /Number\.isInteger\(total\) && total > 0 && read <= total/);
+  assert.match(source, /const wait = waitMs === undefined \? 5000/);
+});
+
+test('main refuses stale blocked receipts while preserving the one allowed prepared migration', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/main.js'), 'utf8');
+  const start = source.indexOf("ipcMain.handle('session-collect-count'");
+  const end = source.indexOf("ipcMain.handle('site-submit-score'", start);
+  const h = source.slice(start, end);
+  assert.match(h, /if \(rec\.collectReceipt && rec\.collectReceipt\.phase !== 'prepared'\) return/);
+  assert.match(h, /!rec\.collectCount && rec\.siteSubmitState && !\['unknown', 'prepared'\]\.includes\(rec\.siteSubmitState\)/);
+  assert.match(h, /rec\.collectReceipt\.phase === 'prepared' \? Number\(rec\.collectReceipt\.beforeReadCount\)/);
+  assert.match(source, /collectByCount: p\.collectByCount === true \? true : undefined/);
+});
