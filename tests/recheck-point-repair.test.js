@@ -158,3 +158,17 @@ test('自动补齐只放行原始总分错配的未出分 AI 卷，不碰教师�
     r => { r.offlineRawPoints = []; }, r => { r.rejectedTotalRepairFailure = { code: 'missing-structured-point' }; }
   ]) { const r = rec(); mutate(r); assert.equal(repair.canRepairMismatchedTotal(r), false); }
 });
+
+test('补正后的逐点原始分必须同步供后续契约检查，防止再次被判错配', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = fs.readFileSync(path.join(__dirname, '..', '02-旧软件-稳定版', 'main.js'), 'utf8');
+  assert.match(src, /rec\.offlineRawPoints = repaired\.points\.map/);
+  const contract = require('../02-旧软件-稳定版/src/grade-score-contract.js');
+  const repaired = repair.repairMismatchedTotal(
+    { score: 8, points: [2, 2, 2, 1, 2, 0].map((got, i) => ({ id: 'p' + (i + 1), max: 2, got })) },
+    { score: 8, point: { id: 'p5', max: 2, got: 1 } },
+    { maxScore: 12, scoreStep: 1 }
+  );
+  assert.equal(contract.validateScoringResult({ score: repaired.score, points: repaired.points }, { maxScore: 12, scoreStep: 1 }).ok, true);
+});

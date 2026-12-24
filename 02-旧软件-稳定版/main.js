@@ -5720,8 +5720,12 @@ ipcMain.handle('session-recheck-apply', (e, p) => {
       rec.gradeContractRepair = {
         at, by: '复核自动补正', originalError: Object.assign({}, rec.gradeContractError),
         rejectedScore: repaired.fromRejectedScore, originalPointSum: repaired.fromPointSum,
+        originalRawPoints: (rec.offlineRawPoints || []).map(x => Object.assign({}, x)),
         repairedScore: score, point: repaired.point, correctedTotalOnly: !!repaired.correctedTotalOnly
       };
+      // offlineRawPoints 是后续契约校验/重启恢复读取的原判依据，必须与修正后的总分一起更新。
+      // 否则首次入账成功，下一次读取又会拿旧逐点合计把这份卷退回待教师定分。
+      rec.offlineRawPoints = repaired.points.map(x => Object.assign({}, x));
       delete rec.gradeContractError;
       delete rec.rejectedTotalRepairFailure;
       rec.offlineDoubt = '';
