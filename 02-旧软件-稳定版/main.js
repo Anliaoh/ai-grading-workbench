@@ -359,7 +359,11 @@ const ARCHIVE_BLOCKED_CHANNELS = new Set([
 // 包一层 handle：不用改几十处 IPC 注册，新增通道也只要把名字加进上面的集合。
 const _ipcHandle = ipcMain.handle.bind(ipcMain);
 ipcMain.handle = (channel, listener) => _ipcHandle(channel, (e, ...args) => {
-  if (ARCHIVE_BLOCKED_CHANNELS.has(channel) && currentArchived()) {
+  // 新建任务的第一步必须能清掉旧账号的网站登录态。归档禁止普通阅卷操作，
+  // 但 freshLogin:true 只销毁旧登录存储、不读取/修改归档成绩，是开启新任务的准备动作；
+  // 不能因为上一个任务已归档，就把老师永远困在“归档任务不能操作网站”的向导里。
+  const archivedLoginReset = channel === 'open-grading-site' && !!(args[1] && args[1].freshLogin === true);
+  if (ARCHIVE_BLOCKED_CHANNELS.has(channel) && currentArchived() && !archivedLoginReset) {
     return Promise.resolve({ ok: false, archived: true, error: '本任务已归档，不能再操作阅卷网站；请新建任务' });
   }
   return listener(e, ...args);
