@@ -3463,7 +3463,13 @@ ipcMain.handle('collect-set-phase', (e, phase) => {
 });
 
 ipcMain.handle('write-config', (e, cfg) => {
+  // 任务列表「分发阅卷量」是总份数的唯一权威。正常的配置保存仍保留本轮开始时的份数，
+  // 但由 syncSiteTaskList 在刚读到有效任务列表后发来的权威更新，必须能同时修正 config 和当前会话；
+  // 否则一轮一旦先按陈旧值落盘/收了一份卷，之后读到的新分发量会被下面的 keep 闸静默吞掉。
+  const taskListTotal = cfg && cfg.totalAuthority === 'task-list-distributed'
+    ? Math.floor(Number(cfg.totalPapers)) : 0;
   const norm = normalizeConfig(cfg);
+  delete norm.totalAuthority;
   // 一轮已经开始（会话里已经有答卷）之后，份数以**这一轮开始时定的**为准。
   // 网站任务页给的是整站计划量（实测这个任务是 1085 份），而老师这一轮可能只要 30 份；
   // 受控窗口每次 reload（回评后 restoreMarkingView 就会 reload）都会把网站值读回来，
@@ -3478,7 +3484,8 @@ ipcMain.handle('write-config', (e, cfg) => {
     // 这两种情况份数都是老师定的，接管时不能被网站整站量覆盖
     // （0 条记录时只按记录数判，会把刚定的 5 份立刻冲成 1085）。
     const pinned = !!(s && s.config && s.config.totalPinned === true);
-    if (s && ((s.records || []).length > 0 || pinned) && keep > 0 && Number(norm.totalPapers) !== keep) {
+    if (s && ((s.records || []).length > 0 || pinned) && keep > 0 && Number(norm.totalPapers) !== keep
+      && !(taskListTotal > 0 && Number(norm.totalPapers) === taskListTotal)) {
       norm.totalPapers = keep;
       // 只有测试版显式钉过的会话才保留 pinned；老师版不钉，份数继续跟网站走。
       if (pinned) norm.totalPinned = true; else delete norm.totalPinned;

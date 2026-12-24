@@ -9777,6 +9777,8 @@ let lastLaneStopAt = 0;
 // 两个老师同时批时，本地会越来越落后于网站 —— 老师看到的进度就是错的。
 // 所以批改过程中每 2 分钟用隐藏窗口（共用 cookie，不动受控窗口）读一次任务页，以网站为准。
 let lastTaskListSync = 0;
+// 本次强制对齐从任务列表实际读到的分发量；0 表示尚未取得可信读数。
+let lastTaskListAuthoritativeTotal = 0;
 // F291（老师 12-29「二评结束后分发量变了、还有阅卷任务怎么办」）：
 // 本任务已 done 后，网站又分发了新卷——只提示+等老师确认，不自动改 phase、不自动续跑。
 // 记下待续份数，主按钮变「网站新增N份·点此继续」；老师点+确认后才跳新建任务向导。
@@ -9992,12 +9994,21 @@ async function syncSiteTaskList(force) {
   if (!window.api.siteSyncTaskList) return;
   if (!force && Date.now() - lastTaskListSync < TASK_LIST_SYNC_MS) return;
   lastTaskListSync = Date.now();
+  if (force) lastTaskListAuthoritativeTotal = 0;
   // 网站读取是异步的；读的过程中老师可能已经点了「切换题目」。
   // 迟到的旧题读数绝不能写进新题会话（否则上一题 86/86 会把新题直接冲成假完成）。
   const syncingSessionId = String((currentSession && currentSession.id) || '');
   const stillSameSession = () => String((currentSession && currentSession.id) || '') === syncingSessionId;
   let r = null;
-  try { r = await window.api.siteSyncTaskList(); } catch (e) { return; }
+  try {
+    // 后台任务列表窗口可能正在被上一轮对齐占用；开始过卷前不能把 busy 当成“无需校正”。
+    const deadline = force ? Date.now() + 12000 : 0;
+    do {
+      r = await window.api.siteSyncTaskList();
+      if (r && r.busy && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 250));
+      else break;
+    } while (Date.now() < deadline);
+  } catch (e) { return; }
   if (!stillSameSession()) return;
   // 读不到（没登录 / 掉线 / 超时 / 落到登录页）就静默退回本地推进，绝不能因此把批改停住。
   // 必须有 totalPapers 才算真的读到任务列表：登录页也能解析出 0/0，拿它对齐会把已阅量冲成 0。
@@ -10012,10 +10023,18 @@ async function syncSiteTaskList(force) {
     // F263：分发量是总份数的唯一权威；它变了要跟着改。若任务表已经是新分发量、
     // 但本地被别的路径（例如阅卷页计划量）写偏，也必须按任务表校正回来。
     const authoritativeTotal = Number(r.totalPapers) > 0 ? Number(r.totalPapers) : 0;
-    const drifted = authoritativeTotal > 0 && Number(cfg.totalPapers) !== authoritativeTotal;
+    lastTaskListAuthoritativeTotal = authoritativeTotal;
+    const sessionTotal = Number(currentSession && currentSession.config && currentSession.config.totalPapers);
+    const drifted = authoritativeTotal > 0
+      && (Number(cfg.totalPapers) !== authoritativeTotal || sessionTotal !== authoritativeTotal);
     if (drifted || (d && d.changed)) {
       cfg.totalPapers = authoritativeTotal || (d && d.to) || cfg.totalPapers;
+      if (currentSession && currentSession.config) currentSession.config.totalPapers = cfg.totalPapers;
+      if ($('totalPapers')) $('totalPapers').value = cfg.totalPapers;
+      if ($('wsTotal')) $('wsTotal').value = cfg.totalPapers;
+      cfg.totalAuthority = 'task-list-distributed';
       try { await window.api.writeConfig(cfg); } catch (e) {}
+      finally { delete cfg.totalAuthority; }
       await refreshStats(true);
       // F291：本任务已 done 后分发量又变大 = 网站追加了新卷，还有阅卷任务没完成。
       // 不自动改 phase、不自动续跑（老师拍板「提示确认再续」）——记下待续份数，
@@ -13254,7 +13273,19 @@ async function workspaceStart() {
   if (!hasQuestion) { toast('请先在左边上传题目（原题或参考答案）', true); return; }
   if (!hasRubric) { toast('请先在右边上传评分标准', true); return; }
 
+  // 「开始过卷」前先等一次真正的任务列表读数。启动时的后台首读可能还没回来，
+  // 不能拿旧配置/整站计划量开跑——一旦先收了一份占位卷，旧会话份数就会把后续校正挡住。
+  // 这属于所有任务列表制站点的公共启动闸；具体怎样识别分发量仍由站点适配器负责。
+  await syncSiteTaskList(true);
+  if (!(lastTaskListAuthoritativeTotal > 0)) {
+    toast('还没从阅卷任务列表确认当前分发量，请稍后重试，避免按旧份数过卷', true, 8000);
+    return;
+  }
   cfg = collectConfig();
+  cfg.totalPapers = lastTaskListAuthoritativeTotal;
+  cfg.totalPinned = false;
+  if ($('totalPapers')) $('totalPapers').value = cfg.totalPapers;
+  if ($('wsTotal')) $('wsTotal').value = cfg.totalPapers;
   await window.api.writeConfig(cfg);
   // 到第 4 步说明信息已经核对过了。若 siteAwaitTeacherStart 还悬着（跳步/恢复向导等），
   // 这里清掉，免得启动后网站自动恢复时又弹一次「接管前请确认」把 CDP/主循环堵死。
