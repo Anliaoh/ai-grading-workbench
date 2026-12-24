@@ -173,23 +173,91 @@
     };
     const selectQuestion = async (no) => {
       const want = String(no || '').replace(/^第/, '').replace(/题$/, '').trim();
-      if (!want) return { ok: true, unchanged: true, questionNo: currentQuestionNo() };
-      if (currentQuestionNo() === want) return { ok: true, already: true, questionNo: want };
-      const a = qa('#topicList a').find(el => clean(el.textContent || el.innerText || '') === want);
-      if (!a) return { ok: false, error: '智学网题目列表中没有题号 ' + want };
-      // 题目列表经常折叠在“第N题 共X题”标题下，先点开再点题号。
-      const list = q('#topicList');
-      const listHidden = list ? W.getComputedStyle(list).display === 'none' || W.getComputedStyle(list).visibility === 'hidden' : false;
-      if (listHidden) {
-        const toggle = q('#currentTopic') || (q('#currentTopicIndex') && q('#currentTopicIndex').closest('div,button,a'));
-        if (toggle) { try { toggle.click(); } catch (e) {} await sleep(250); }
+      if (!want) return { ok: false, code: 'question-unreadable', error: '缺少目标题号，无法切换智学网题号' };
+      refresh();
+      const beforeQuestionNo = currentQuestionNo();
+      if (beforeQuestionNo === want) return { ok: true, already: true, questionNo: want, beforeQuestionNo };
+      // 切题前必须离开阅卷记录浮层；它和普通阅卷共用页面，浮层还在时点题号会被 Vue 的
+      // 异步刷新覆盖，表现就是“明明点了20，过一会儿又回到17”。
+      if (reviewRows().length) {
+        const back = q('#RemarkBack');
+        if (back) {
+          try { back.click(); } catch (e) {}
+          for (let i = 0; i < 50 && reviewRows().length; i++) { await sleep(60); refresh(); }
+        }
+        if (reviewRows().length) return { ok: false, code: 'question-switch-blocked', error: '阅卷记录面板尚未关闭，无法切换智学网题号', questionNo: currentQuestionNo(), want };
       }
+      const findTopic = () => qa('#topicList a').find(el => {
+        const text = clean(el.textContent || el.innerText || '');
+        return text === want || text.split(/\s+/)[0] === want;
+      });
+      const revealTopics = async () => {
+        const list = q('#topicList');
+        if (list && visible(list)) return;
+        const toggle = q('#currentTopic') || (q('#currentTopicIndex') && q('#currentTopicIndex').closest('div,button,a'));
+        if (!toggle) return;
+        try { toggle.click(); } catch (e) {}
+        for (let i = 0; i < 12; i++) {
+          await sleep(80);
+          refresh();
+          const currentList = q('#topicList');
+          if (currentList && visible(currentList)) return;
+        }
+      };
+      await revealTopics();
       refresh();
-      const a2 = qa('#topicList a').find(el => clean(el.textContent || el.innerText || '') === want) || a;
-      try { a2.click(); } catch (e) { return { ok: false, error: '点击题号失败：' + (e && e.message) }; }
-      await sleep(900);
-      refresh();
-      return { ok: currentQuestionNo() === want, questionNo: currentQuestionNo(), want };
+      const links = qa('#topicList a');
+      const a = findTopic();
+      if (!a) return { ok: false, code: 'question-topic-missing', error: '智学网题目列表中没有题号 ' + want, topics: links.map(el => clean(el.textContent || '').slice(0, 20)) };
+      try { a.click(); } catch (e) { return { ok: false, code: 'question-switch-failed', error: '点击智学网题号失败：' + ((e && e.message) || e) }; }
+      // 题号标题可能先变化、题目和阅卷记录稍后才加载完成。只接受连续稳定在目标题号；
+      // 慢时多等一会儿，但绝不把“点了但没切过去”当作成功。
+      let stable = 0;
+      for (let i = 0; i < 160; i++) {
+        await sleep(100);
+        refresh();
+        if (isMarking() && currentQuestionNo() === want) stable++; else stable = 0;
+        if (stable >= 5) {
+          // 再确认没有刚触发的异步回跳（智学网常见旧题号晚一步覆盖新题号）。
+          await sleep(500);
+          refresh();
+          if (isMarking() && currentQuestionNo() === want) return { ok: true, switched: true, beforeQuestionNo, questionNo: want };
+          stable = 0;
+        }
+      }
+      return { ok: false, code: 'question-switch-timeout', error: '已点击智学网第' + want + '题，但题号没有稳定切过去（当前第' + (currentQuestionNo() || '未知') + '题）', questionNo: currentQuestionNo(), want };
+    };
+    // 回评写回不能只会拒绝错题：每次只读盘点、打开回评表、定位学生前，都必须先把
+    // 网站真正且稳定地切到任务题号。只此处的 selector 属于智学网，主流程通过
+    // 统一适配器 op 调用，不向其它站点泄漏本题号切换实现。
+    const ensureQuestion = async (expected) => {
+      const want = String(expected == null ? '' : expected).replace(/^第/, '').replace(/题$/, '').trim();
+      if (!want) return { ok: false, code: 'question-unreadable', error: '缺少任务题号，无法把智学网切到任务题目', expectedQuestionNo: want };
+      let last = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        refresh();
+        if (!isMarking() && !(await waitMarking(5000))) {
+          last = { ok: false, code: 'question-switch-not-marking', error: '智学网当前不在阅卷页，无法切到第' + want + '题', expectedQuestionNo: want };
+          continue;
+        }
+        refresh();
+        if (currentQuestionNo() === want) {
+          let stable = 0;
+          for (let i = 0; i < 4; i++) {
+            await sleep(90);
+            refresh();
+            if (isMarking() && currentQuestionNo() === want) stable++; else stable = 0;
+          }
+          if (stable >= 4) return { ok: true, already: true, questionNo: want };
+          last = { ok: false, code: 'question-switch-unstable', error: '智学网题号仍在变化，没有稳定停在第' + want + '题', questionNo: currentQuestionNo(), expectedQuestionNo: want };
+        } else {
+          const sr = await selectQuestion(want);
+          if (sr && sr.ok) return sr;
+          last = sr;
+        }
+        await sleep(250);
+      }
+      return Object.assign({ ok: false, code: 'question-switch-failed', error: ((last && last.error) || '无法切换到智学网第' + want + '题') + '；已停止回写，未读写任何回评分数', expectedQuestionNo: want }, last || {});
     };
 
     // 智学网“回评”是独立的阅卷记录面板，和阅卷页共用同一个受控窗口。
@@ -347,6 +415,9 @@
       };
     }
     if (op === 'assignment') return assignment();
+    if (op === 'ensureQuestion') {
+      return await ensureQuestion(arg && typeof arg === 'object' ? arg.expectedQuestionNo : arg);
+    }
     if (op === 'tasks') {
       refresh();
       if (isMarking()) {
@@ -569,10 +640,12 @@
       refresh();
       if (!isMarking()) return { ok: false, error: '智学网当前不在阅卷页，无法盘点回评记录' };
       const expectedQuestionNo = String((arg && arg.expectedQuestionNo) || '').trim();
-      const qBad0 = questionGuard(expectedQuestionNo);
-      if (qBad0) return qBad0;
-      if (continueRecheck()) await sleep(120);
+      const ensured0 = await ensureQuestion(expectedQuestionNo);
+      if (!ensured0.ok) return ensured0;
+      if (continueRecheck()) await sleep(250);
       refresh();
+      const ensured1 = await ensureQuestion(expectedQuestionNo);
+      if (!ensured1.ok) return ensured1;
       const qBad1 = questionGuard(expectedQuestionNo);
       if (qBad1) return qBad1;
       // 首次交卷前记录数可能为0；盘点必须把“空记录面板已打开”当成合法基线，
@@ -682,13 +755,15 @@
       refresh();
       if (!isMarking()) return { ok: false, error: '智学网当前不在阅卷页，无法打开回评记录' };
       const expectedQuestionNo = String((arg && arg.expectedQuestionNo) || '').trim();
-      const qBad0 = questionGuard(expectedQuestionNo);
-      if (qBad0) return qBad0;
+      const ensured0 = await ensureQuestion(expectedQuestionNo);
+      if (!ensured0.ok) return ensured0;
       // 上一次提交可能停在确认框上。先清掉，再打开/定位记录。
       // 只有真的点掉了「继续重阅」确认框，才需要让出一帧等列表恢复；
       // 常态下每份都白睡100ms没有意义。
-      if (continueRecheck()) await sleep(100);
+      if (continueRecheck()) await sleep(250);
       refresh();
+      const ensured1 = await ensureQuestion(expectedQuestionNo);
+      if (!ensured1.ok) return ensured1;
       const qBad1 = questionGuard(expectedQuestionNo);
       if (qBad1) return qBad1;
       if (!(await openReviewPanel())) return { ok: false, error: '打不开回评记录：未找到“阅卷记录”按钮或列表未加载' };

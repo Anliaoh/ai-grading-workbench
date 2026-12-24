@@ -14254,6 +14254,13 @@ async function readZhixueReviewInventory() {
   if (!adapter || adapter.id !== 'zhixue') return { ok: false, error: '仅智学网需要回评行身份盘点' };
   let got = null;
   const expectedQuestionNo = expectedQuestionNoOf(currentSession());
+  // 回评/写回入口先真正切到任务题号，再做只读盘点。只加题号守卫会在软件恢复或
+  // 网站自动回跳时永远卡在 question-mismatch；切题能力必须属于同一条回写链路。
+  let ensured = null;
+  try { ensured = await siteAdapterEval('ensureQuestion', { expectedQuestionNo }, 45000); }
+  catch (err) { return { ok: false, code: 'question-switch-failed', error: '切换智学网任务题号异常：' + ((err && err.message) || String(err)) }; }
+  if (!ensured) return { ok: false, code: 'question-switch-timeout', error: '切换智学网第' + expectedQuestionNo + '题超时，未读写任何回评分数' };
+  if (!ensured.ok) return ensured;
   try { got = await siteAdapterEval('reviewInventory', { expectedQuestionNo }, 90000); }
   catch (err) { return { ok: false, error: (err && err.message) || String(err) }; }
   if (!got) return { ok: false, error: '盘点智学网阅卷记录超时，未改动任何分数' };

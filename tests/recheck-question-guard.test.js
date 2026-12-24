@@ -29,6 +29,29 @@ test('主进程每个智学回评调用都传任务题号，提交也经同一�
   assert.ok(main.indexOf("const sitePayload = Object.assign") < main.indexOf("siteAdapterEval('submitScore', sitePayload"));
 });
 
+test('回写不是只拦错题：盘点前经适配器主动稳定切到任务题号，再盘点/定位学生', () => {
+  const ensure = adapter.indexOf("if (op === 'ensureQuestion')");
+  assert.ok(ensure > 0, '适配器需提供统一 ensureQuestion 操作');
+  const select = adapter.indexOf('const selectQuestion = async (no)');
+  const helper = adapter.slice(select, adapter.indexOf('const reviewRows =', select));
+  assert.match(helper, /stable >= 5/);
+  assert.match(helper, /question-switch-timeout/);
+  assert.match(helper, /阅卷记录浮层/);
+  assert.match(helper, /#RemarkBack/);
+  const read = main.indexOf('async function readZhixueReviewInventory()');
+  const readBlock = main.slice(read, main.indexOf('async function bindZhixueReviewAfterSubmit', read));
+  const ensureCall = readBlock.indexOf("siteAdapterEval('ensureQuestion'");
+  const inventoryCall = readBlock.indexOf("siteAdapterEval('reviewInventory'");
+  assert.ok(ensureCall > 0 && inventoryCall > ensureCall, '必须先切题成功再读回评名单');
+  assert.match(readBlock, /if \(!ensured\.ok\) return ensured/);
+  const inv = adapter.indexOf("if (op === 'reviewInventory') {");
+  const invBlock = adapter.slice(inv, adapter.indexOf("if (op === 'reviewSelect')", inv));
+  assert.ok(invBlock.indexOf('await ensureQuestion(expectedQuestionNo)') > 0);
+  const sel = adapter.indexOf("if (op === 'reviewSelect') {");
+  const selBlock = adapter.slice(sel, adapter.indexOf("if (op === 'reviewImage')", sel));
+  assert.ok(selBlock.indexOf('await ensureQuestion(expectedQuestionNo)') > 0);
+});
+
 test('AI 复核只报点变更，不再把点分四舍五入后直接覆盖总分', () => {
   assert.match(app, /function buildRecheckPrompt[\s\S]{0,1600}point/);
   assert.match(app, /function parseRecheckAnswer[\s\S]{0,1600}point/);
