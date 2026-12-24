@@ -59,7 +59,11 @@ test('Shangjin is wired only through its own adapter and generic count loop', ()
   assert.match(app, /sipd\\\.cn\$/);
   assert.match(app, /ad && ad\.id === 'zhixue'\) \|\|/);
   const indexHtml = fs.readFileSync(path.join(root, 'src', 'index.html'), 'utf8');
-  assert.doesNotMatch(indexHtml, /site-adapters\/sipd\.js/);
+  // The browser registry reads the module globals, so the script must load
+  // before index.js just like the Zhixue adapter.
+  const sipdAt = indexHtml.indexOf('src="site-adapters/sipd.js"');
+  const registryAt = indexHtml.indexOf('src="site-adapters/index.js"');
+  assert.ok(sipdAt > 0 && registryAt > sipdAt, 'browser must load sipd.js before the adapter registry');
 });
 
 test('Shangjin zero-submit does not press the confirmed native submit twice', () => {
