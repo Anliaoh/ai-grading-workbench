@@ -10088,30 +10088,35 @@ function buildViewCore(s) {
   // 但同样需要老师定夺。awaitingTeacher 是统一的可操作总数，unscoredTeacher 仅是前者。
   const canonicalUnscoredTeacher = s.archived ? 0 : hardTodo;
   const canonicalAwaitingTeacher = s.archived ? 0 : pendingJudgement;
-  const canonicalFinalDone = offlineAny ? localDone : done;
+  const canonicalLocalFinalDone = offlineAny ? localDone : done;
   const canonicalJudged = offlineAny ? Math.max(0, offline.total - offline.wait - offline.sent) : done;
-  const canonicalTodo = Math.max(0, total - canonicalFinalDone);
-  const canonicalTailPending = offlineAny
-    ? Math.max(0, canonicalTodo - canonicalQueued - canonicalAwaitingRescore - canonicalUnscoredTeacher) : 0;
+  const canonicalLocalTodo = Math.max(0, total - canonicalLocalFinalDone);
+  const canonicalLocalTailPending = offlineAny
+    ? Math.max(0, canonicalLocalTodo - canonicalQueued - canonicalAwaitingRescore - canonicalUnscoredTeacher) : 0;
   const canonicalCollecting = !!(offlineAny && s.offlinePhase === 'collect');
   const canonicalKeepRaw = Number((((s.config || {}).offline) || {}).keepTail);
   const canonicalKeepTail = Math.max(0, Math.min(40, Number.isFinite(canonicalKeepRaw) ? Math.floor(canonicalKeepRaw) : 12));
   const canonicalExternalRead = Math.max(0, Number((s.config && s.config.siteExternalRead) || 0));
   const canonicalCollectTarget = Math.max(0, total - canonicalKeepTail - canonicalExternalRead);
   // 本地账本只统计有本地归属的卷；网站记录多出无主条目时不能把它继续算成“尾卷待办”。
-  const canonicalLocalAccounted = Math.max(passed, canonicalFinalDone + canonicalQueued + canonicalAwaitingRescore + canonicalUnscoredTeacher);
+  const canonicalLocalAccounted = Math.max(passed, canonicalLocalFinalDone + canonicalQueued + canonicalAwaitingRescore + canonicalUnscoredTeacher);
   const progressReconcile = GradingProgress.reconcile({
     enabled: offlineAny,
     archived: !!s.archived,
     total,
-    localFinalDone: canonicalFinalDone,
+    localFinalDone: canonicalLocalFinalDone,
     localAccounted: canonicalLocalAccounted,
     siteDone,
     externalRead: canonicalExternalRead,
     keepTail: canonicalKeepTail,
-    tailPending: canonicalTailPending,
+    tailPending: canonicalLocalTailPending,
     pendingLocal: canonicalQueued + canonicalAwaitingRescore + canonicalUnscoredTeacher
   });
+  // 展示/动作使用同一份已对账口径。老师逐份核准并写回的外部记录只抵扣尾卷待办，
+  // 不改原始本地证据；均分与本地录入速度仍用本机 AI 真分（localAvg/speedDone）。
+  const canonicalFinalDone = progressReconcile.effectiveFinalDone;
+  const canonicalTodo = progressReconcile.effectiveTodo;
+  const canonicalTailPending = progressReconcile.effectiveTailPending;
   let canonicalStatus = s.archived ? '已归档' : ({
     trial: '试阅批改中', running: '正式批改中', done: '已完成',
     trial_gate: '试阅闸门', audit_gate: '抽检闸门', hard_gate: '难卷闸门', tail_gate: '尾卷核对'
@@ -10130,6 +10135,7 @@ function buildViewCore(s) {
     total,
     passed,
     judged: canonicalJudged,
+    localFinalDone: canonicalLocalFinalDone,
     finalDone: canonicalFinalDone,
     todo: canonicalTodo,
     queued: canonicalQueued,

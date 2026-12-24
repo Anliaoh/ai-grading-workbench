@@ -358,23 +358,38 @@ function canonicalView(v) {
   const offlineAny = !!off.enabled;
   const queued = offlineAny ? Number(off.wait || 0) + Number(off.sent || 0) : 0;
   const awaitingRescore = offlineAny ? Number(off.graded || 0) : 0;
-  const finalDone = offlineAny ? Number(o.localDone) || 0 : Number(o.done) || 0;
+  const localFinalDone = offlineAny ? Number(o.localDone) || 0 : Number(o.done) || 0;
   // 老师要看的是全部“还没定夺”的待办：既是真难卷，也包括复核判不了、但已有分的卷。
   // 未出分的难卷才占用 todo/tailPending 的分桶，两者不能混为同一个数。
   const awaitingTeacher = o.pendingJudgement != null ? num(o.pendingJudgement) : hardTodoOf(o);
   const unscoredTeacher = hardTodoOf(o);
-  const todo = Math.max(0, total - finalDone);
+  const localTodo = Math.max(0, total - localFinalDone);
+  const localTailPending = offlineAny ? Math.max(0, localTodo - queued - awaitingRescore - unscoredTeacher) : 0;
+  const externalRead = Math.max(0, Number((cfg && cfg.siteExternalRead) || 0));
+  const pendingLocal = queued + awaitingRescore + unscoredTeacher;
+  // 旧主进程快照没有已对账的 canonical 时，用同一纯记账函数兜底；不能在这里把外部已核实记录漏掉。
+  const ledger = window.GradingProgress && window.GradingProgress.reconcile
+    ? window.GradingProgress.reconcile({
+      enabled: offlineAny, archived: !!o.archived, total, localFinalDone,
+      localAccounted: Math.max(Number(o.passed) || 0, localFinalDone + pendingLocal),
+      siteDone: Number(o.siteDone) || 0, externalRead, keepTail: offlineKeepTail(),
+      tailPending: localTailPending, pendingLocal
+    }) : null;
+  const finalDone = ledger ? ledger.effectiveFinalDone : localFinalDone;
+  const todo = ledger ? ledger.effectiveTodo : localTodo;
+  const tailPending = ledger ? ledger.effectiveTailPending : localTailPending;
   return {
     total, passed: Number(o.passed) || 0,
     judged: offlineAny ? Math.max(0, Number(off.total || 0) - queued) : Number(o.done) || 0,
-    finalDone, todo, queued, awaitingRescore, awaitingTeacher, unscoredTeacher,
-    tailPending: offlineAny ? Math.max(0, todo - queued - awaitingRescore - unscoredTeacher) : 0,
+    localFinalDone, finalDone, todo, queued, awaitingRescore, awaitingTeacher, unscoredTeacher,
+    tailPending,
     hardTodo: awaitingTeacher,
     collecting: !!(offlineAny && currentSession && currentSession.offlinePhase === 'collect'),
     collectTarget: Math.max(0, total - offlineKeepTail() - Math.max(0, Number((cfg && cfg.siteExternalRead) || 0))),
     classifyCovered: Number(o.classifyCovered) || 0, classifyTotal: Number(o.classifyTotal) || 0,
     speedDone: Number(o.speedDone != null ? o.speedDone : (offlineAny ? Number(o.localDone) || 0 : finalDone)),
     progress: total > 0 ? Math.min(1, finalDone / total) : 0,
+    progressReconcile: ledger,
     statusLabel: o.statusLabel || o.phaseLabel || ''
   };
 }
@@ -392,13 +407,16 @@ function progressReconcileOf(v) {
     enabled: !!off.enabled,
     archived: !!o.archived,
     total: c.total,
-    localFinalDone: c.finalDone,
-    localAccounted: Math.max(Number(c.passed) || 0, (Number(c.finalDone) || 0)
+    localFinalDone: Number(c.localFinalDone != null ? c.localFinalDone : c.finalDone) || 0,
+    localAccounted: Math.max(Number(c.passed) || 0, (Number(c.localFinalDone != null ? c.localFinalDone : c.finalDone) || 0)
       + (Number(c.queued) || 0) + (Number(c.awaitingRescore) || 0) + (Number(c.unscoredTeacher) || 0)),
     siteDone: Number(o.siteDone) || 0,
     externalRead: Math.max(0, Number((cfg && cfg.siteExternalRead) || 0)),
     keepTail: offlineKeepTail(),
-    tailPending: c.tailPending,
+    tailPending: Number(c.localFinalDone != null
+      ? Math.max(0, total - (Number(c.localFinalDone) || 0)
+        - (Number(c.queued) || 0) - (Number(c.awaitingRescore) || 0) - (Number(c.unscoredTeacher) || 0))
+      : c.tailPending) || 0,
     pendingLocal: (Number(c.queued) || 0) + (Number(c.awaitingRescore) || 0) + (Number(c.unscoredTeacher) || 0)
   });
 }
@@ -7094,6 +7112,13 @@ function tailLeftTotal() {
   // 旧口径把它们算成"已确认待交"→ 老师已交2份却还显示"交3份"（老师截图）。
   const judgedUnsent = tailRecs.filter(r =>
     r.score != null && r.siteSubmitState !== 'submitted' && !r.siteSubmitted).length;
+  // 尾卷期统一以主进程已对账的尾卷桶为准：本机真实回写 + 老师逐份核准的外部记录。
+  // 例如 32 份、留尾 12、老师已核写回 4 份，剩余待确认是 8，不是固定留尾 12。
+  // 已经判好但尚未提交网站的卷仍要保留，避免网站已阅数同步滞后把待交份数抹掉。
+  const reconciled = progressReconcileOf(v);
+  if (offlineOn() && atTailPause() && reconciled && reconciled.checked) {
+    return Math.max(0, Number(reconciled.displayTailPending) || 0, judgedUnsent);
+  }
   // 全部卷都已判定并录入后，不能再把 keepTail 当成"还剩 12 份尾卷要判"——
   // 否则收齐 89 份后再由 AI 判完的正常收尾会卡在"直接判尾卷"入口，进不了核对回评表/二评。
   if (totalN > 0 && Number(v.done || 0) >= totalN) return judgedUnsent;
