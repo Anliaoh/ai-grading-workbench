@@ -92,6 +92,37 @@
     return { ok: true, identity: first };
   }
 
+  /* 尾卷在打开记录前没有全表基线。若当前记录都没有身份，网站快照中必须
+   * 恰好只有一行未认领身份，才允许把它绑定到这份新尾卷；已有记录一个也
+   * 不能少、不能重复、不能换人。存在多个未认领行时交回可核对的错误，
+   * 不按页码/分数/时间猜测。 */
+  function bindOnlyUnassignedRow(assigned, rows) {
+    if (!Array.isArray(assigned) || !Array.isArray(rows)) return { ok: false, code: 'identity-inventory-invalid', error: '缺少已绑定身份或网站记录，无法绑定尾卷' };
+    var nowRows = normalizeRows(rows);
+    if (nowRows.length !== rows.length) return { ok: false, code: 'identity-inventory-invalid', error: '网站阅卷记录含缺少稳定身份的条目，无法绑定尾卷' };
+    var known = {};
+    var nowKeys = {};
+    var duplicate = false;
+    var i;
+    for (i = 0; i < nowRows.length; i++) {
+      var key = rowKey(nowRows[i]);
+      if (nowKeys[key]) duplicate = true;
+      nowKeys[key] = true;
+    }
+    if (duplicate) return { ok: false, code: 'duplicate-row-identity', error: '网站阅卷记录存在重复身份，拒绝绑定尾卷' };
+    for (i = 0; i < assigned.length; i++) {
+      var id = identityOf(assigned[i]);
+      if (!id) return { ok: false, code: 'identity-unbound', error: '已有答卷的身份不完整，拒绝绑定尾卷' };
+      var knownKey = id.id + '\u0000' + id.userCode;
+      if (known[knownKey]) return { ok: false, code: 'duplicate-row-identity', error: '本地已有答卷重复绑定同一网站身份，拒绝绑定尾卷' };
+      known[knownKey] = true;
+      if (!nowKeys[knownKey]) return { ok: false, code: 'baseline-row-missing', error: '已有答卷对应的网站记录在当前名单中缺失，拒绝绑定尾卷' };
+    }
+    var unassigned = nowRows.filter(function (row) { return !known[rowKey(row)]; });
+    if (unassigned.length !== 1) return { ok: false, code: unassigned.length ? 'multiple-unassigned-rows' : 'no-unassigned-row', error: unassigned.length ? '网站有 ' + unassigned.length + ' 条尚未归属的记录，无法唯一绑定这份尾卷' : '网站名单中没有尚未归属的记录，无法绑定这份尾卷' };
+    return { ok: true, identity: identityOf(unassigned[0]) };
+  }
+
   /* 回评只允许改动已绑定的那一行；重新全量盘点后核对整个列表。
    * 除了目标学生分数必须等于 targetScore，其余学生的分数和名单都必须原样保留。
    * 即使界面回读确认因翻页/重排而超时，调用方也能据此判断网站最终是否产生了越界副作用。 */
@@ -155,6 +186,7 @@
     rowKey: rowKey,
     verifyBoundRow: verifyBoundRow,
     bindNewRow: bindNewRow,
+    bindOnlyUnassignedRow: bindOnlyUnassignedRow,
     verifyReviewOutcome: verifyReviewOutcome
   };
 });

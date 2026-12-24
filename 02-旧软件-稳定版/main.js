@@ -11471,12 +11471,8 @@ ipcMain.handle('tail-direct-submit', async (e, p) => withSiteOperationLock('tail
   const directAdapter = gradingSiteAdapter();
   const directNeedsIdentity = !!(directAdapter && directAdapter.id === 'zhixue');
   const alreadyBound = directNeedsIdentity && !!SiteReviewIdentity.identityOf(rec.siteIdentity);
-  let directIdentityBefore = null;
-  if (directNeedsIdentity && !alreadyBound) {
-    const base = await readZhixueReviewInventory();
-    if (!base.ok) return { ok: false, error: '交卷前无法核对网站阅卷记录身份，暂未提交：' + ((base && base.error) || '未知错误') };
-    directIdentityBefore = base.rows;
-  }
+  // 尾卷由老师逐份确认，提交前绝不为了身份盘点而卡住提交，也不要求先有全表基线。
+  // 智学的回评身份在提交成功之后只读最新页，以“其它记录已占用身份外的唯一行”认领。
   // F187：复用正常阅卷的提交函数 submitScoreToSite——它含 0 分必须点确认弹窗 (#zeroCheckModal)
   // 的硬校验 + 20 秒超时兜底。旧直判简化版只 btn.click()+等1.2s，0 分卷没确认弹窗→网站不换卷、
   // 分数根本没交上去（老师实测"提交的分数没到网站"）。绝不用 ipcMain.emit（拿不到返回值/重复提交）。
@@ -11495,7 +11491,7 @@ ipcMain.handle('tail-direct-submit', async (e, p) => withSiteOperationLock('tail
   if ((!proof || !proof.ok) && directNeedsIdentity && alreadyBound) {
     // 最后一份等边界情况下，已阅量可能不涨/换卷提示延迟；只读盘点一次已绑定的学生行。
     // 若网站记录已经是老师提交的分数，直接认定收分成功，不让老师重复点提交。
-    const afterInv = await readZhixueReviewInventory();
+    const afterInv = await readZhixueNewestReviewRows();
     const target = SiteReviewIdentity.identityOf(rec.siteIdentity);
     const verified = afterInv && afterInv.ok && target ? SiteReviewIdentity.verifyBoundRow(afterInv.rows, target) : null;
     if (verified && verified.ok && verified.rowNo > 0 && Math.abs(Number(verified.row.score) - score) < 0.001) {
@@ -11510,8 +11506,8 @@ ipcMain.handle('tail-direct-submit', async (e, p) => withSiteOperationLock('tail
   let directIdentityError = '';
   if (directNeedsIdentity && !alreadyBound) {
     try {
-      const bound = await bindZhixueReviewAfterSubmit(s, rec, directIdentityBefore);
-      if (!bound || !bound.ok) directIdentityError = (bound && bound.error) || '未能识别唯一新增的网站行';
+      const bound = await bindZhixueTailAfterSubmit(s, rec);
+      if (!bound || !bound.ok) directIdentityError = (bound && bound.error) || '提交成功，但未能确认这份尾卷对应的学生身份';
     } catch (e) { directIdentityError = (e && e.message) || String(e); }
   }
   const tailAt = new Date().toISOString();
@@ -14333,6 +14329,47 @@ async function readZhixueReviewInventory() {
     seen[key] = true;
   }
   return { ok: true, totalCount: rows.length, rows, questionNo: expectedQuestionNo || String(got.questionNo || '') };
+}
+// 只读回评记录第1页（智学网新交卷固定插入这里），供尾卷提交后快速认领身份。
+// 不用于已绑定学生的回评核验；那里仍必须全量盘点。
+async function readZhixueNewestReviewRows() {
+  if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
+  const adapter = gradingSiteAdapter();
+  if (!adapter || adapter.id !== 'zhixue') return { ok: false, error: '仅智学网需要回评行身份盘点' };
+  let got = null;
+  const expectedQuestionNo = expectedQuestionNoOf(currentSession());
+  try { got = await siteAdapterEval('reviewNewestRows', { expectedQuestionNo }, 45000); }
+  catch (err) { return { ok: false, error: (err && err.message) || String(err) }; }
+  if (!got) return { ok: false, error: '读取最新智学网阅卷记录超时' };
+  if (!got.ok) return got;
+  if (!Array.isArray(got.pageRows)) return { ok: false, code: 'review-inventory-invalid', error: '最新阅卷记录缺少行数据' };
+  const rows = SiteReviewIdentity.normalizeRows(got.pageRows);
+  if (rows.length !== got.pageRows.length) return { ok: false, code: 'review-inventory-invalid', error: '最新阅卷记录含畸形行' };
+  return { ok: true, rows, totalCount: Number(got.totalCount) || rows.length, questionNo: expectedQuestionNo || String(got.questionNo || '') };
+}
+// 尾卷打开时不需要先猜学生。提交成功后，把本会话其它记录已绑定的身份当作
+// 已知集合，只认领最新页上唯一未归属的行。读不到/多条未归属时只记告警，
+// 不把已经由网站确认的提交改成失败，也不阻塞下一份尾卷显示。
+async function bindZhixueTailAfterSubmit(session, rec) {
+  const old = SiteReviewIdentity.identityOf(rec.siteIdentity);
+  if (old) return { ok: true, identity: old };
+  const assigned = (session.records || []).filter(r => r && r !== rec).map(r => r.siteIdentity).filter(Boolean);
+  let last = null;
+  for (let tries = 0; tries < 2; tries++) {
+    const inv = await readZhixueNewestReviewRows();
+    last = inv;
+    if (!inv.ok) { await new Promise(r => setTimeout(r, 250)); continue; }
+    const diff = SiteReviewIdentity.bindOnlyUnassignedRow(assigned, inv.rows);
+    if (!diff.ok) {
+      if (diff.code === 'no-unassigned-row') { await new Promise(r => setTimeout(r, 250)); continue; }
+      return diff;
+    }
+    rec.siteIdentity = { id: diff.identity.id, userCode: diff.identity.userCode, boundAt: new Date().toISOString(), source: 'tail-newest-row' };
+    delete rec.siteIdentityError;
+    saveSession(session);
+    return { ok: true, identity: rec.siteIdentity };
+  }
+  return { ok: false, code: 'tail-identity-not-confirmed', error: (last && last.error) || '提交成功，但尚未用最新页唯一未归属的学生行确认身份' };
 }
 // 正常交卷确认网站收分后，只把前后盘点里唯一新增的 stable identity 写到这条记录。
 async function bindZhixueReviewAfterSubmit(session, rec, beforeRows) {

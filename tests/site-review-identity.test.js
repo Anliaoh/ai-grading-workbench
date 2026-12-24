@@ -65,6 +65,25 @@ test('旧行消失后出现另一行不能冒充唯一新增', () => {
   assert.equal(api.bindNewRow(before, [row('c', 3, 0)]).code, 'baseline-row-missing');
 });
 
+test('已有答卷全部保持绑定时，只认领唯一未归属的新尾卷行', () => {
+  const assigned = [{ id: 'row-a', userCode: 'u1' }, { id: 'row-b', userCode: 'u2' }];
+  const rows = [row('c', 3, 0), row('b', 2, 1), row('a', 1, 1)];
+  assert.deepEqual(api.bindOnlyUnassignedRow(assigned, rows), {
+    ok: true, identity: { id: 'row-c', userCode: 'u3' }
+  });
+});
+
+test('尾卷绑定不能靠猜：已绑定行缺失、出现多个未归属行或身份重复都拒绝', () => {
+  const assigned = [{ id: 'row-a', userCode: 'u1' }];
+  assert.equal(api.bindOnlyUnassignedRow(assigned, [row('a', 1, 0), row('b', 2, 0), row('c', 3, 0)]).code, 'multiple-unassigned-rows');
+  assert.equal(api.bindOnlyUnassignedRow(assigned, [row('a', 1, 0)]).code, 'no-unassigned-row');
+  assert.equal(api.bindOnlyUnassignedRow(assigned, [row('b', 2, 0)]).code, 'baseline-row-missing');
+  assert.equal(api.bindOnlyUnassignedRow(assigned, [row('a', 1, 0), row('a', 1, 0), row('b', 2, 0)]).code, 'duplicate-row-identity');
+  assert.equal(api.bindOnlyUnassignedRow([{ id: 'row-a', userCode: 'u1' }, { id: 'row-b', userCode: 'u2' }], [row('a', 1, 0), row('c', 3, 0)]).code, 'baseline-row-missing');
+  assert.equal(api.bindOnlyUnassignedRow([{}], [row('b', 2, 0)]).code, 'identity-unbound');
+  assert.equal(api.bindOnlyUnassignedRow(assigned, [{ id: 'x' }]).code, 'identity-inventory-invalid');
+});
+
 const withPosition = (rows) => rows.map((r, i) => ({ ...r, rowNo: i + 1 }));
 
 test('回评后学生行号移动、仅绑定学生分数变化时可以确认', () => {

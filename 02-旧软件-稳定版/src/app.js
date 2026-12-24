@@ -4427,7 +4427,11 @@ async function reviewDecide(act) {
         .filter(r => r && r.tailDirect && r.score == null && !r.siteSubmitted && r.siteSubmitState !== 'submitted').length;
       const allDoneNow = !!(currentView && Number(currentView.done) >= Number(currentView.total)
         && Number(currentView.todo || 0) === 0);
-      if (!remainingTail || allDoneNow) {
+      // 本地尾卷逐份抓取，提交后通常没有第二份未提交记录；是否还有下一份要看
+      // 本轮剩余的尾卷额度，不能拿 remainingTail==0 当“全交完”，否则每份都会退出。
+      const canonicalTailLeft = Number(currentView && currentView.canonical && currentView.canonical.tailPending) || 0;
+      const tailLeft = Math.max(remainingTail, canonicalTailLeft);
+      if (!tailLeft || allDoneNow) {
         if ($('teacherComment')) $('teacherComment').value = '';
         if (allDoneNow) toast('最后一份已提交成功，本轮批改已全部完成（' + currentView.done + '/' + currentView.total + '）', false, 7000);
         else toast('尾卷已全部提交，本轮没有待处理的尾卷了', false, 6000);

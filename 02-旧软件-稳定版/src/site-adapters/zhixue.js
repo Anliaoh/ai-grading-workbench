@@ -644,6 +644,74 @@
       return { ok: true, clicked: true, taskList: false };
     }
     if (op === 'gotoPaper') return { ok: false, error: '智学网按卷号跳转暂未适配' };
+    if (op === 'reviewNewestRows') {
+      // 智学网新交的答卷固定排在阅卷记录第1页。尾卷只需核对/认领最新行，
+      // 不能为了找它把全部页翻一遍；这里仍只读，核验题号与页面稳定后返回首页。
+      refresh();
+      if (!isMarking()) return { ok: false, error: '智学网当前不在阅卷页，无法读取最新回评记录' };
+      const wanted = String((arg && arg.expectedQuestionNo) || '').trim();
+      for (let guard = 0; guard < 3; guard++) {
+        const ensured = await ensureQuestion(wanted);
+        if (!ensured.ok) return ensured;
+        if (continueRecheck()) await sleep(250);
+        refresh();
+      }
+      const badQuestion = questionGuard(wanted);
+      if (badQuestion) return badQuestion;
+      if (!reviewRows().length) {
+        const link = q('.nvatool_li4 a') || qa('a,button,li,span').filter(el => visible(el) && clean(txt(el)) === '阅卷记录').map(el => el.closest('a,button,li') || el)[0];
+        if (!link) return { ok: false, error: '打不开回评记录：未找到“阅卷记录”按钮' };
+        try { link.click(); } catch (e) { return { ok: false, error: '打不开回评记录：' + ((e && e.message) || e) }; }
+        for (let i = 0; i < 90 && !reviewRows().length; i++) await sleep(60);
+      }
+      refresh();
+      const box = q('#remarking_box');
+      if (!reviewRows().length && !visible(box)) return { ok: false, error: '打不开回评记录：列表未显示' };
+      const loading = () => qa('.change_content').some(el => visible(el) && /数据获取中/.test(String(el.textContent || '')));
+      const idle = async () => {
+        for (let i = 0; i < 250 && loading(); i++) { await sleep(70); refresh(); }
+        return !loading();
+      };
+      if (!(await idle())) return { ok: false, error: '回评记录加载超时，无法核对最新行身份' };
+      let snapshot = reviewPageRows();
+      if (!snapshot.ok) return snapshot;
+      const count = snapshot.totalCount;
+      for (let guard = 0; snapshot.page > 1 && guard < 40; guard++) {
+        const back = q('#RemarkPrv');
+        if (!back) return { ok: false, error: '读取最新回评记录失败：缺少上一页按钮' };
+        const from = snapshot.page;
+        try { back.click(); } catch (e) { return { ok: false, error: '读取最新回评记录失败：翻页按钮不可用' }; }
+        let moved = false;
+        for (let i = 0; i < 300; i++) {
+          await sleep(60); refresh();
+          if (reviewPageNo() !== from) { moved = true; break; }
+        }
+        if (!moved) return { ok: false, error: '读取最新回评记录失败：仍停在第' + from + '页' };
+        if (!(await idle())) return { ok: false, error: '最新回评记录翻页后加载超时' };
+        const bad = questionGuard(wanted);
+        if (bad) return bad;
+        snapshot = reviewPageRows();
+        if (!snapshot.ok) return snapshot;
+        if (snapshot.totalCount !== count) return { ok: false, error: '读取期间阅卷记录发生变化，请重试' };
+      }
+      if (snapshot.page !== 1) return { ok: false, error: '未能回到最新回评记录第1页' };
+      const rows = (snapshot.rows || []).slice();
+      const seen = {};
+      for (const r of rows) {
+        const key = r.id + '\0' + r.userCode;
+        if (!r.id || !r.userCode || !Number.isFinite(Number(r.totalScore))) return { ok: false, error: '最新回评记录含缺少稳定身份的条目' };
+        if (seen[key]) return { ok: false, error: '最新回评记录出现重复身份' };
+        seen[key] = true;
+      }
+      const leave = q('#RemarkBack');
+      if (leave) {
+        try { leave.click(); } catch (e) {}
+        for (let i = 0; i < 50 && reviewRows().length; i++) { await sleep(60); refresh(); }
+      }
+      const after = questionGuard(wanted);
+      if (after) return after;
+      return { ok: true, totalCount: count, pageRows: rows, questionNo: wanted || currentQuestionNo(), capturedAt: new Date().toISOString() };
+    }
     if (op === 'reviewInventory') {
       // 只读盘点所有页。阅卷记录会记住老师上次停留的页码，且1是末尾新增行所在页；
       // 必须先走到最后一页，再逐页回到1页收齐。只从当前页往前翻会漏掉1/2页。
