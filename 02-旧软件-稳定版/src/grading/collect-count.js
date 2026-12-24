@@ -23,6 +23,23 @@
     return { ok: true, accepted: true, readCount: now };
   }
 
+  // 取原卷的同时，网站页面快照里已经带有当时的已阅量。只接受“同一份当前卷、页面可操作、
+  // 0<=已阅数<=任务量”的完整快照；任何一项缺失都不拿它当基线，退回原有的稳定读取。
+  // 这里只消除重复读取；提交后仍必须由 classifyReadCount 独立确认真正的 +1。
+  function baselineFromCapture(meta, expectedNo) {
+    const no = String(expectedNo || '').trim();
+    if (!meta || typeof meta !== 'object' || meta.ok !== true || meta.ready !== true || !no) {
+      return { ok: false, reason: 'capture-not-ready' };
+    }
+    if (String(meta.no || '').trim() !== no) return { ok: false, reason: 'capture-paper-changed' };
+    const read = Number(meta.readCount);
+    const total = Number(meta.totalPapers);
+    if (!Number.isInteger(read) || read < 0 || !Number.isInteger(total) || total <= 0 || read > total) {
+      return { ok: false, reason: 'capture-count-invalid' };
+    }
+    return { ok: true, readCount: read, totalPapers: total };
+  }
+
   // 重启/断点恢复前先核对整条收集流水。只允许“前面都是已确认的卷，末尾最多一份待确认”。
   // 旧版 blocked/未知收据必须交回人工核对，绝不因为新流程不认识这个状态就把它删掉重交。
   function validateCollectionProgress(records) {
@@ -122,7 +139,7 @@
     return { ok: true, assignments, done: false };
   }
 
-  const api = { classifyReadCount, validateCollectionProgress, planBatchBind };
+  const api = { classifyReadCount, baselineFromCapture, validateCollectionProgress, planBatchBind };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.CollectCount = api;
 })(typeof window !== 'undefined' ? window : globalThis);

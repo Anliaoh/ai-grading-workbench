@@ -14076,19 +14076,20 @@ async function captureSiteImage() {
   try {
     const adapter = gradingSiteAdapter();
     const r = await cdpEvalWithTimeout(gradingWin, adapter ? adapter.code('image') : adaptSiteCode(SITE_IMAGE_CODE), 15000);
-    if (r.ok) return { ok: true, dataURL: r.dataURL, no: String(r.no || ''), url: String(r.url || r.src || ''), secret: String(r.secret || ''), fullScore: Number(r.fullScore) || 0, title: String(r.title || '') };
+    const captureMeta = { no: String(r.no || ''), ready: r.ready === true, readCount: r.readCount, totalPapers: r.totalPapers };
+    if (r.ok) return { ok: true, dataURL: r.dataURL, ...captureMeta, url: String(r.url || r.src || ''), secret: String(r.secret || ''), fullScore: Number(r.fullScore) || 0, title: String(r.title || '') };
     if (r.needCapture) {
       // 跨域图片会污染 canvas；静默窗口 capturePage 又报 UnknownVizError。
       // 优先直接下载原图 URL，不依赖窗口可见性。
       if (r.src) {
         try {
           const dataURL = await fetchImageDataURL(r.src);
-          return { ok: true, dataURL, source: 'download', no: String(r.no || ''), url: String(r.url || r.src || ''), secret: String(r.secret || ''), fullScore: Number(r.fullScore) || 0, title: String(r.title || '') };
+          return { ok: true, dataURL, source: 'download', ...captureMeta, url: String(r.url || r.src || ''), secret: String(r.secret || ''), fullScore: Number(r.fullScore) || 0, title: String(r.title || '') };
         } catch (e) {}
       }
       try {
         const img = await gradingWin.webContents.capturePage(r.rect);
-        return { ok: true, dataURL: 'data:image/png;base64,' + img.toPNG().toString('base64'), source: 'capture', no: String(r.no || ''), url: String(r.url || r.src || ''), secret: String(r.secret || ''), fullScore: Number(r.fullScore) || 0, title: String(r.title || '') };
+        return { ok: true, dataURL: 'data:image/png;base64,' + img.toPNG().toString('base64'), source: 'capture', ...captureMeta, url: String(r.url || r.src || ''), secret: String(r.secret || ''), fullScore: Number(r.fullScore) || 0, title: String(r.title || '') };
       } catch (capErr) {
         return { ok: false, error: '取图失败：' + (capErr && capErr.message ? capErr.message : String(capErr)) };
       }
@@ -14101,7 +14102,7 @@ async function captureSiteImage() {
 }
 ipcMain.handle('site-image', async () => {
   const r = await captureSiteImage();
-  return r && r.ok ? { ok: true, dataURL: r.dataURL } : r;
+  return r && r.ok ? { ok: true, dataURL: r.dataURL, no: r.no || '', ready: r.ready === true, readCount: r.readCount, totalPapers: r.totalPapers } : r;
 });
 
 // ---------- 原卷由软件自己下载 ----------

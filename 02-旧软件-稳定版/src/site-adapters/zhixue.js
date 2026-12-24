@@ -459,6 +459,7 @@
       const src = String(img.currentSrc || img.src || '');
       const id = markingPaperId();
       const key = paperKey();
+      const card = readCard();
       if (!id && !key) return { ok: false, error: '智学网答题卡还没给出稳定卷号，请稍候再抓卷' };
       return {
         ok: true,
@@ -470,7 +471,10 @@
         fullScore,
         pageTitle: D.title || document.title,
         pathname: String(location.pathname || ''),
-        questionNo: currentQuestionNo()
+        questionNo: currentQuestionNo(),
+        ready: isMarking() && reviewRows().length === 0,
+        readCount: card.readCount,
+        totalPapers: card.total
       };
     }
     if (op === 'image') {
@@ -485,12 +489,18 @@
       const src = String(img.currentSrc || img.src || '');
       const r = img.getBoundingClientRect();
       const fr = (frame && frame.getBoundingClientRect) ? frame.getBoundingClientRect() : { left: 0, top: 0 };
+      const card = readCard();
       return {
         ok: false, needCapture: true, src, url: src,
         no: paperKey() || markingPaperId(), paperId: markingPaperId(), secret: '',
         title: currentQuestionNo() ? '第' + currentQuestionNo() + '题' : '',
         fullScore, rect: { x: Math.max(0, Math.round(fr.left + r.left)), y: Math.max(0, Math.round(fr.top + r.top)), width: Math.max(1, Math.round(r.width)), height: Math.max(1, Math.round(r.height)) },
-        questionNo: currentQuestionNo()
+        questionNo: currentQuestionNo(),
+        // 与这张原卷同一次页面读取得到的已阅量。只供收集期省掉一次重复读取；
+        // 必须同时带 ready/卷号/任务量，renderer 才可采用，提交后仍单独确认增长。
+        ready: isMarking() && reviewRows().length === 0,
+        readCount: card.readCount,
+        totalPapers: card.total
       };
     }
     if (op === 'fillScore') {

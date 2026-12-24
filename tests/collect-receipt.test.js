@@ -24,6 +24,19 @@ test('submitted count must increase by exactly one; equal is pending, regression
   assert.equal(CollectCount.classifyReadCount(-1, 0).ok, false);
 });
 
+test('capture baseline is accepted only from the same ready paper with a complete count', () => {
+  const good = { ok: true, ready: true, no: 'paper-A', readCount: 9, totalPapers: 29 };
+  assert.deepEqual(CollectCount.baselineFromCapture(good, 'paper-A'), { ok: true, readCount: 9, totalPapers: 29 });
+  assert.equal(CollectCount.baselineFromCapture({ ...good, readCount: 0 }, 'paper-A').ok, true);
+  for (const bad of [
+    { ...good, ok: false }, { ...good, ready: false }, { ...good, no: 'paper-B' },
+    { ...good, readCount: undefined }, { ...good, readCount: -1 }, { ...good, readCount: 1.5 },
+    { ...good, readCount: 30 }, { ...good, totalPapers: 0 }, { ...good, totalPapers: undefined },
+  ]) assert.equal(CollectCount.baselineFromCapture(bad, 'paper-A').ok, false);
+  assert.equal(CollectCount.baselineFromCapture(good, '').ok, false);
+  assert.equal(CollectCount.baselineFromCapture(null, 'paper-A').ok, false);
+});
+
 test('one final inventory maps new rows newest-first and keeps all existing bindings', () => {
   const records = local(9, 29);
   for (let i = 9; i < 29; i++) delete records[i].siteIdentity;
@@ -165,9 +178,33 @@ test('collector uses the real tail setting, stops at target, and never guesses a
   assert.doesNotMatch(fn, /return await bindCollectedIdentitiesOnce\(\) \? 'continue' : 'break'/);
   assert.doesNotMatch(fn, /records\.length - 1\)/);
   assert.match(fn, /collectByCount: true/);
+  assert.match(fn, /const snap = window\.CollectCount\.baselineFromCapture\(img, no\);/);
+  assert.match(fn, /if \(snap\.ok\) capturedBaseline = snap\.readCount;/);
+  assert.match(fn, /if \(Number\.isInteger\(capturedBaseline\) && capturedBaseline >= 0\) baseline = capturedBaseline;/);
+  assert.match(fn, /else \{\s*const st = await readCollectCountStatus\(\);/);
+  assert.match(source, /const COLLECT_COUNT_SETTLE_MS = 100;/);
+  assert.match(source, /const COLLECT_COUNT_RETRY_MS = 120;/);
   assert.match(source, /candidate\.readCount === read && candidate\.total === total/);
   assert.match(source, /Number\.isInteger\(total\) && total > 0 && read <= total/);
   assert.match(source, /const wait = waitMs === undefined \? 5000/);
+});
+
+test('Zhixue image snapshot carries baseline metadata through capture without changing the image', () => {
+  const adapter = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/src/site-adapters/zhixue.js'), 'utf8');
+  const imageStart = adapter.indexOf("if (op === 'image')");
+  const imageEnd = adapter.indexOf("if (op === 'fillScore')", imageStart);
+  const imageOp = adapter.slice(imageStart, imageEnd);
+  assert.match(imageOp, /const card = readCard\(\);/);
+  assert.match(imageOp, /ready: isMarking\(\) && reviewRows\(\)\.length === 0/);
+  assert.match(imageOp, /readCount: card\.readCount/);
+  assert.match(imageOp, /totalPapers: card\.total/);
+  const main = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/main.js'), 'utf8');
+  const capStart = main.indexOf('async function captureSiteImage()');
+  const capEnd = main.indexOf("ipcMain.handle('site-image'", capStart);
+  const cap = main.slice(capStart, capEnd);
+  assert.match(cap, /const captureMeta = \{ no: String\(r\.no \|\| ''\), ready: r\.ready === true, readCount: r\.readCount, totalPapers: r\.totalPapers \};/);
+  assert.equal((cap.match(/\.\.\.captureMeta/g) || []).length, 3);
+  assert.match(main, /ready: r\.ready === true, readCount: r\.readCount, totalPapers: r\.totalPapers \} : r;/);
 });
 
 test('main refuses stale blocked receipts while preserving the one allowed prepared migration', () => {

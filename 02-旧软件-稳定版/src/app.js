@@ -10340,6 +10340,10 @@ function rememberCollectRecord(rec) {
   if (ix >= 0) currentSession.records[ix] = rec; else currentSession.records.push(rec);
   try { renderSession(); } catch (e) {}
 }
+// 连续两次读数只需短间隔保持一致，避免每份原卷为确认一个已经显示的数字固定等半秒。
+// 提交后的确认仍单独进行，且必须读到已阅量真实增长，不能靠缩短间隔跳过验证。
+const COLLECT_COUNT_SETTLE_MS = 100;
+const COLLECT_COUNT_RETRY_MS = 120;
 async function readCollectCountStatus(waitMs) {
   const wait = waitMs === undefined ? 5000 : Math.max(0, Number(waitMs) || 0);
   const deadline = Date.now() + wait;
@@ -10366,7 +10370,7 @@ async function readCollectCountStatus(waitMs) {
       }
     } catch (e) { candidate = null; last = { ok: false, error: (e && e.message) || String(e) }; }
     if (Date.now() >= deadline) return last;
-    await sleep(350);
+          await sleep(COLLECT_COUNT_SETTLE_MS);
   }
 }
 function collectFeedTarget() {
@@ -10389,7 +10393,7 @@ async function waitCollectReadCount(rec, timeoutMs) {
       last = checked.ok ? { ok: false, error: `阅卷页已阅数仍是 ${baseline}` } : { ok: false, error: checked.error };
     } else last = st;
     if (Date.now() >= deadline) return last;
-    await sleep(500);
+    await sleep(COLLECT_COUNT_RETRY_MS);
   }
 }
 async function confirmCollectedByCount(rec, seen) {
@@ -10489,6 +10493,7 @@ async function offlineCollectOnlyStep(paper) {
     if (sameNo && (sameNo.siteIdentity || sameNo.siteSubmitted || sameNo.collectCount || sameNo.collectReceipt || (sameNo.offlineState && sameNo.offlineState !== 'wait'))) {
       toast('当前原卷已有过卷记录，不能重复下载覆盖；已暂停，请核对网站是否已换卷。', true, 15000); return 'break';
     }
+    let capturedBaseline = NaN;
     if (!sameNo) {
       const img = await window.api.siteImage();
       if (!img || !img.ok) throw new Error('取图失败：' + ((img && img.error) || '没有读到原卷'));
@@ -10498,12 +10503,19 @@ async function offlineCollectOnlyStep(paper) {
       if (saved.view) currentView = saved.view;
       await refreshSession();
       rec = ((currentSession && currentSession.records) || []).find(r => r && String(r.no || '') === String(no));
+      // 取图时的页面快照已包含同一份卷的已阅量，直接作为提交前基线，不再为它单独串行读取。
+      // 只接受同一卷、页面已就绪且有完整计数的快照；否则仍走稳定读数兜底，绝不猜基线。
+      const snap = window.CollectCount.baselineFromCapture(img, no);
+      if (snap.ok) capturedBaseline = snap.readCount;
     } else rec = sameNo;
     if (!rec) throw new Error('保存原卷记录失败');
-    const st = await readCollectCountStatus();
-    const count = Number(st.readCount);
-    if (!st.ok || !Number.isInteger(count) || count < 0) { toast('保存了原卷，但暂时读不到阅卷页已阅数，尚未提交 0 分。请检查登录后点继续。', true, 15000); return 'break'; }
-    baseline = count;
+    if (Number.isInteger(capturedBaseline) && capturedBaseline >= 0) baseline = capturedBaseline;
+    else {
+      const st = await readCollectCountStatus();
+      const count = Number(st.readCount);
+      if (!st.ok || !Number.isInteger(count) || count < 0) { toast('保存了原卷，但暂时读不到阅卷页已阅数，尚未提交 0 分。请检查登录后点继续。', true, 15000); return 'break'; }
+      baseline = count;
+    }
   }
   const prepared = await window.api.sessionCollectCount({ op: 'prepare', no: rec.no, baseline });
   if (!prepared || !prepared.ok || !prepared.record) { toast('保存交卷前已阅数失败：' + ((prepared && prepared.error) || '未知错误') + '。尚未提交 0 分。', true, 15000); return 'break'; }
