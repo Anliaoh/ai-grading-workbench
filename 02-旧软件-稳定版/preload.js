@@ -129,6 +129,7 @@ contextBridge.exposeInMainWorld('api', {
   sessionAuditLevel: (p) => ipcRenderer.invoke('session-audit-level', p),
   sessionMarkSubmitted: (p) => ipcRenderer.invoke('session-mark-submitted', p),
   sessionBindSiteReviewRow: (p) => ipcRenderer.invoke('session-bind-site-review-row', p),
+  sessionCollectReceipt: (p) => ipcRenderer.invoke('session-collect-receipt', p),
   tailCleanUnscored: (p) => ipcRenderer.invoke('tail-clean-unscored', p || {}),
   sessionApprove: () => ipcRenderer.invoke('session-approve'),
   sessionFinish: (p) => ipcRenderer.invoke('session-finish', p || {}),

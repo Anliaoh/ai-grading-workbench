@@ -10261,6 +10261,189 @@ async function offlineSelfJudge(recs) {
   return { judged, undecided, total: items.length, proxyDead };
 }
 
+/* 智学网收集期最短路径：下载原卷 → 保存交卷前名单 → 交 0 分等价占位 → 全量名单确认唯一新增
+ * → 主进程原子写 identity+submitted → 确认网站换到下一份 → 保存收据。其他站点/判分期走原逻辑。 */
+function collectReceiptAvailable() {
+  try {
+    const ad = currentSiteAdapter();
+    return !!(ad && ad.id === 'zhixue' && window.CollectReceipt && window.api.sessionCollectReceipt && window.api.siteReviewInventory);
+  } catch (e) { return false; }
+}
+function rememberCollectRecord(rec) {
+  if (!rec || !currentSession || !Array.isArray(currentSession.records)) return;
+  const ix = currentSession.records.findIndex(r => r && String(r.no) === String(rec.no || ''));
+  if (ix >= 0) currentSession.records[ix] = rec; else currentSession.records.push(rec);
+  try { renderSession(); } catch (e) {}
+}
+async function readCollectInventory() {
+  try {
+    const inv = await window.api.siteReviewInventory();
+    return inv && inv.ok && Array.isArray(inv.rows) ? inv : { ok: false, error: (inv && inv.error) || '无法读取网站阅卷记录' };
+  } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
+}
+async function waitCollectReceipt(rec, timeoutMs) {
+  const deadline = Date.now() + Math.max(1000, Number(timeoutMs) || 30000);
+  let last = { ok: false, status: 'pending', error: '还没读到网站阅卷记录' };
+  while (true) {
+    const inv = await readCollectInventory();
+    if (inv.ok) {
+      const checked = window.CollectReceipt.classify(rec.collectReceipt, inv.rows);
+      if (checked.status === 'accepted') return { ok: true, ...checked };
+      if (checked.status === 'blocked') return { ok: false, status: 'blocked', code: checked.code, error: checked.error || '网站名单和交卷前基线不一致' };
+      last = { ok: false, status: 'pending', error: '网站记录尚未出现这次交卷的唯一新增行（当前仍为基线名单）' };
+    } else last = { ok: false, status: 'pending', error: inv.error };
+    if (Date.now() >= deadline) return last;
+    await sleep(300);
+  }
+}
+async function finishAcceptedCollectReceipt(rec) {
+  // 主进程不信任渲染层传来的身份：accept 自己重新盘点网站名单，原子绑定并标记已提交。
+  let accepted;
+  try { accepted = await window.api.sessionCollectReceipt({ op: 'accept', no: rec.no }); }
+  catch (e) { accepted = { ok: false, error: (e && e.message) || String(e) }; }
+  if (!accepted || !accepted.ok) {
+    toast('上一份原卷还没有确认交上：' + ((accepted && accepted.error) || '无法核对') + '。已停止，不会重复提交 0 分。', true, 15000);
+    return false;
+  }
+  rec = accepted.record; rememberCollectRecord(rec);
+  // 已绑定的是刚交过的学生；必须等网站真正切出另一份原卷，绝不拿同一学生的 AfterCorrect 图建新记录。
+  const next = await waitNextPaper(rec.no);
+  if (!next || !next.ok) {
+    toast('已确认上一份交到网站并绑定学生，但还没确认网站切换到下一份。收据已保存；不要重复提交，稍后点“继续批改”会接着核对。', true, 18000);
+    return false;
+  }
+  let done;
+  try { done = await window.api.sessionCollectReceipt({ op: 'finalize', no: rec.no }); }
+  catch (e) { done = { ok: false, error: (e && e.message) || String(e) }; }
+  if (!done || !done.ok) {
+    toast('已交卷但收据暂时未能结案：' + ((done && done.error) || '未知错误') + '。不会重复提交，可点继续再核对。', true, 15000);
+    return false;
+  }
+  rec = done.record; rememberCollectRecord(rec);
+  const seen = Math.max(0, Number(done.readCount) || 0);
+  if (seen > 0) {
+    siteReadCountHint = Math.max(0, seen);
+    if (!cfg || typeof cfg !== 'object') cfg = {};
+    cfg.siteReadCount = Math.max(Number(cfg.siteReadCount) || 0, seen);
+    try { await window.api.writeConfig(cfg); } catch (e) {}
+  }
+  return true;
+}
+async function offlineCollectOnlyStep(paper) {
+  const records = (currentSession && currentSession.records) || [];
+  const blocked = records.filter(r => r && r.collectReceipt && !['prepared', 'accepted', 'done'].includes(r.collectReceipt.phase));
+  if (blocked.length) {
+    toast('这份任务有未确认或已锁定的过卷收据，必须先核对网站名单；不会重建基线，也不会继续提交 0 分。', true, 18000);
+    return 'break';
+  }
+  const pending = records.filter(r => r && r.collectReceipt && (r.collectReceipt.phase === 'prepared' || r.collectReceipt.phase === 'accepted'));
+  if (pending.length > 1) {
+    toast('发现多份未结案的过卷收据，无法确定先确认哪一份；已暂停，没有再次提交。请先核对网站名单。', true, 18000);
+    return 'break';
+  }
+  if (pending.length === 1) {
+    let old = pending[0];
+    if (old.collectReceipt.phase === 'prepared') {
+      const inv = await readCollectInventory();
+      if (!inv.ok) { toast('暂时读不到网站名单，不能确认上次提交：' + inv.error + '。已暂停，不会重复提交。', true); return 'break'; }
+      const checked = window.CollectReceipt.classify(old.collectReceipt, inv.rows);
+      if (checked.status === 'accepted') {
+        if (!await finishAcceptedCollectReceipt(old)) return 'break';
+        return 'continue';
+      }
+      if (checked.status === 'blocked') {
+        try { await window.api.sessionCollectReceipt({ op: 'block', no: old.no, reason: checked.error }); } catch (e) {}
+        toast('这份卷的网站名单和交卷前对不上：' + checked.error + '。已暂停，没有把它绑定给任何学生，也没有重复提交。', true, 18000);
+        return 'break';
+      }
+      // 名单完全没新增。只有网站仍停在这份原卷时，才允许用户再次点继续重试；否则不得重复交。
+      if (!paper || String(paper.no || '') !== String(old.no || '')) {
+        toast('上次交卷未得到网站唯一新增回执，但网站已经换了原卷；不能把零分补交到下一份。已暂停，请核对网站名单。', true, 18000);
+        return 'break';
+      }
+      const preparedAgain = await window.api.sessionCollectReceipt({ op: 'prepare', no: old.no, beforeRows: inv.rows, beforeReadCount: inv.rows.length });
+      if (!preparedAgain || !preparedAgain.ok || !preparedAgain.record) {
+        toast('没能保存重新核对的交卷基线：' + ((preparedAgain && preparedAgain.error) || '未知错误') + '。没有再次提交。', true, 15000);
+        return 'break';
+      }
+      old = preparedAgain.record;
+      rememberCollectRecord(old);
+    }
+    // accepted：上次已绑定、只是还没等到换卷或没来得及结案；这里只补确认，不再点提交。
+    if (old.collectReceipt.phase === 'prepared') {
+      const retry = await window.api.siteSubmitScore(0);
+      if (!retry || !retry.ok) { toast('提交 0 分占位没有成功：' + ((retry && retry.error) || '网站没有响应') + '。收据已保存，可点继续重新核对；没有自动重复提交。', true, 15000); return 'break'; }
+      const proof = await waitCollectReceipt(old, 30000);
+      if (!proof.ok) {
+        if (proof.status === 'blocked') {
+          try { await window.api.sessionCollectReceipt({ op: 'block', no: old.no, reason: proof.error }); } catch (e) {}
+          toast('交 0 分后网站名单出现异常：' + proof.error + '。已暂停，没有把这份卷绑定给任何学生。', true, 18000);
+        } else {
+          toast('已点过提交，但网站名单仍没有唯一新增；本地没有把它算作已交卷。请先核对网站；稍后可点继续，软件会再盘点，不会盲目往下交下一份。', true, 18000);
+        }
+        return 'break';
+      }
+    }
+    if (!await finishAcceptedCollectReceipt(old)) return 'break';
+    return 'continue';
+  }
+  // 正常路径。同一原卷号只允许一条本地记录；若上次已经下载但尚未建立收据，
+  // 这里复用它继续准备基线。智学网 paperSecret 为空，不能依赖旧的 secret 去重。
+  const sameNo = paper.no ? records.find(r => r && String(r.no || '') === String(paper.no)) : null;
+  let current;
+  if (sameNo) {
+    if (sameNo.siteIdentity || sameNo.siteSubmitState === 'submitted' || sameNo.siteSubmitted) {
+      toast('当前原卷已经是绑定过学生的已交记录；不会重复提交 0 分，请核对网站是否已换卷。', true, 15000);
+      return 'break';
+    }
+    if (sameNo.collectReceipt || (sameNo.offlineState && sameNo.offlineState !== 'wait')) {
+      toast('当前原卷已有过卷状态，不能重新下载覆盖；已暂停，请先核对这份收据和网站名单。', true, 15000);
+      return 'break';
+    }
+    current = sameNo;
+  } else {
+    const img = await window.api.siteImage();
+    if (!img || !img.ok) throw new Error('取图失败：' + ((img && img.error) || '没有读到原卷'));
+    const no = paper.no || `第${records.length + 1}份`;
+    const rec = await window.api.sessionRecord({ no, score: 0, aiScore: null, image: img.dataURL, paperUrl: paper.url || '', paperTitle: paper.title || paper.pageTitle || '', paperSecret: paper.secret || '', reason: '智学网过卷收集：原卷已下载，等待老师正式批改', annotations: [], points: [], offlineWait: true });
+    if (!rec || !rec.ok) throw new Error((rec && rec.error) || '保存原卷记录失败');
+    if (rec.view && rec.record && currentSession && Array.isArray(currentSession.records)) {
+      const ix = currentSession.records.findIndex(r => r && String(r.no) === String(rec.record.no || no));
+      if (ix >= 0) currentSession.records[ix] = rec.record; else currentSession.records.push(rec.record);
+      currentView = rec.view; renderSession();
+    } else await refreshSession();
+    current = rec.record;
+  }
+  if (!current) throw new Error('保存原卷记录失败');
+  if (current.siteIdentity || current.siteSubmitState === 'submitted' || current.siteSubmitted) {
+    toast('当前原卷已经是绑定过学生的已交记录；不会重复提交 0 分，请核对网站是否已换卷。', true, 15000);
+    return 'break';
+  }
+  const recNo = current.no;
+  const inv = await readCollectInventory();
+  if (!inv.ok) { toast('交卷前读不到完整网站名单，这份原卷只下载、没有提交 0 分：' + inv.error + '。请检查登录后点继续。', true, 15000); return 'break'; }
+  const stored = await window.api.sessionCollectReceipt({ op: 'prepare', no: recNo, beforeRows: inv.rows, beforeReadCount: inv.rows.length });
+  if (!stored || !stored.ok) { toast('没能保存交卷前名单，为保护网站记录没有提交 0 分：' + ((stored && stored.error) || '未知错误'), true, 15000); return 'break'; }
+  current = stored.record; rememberCollectRecord(current);
+  const submit = await window.api.siteSubmitScore(0);
+  if (!submit || !submit.ok) {
+    toast('提交 0 分占位没有成功：' + ((submit && submit.error) || '网站没有响应') + '。原卷和基线已保存，没有自动重试；点继续会先重新盘点。', true, 15000);
+    return 'break';
+  }
+  const proof = await waitCollectReceipt(current, 30000);
+  if (!proof.ok) {
+    if (proof.status === 'blocked') {
+      try { await window.api.sessionCollectReceipt({ op: 'block', no: recNo, reason: proof.error }); } catch (e) {}
+      toast('过卷回执异常：' + proof.error + '。已暂停，没有把这份卷绑定给任何学生，也没有继续下一份。', true, 18000);
+    } else {
+      toast('已点过提交，但还没在网站名单看到唯一新增；本地没有把它算作已交卷。请先别手动改网站，稍后点继续会重新盘点确认，不会重复交下一份。', true, 18000);
+    }
+    return 'break';
+  }
+  if (!await finishAcceptedCollectReceipt(current)) return 'break';
+  return 'continue';
+}
+
 async function offlineStep(paper) {
   // 换会话就把尾卷模式清掉，否则新任务会直接跳过离线批改
   const sid = String((currentSession && currentSession.id) || '');
@@ -10269,6 +10452,8 @@ async function offlineStep(paper) {
   // 路心跳在这里都没有消费者；此前每收一份仍同步调用它们，再加上一次完整 refreshStats，
   // 白白占掉网站换卷之外的时间。只走收集必需链路，进入正式判分后仍用原逻辑。
   const collectOnly = collectFirstOn();
+  // 智学网收集只走这份独立、可恢复的过卷收据流程；下面的旧补交/重进/回评分支完全不介入。
+  if (collectOnly && collectReceiptAvailable()) return await offlineCollectOnlyStep(paper);
   let plan = null;
   if (!collectOnly) {
   // 先把已经判好的收进来（读文件，很便宜）

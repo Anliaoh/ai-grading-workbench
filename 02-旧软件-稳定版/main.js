@@ -13,6 +13,7 @@ const GradingMachine = require('./src/grading/machine.js');
 const GradingProgress = require('./src/grading/progress-reconcile.js');
 const SiteReviewIdentity = require('./src/site-review-identity.js');
 const SiteManualReview = require('./src/site-manual-review.js');
+const CollectReceipt = require('./src/grading/collect-receipt.js');
 const WritebackRetryPolicy = require('./src/writeback-retry-policy.js');
 const GradeScoreContract = require('./src/grade-score-contract.js');
 const RecordsPackage = require('./src/records/package.js');
@@ -14596,6 +14597,66 @@ ipcMain.handle('session-bind-site-review-row', (e, p) => {
   rec.siteIdentity = { id: identity.id, userCode: identity.userCode, boundAt: new Date().toISOString(), source: 'submit-diff' };
   saveSession(s);
   return { ok: true, identity };
+});
+// 智学网过卷专用收据。先落盘交卷前名单，提交后只认主进程重新盘点的“恰好一条新增”。
+// identity 与 submitted 一次写入；不会再有“已交卷但没学生身份”的中间态。
+ipcMain.handle('session-collect-receipt', async (e, p) => {
+  const s = currentSession();
+  if (!s) return { ok: false, error: '没有进行中的会话' };
+  const op = String((p && p.op) || '');
+  const matches = (s.records || []).filter(r => String(r.no || '') === String((p && p.no) || ''));
+  if (matches.length !== 1) return { ok: false, code: matches.length > 1 ? 'duplicate-record-no' : 'not-found', error: matches.length > 1 ? '本地存在多份同号原卷记录，无法确定过卷收据属于哪一份，已拒绝操作' : '未找到这份原卷记录' };
+  const rec = matches[0];
+  const now = new Date().toISOString();
+  if (op === 'prepare') {
+    if (rec.siteIdentity || rec.siteSubmitState === 'submitted' || rec.siteSubmitted) return { ok: false, code: 'already-submitted', error: '这份记录已有提交结论，不能重建过卷收据' };
+    if (rec.collectReceipt && rec.collectReceipt.phase !== 'prepared') return { ok: false, code: 'receipt-' + rec.collectReceipt.phase, error: '这份原卷的过卷收据已经锁定或结案，必须人工核对，不能重新建立基线再交一次' };
+    if (rec.offlineState && rec.offlineState !== 'wait') return { ok: false, code: 'not-collecting', error: '只有尚未判分的收集卷才能建立过卷收据' };
+    const made = CollectReceipt.prepare(p.beforeRows, p.beforeReadCount, now);
+    if (!made.ok) return made;
+    rec.collectReceipt = made.receipt;
+    rec.siteSubmitState = 'prepared';
+    rec.siteSubmitted = false;
+    delete rec.submittedAt;
+    saveSession(s);
+    return { ok: true, record: rec, receipt: rec.collectReceipt };
+  }
+  const receipt = rec.collectReceipt;
+  if (!receipt || receipt.version !== 1) return { ok: false, code: 'receipt-missing', error: '这份记录没有交卷收据，不能猜网站是否收了它' };
+  if (op === 'block') {
+    if (receipt.phase === 'accepted' || receipt.phase === 'done') return { ok: false, code: 'already-accepted', error: '网站已经确认收到这份卷，不能标记为未确认' };
+    rec.collectReceipt = { ...receipt, phase: 'blocked', blockedAt: now, reason: String((p && p.reason) || '交卷后的网站名单不唯一或无法核对') };
+    rec.siteSubmitState = 'failed';
+    rec.siteSubmitted = false;
+    saveSession(s);
+    return { ok: true, record: rec };
+  }
+  if (op === 'accept') {
+    if (receipt.phase !== 'prepared' && receipt.phase !== 'accepted') return { ok: false, code: 'receipt-' + receipt.phase, error: '过卷收据不是待确认状态，拒绝绑定' };
+    const inv = await readZhixueReviewInventory();
+    if (!inv || !inv.ok) return { ok: false, code: (inv && inv.code) || 'inventory-failed', error: '无法重新盘点网站名单：' + ((inv && inv.error) || '未知错误') };
+    const checked = CollectReceipt.classify(receipt, inv.rows);
+    if (checked.status !== 'accepted') return { ok: false, code: checked.code || checked.status, error: checked.status === 'pending' ? '网站没有出现恰好一条新增阅卷记录，暂不能算交卷成功' : (checked.error || '网站名单与交卷前基线不一致') };
+    const old = SiteReviewIdentity.identityOf(rec.siteIdentity);
+    if (old && (old.id !== checked.identity.id || old.userCode !== checked.identity.userCode)) return { ok: false, code: 'identity-conflict', error: '这份记录已经绑定另一名学生，拒绝覆盖' };
+    if (rec.offlineState === OFFLINE_RESCORED || rec.tailDirect || (rec.offlineProof && rec.offlineProof.kind === 'writeback')) return { ok: false, code: 'already-settled', error: '已经结案的记录不能再补交卷收据' };
+    rec.siteIdentity = { id: checked.identity.id, userCode: checked.identity.userCode, boundAt: now, source: 'submit-receipt' };
+    rec.collectReceipt = { ...receipt, phase: 'accepted', acceptedAt: now, identity: checked.identity, readCount: checked.readCount };
+    rec.siteSubmitState = 'submitted';
+    rec.siteSubmitted = true;
+    if (!rec.submittedAt) rec.submittedAt = now;
+    saveSession(s);
+    return { ok: true, record: rec, identity: checked.identity, readCount: checked.readCount };
+  }
+  if (op === 'finalize') {
+    if (receipt.phase !== 'accepted') return { ok: false, code: 'receipt-' + receipt.phase, error: '过卷收据尚未确认，不能结案' };
+    rec.collectReceipt = { ...receipt, phase: 'done', doneAt: now };
+    if (!s.config || typeof s.config !== 'object') s.config = {};
+    s.config.siteReadCount = Math.max(Number(s.config.siteReadCount) || 0, Number(receipt.readCount) || 0);
+    saveSession(s);
+    return { ok: true, record: rec, readCount: receipt.readCount };
+  }
+  return { ok: false, error: '未知的过卷收据操作' };
 });
 ipcMain.handle('site-submit-score', async (e, payload) => withSiteManualReviewLock(() => submitScoreToSite(payload)));
 
