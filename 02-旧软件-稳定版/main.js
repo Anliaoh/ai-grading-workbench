@@ -11466,10 +11466,13 @@ ipcMain.handle('tail-direct-submit', async (e, p) => withSiteOperationLock('tail
   tailDiag('submit-paper-match', { no, by: pre.by });
   // 智学网正常阅卷也会新增一行回评记录。交卷前先拿全量身份基线，拿不到就不提交；
   // 收分确认后仅绑定唯一新增的学生身份，失败只告警、不影响老师已提交的终态（该卷不再自动回写）。
-  let directIdentityBefore = null;
+  // 尾卷取到时已经随图片绑定了网站学生行。身份基线只在确实没有绑定时才查；
+  // 不再让老师每次点「按此分通过」都先等一次全表盘点，更不因盘点暂时失败而堵住提交。
   const directAdapter = gradingSiteAdapter();
   const directNeedsIdentity = !!(directAdapter && directAdapter.id === 'zhixue');
-  if (directNeedsIdentity) {
+  const alreadyBound = directNeedsIdentity && !!SiteReviewIdentity.identityOf(rec.siteIdentity);
+  let directIdentityBefore = null;
+  if (directNeedsIdentity && !alreadyBound) {
     const base = await readZhixueReviewInventory();
     if (!base.ok) return { ok: false, error: '交卷前无法核对网站阅卷记录身份，暂未提交：' + ((base && base.error) || '未知错误') };
     directIdentityBefore = base.rows;
@@ -11488,14 +11491,24 @@ ipcMain.handle('tail-direct-submit', async (e, p) => withSiteOperationLock('tail
   if (!submitted || !submitted.ok) return { ok: false, error: (submitted && submitted.error) || '网站提交失败，本地分数未改' };
   // 点击成功不等于网站已接受：0 分还要等异步确认弹窗，正常分数也要等换卷/已阅量增加。
   // 必须拿到独立回读证据后才写本地已提交；否则保留未提交状态供老师核对，避免假成功吞卷。
-  const proof = await waitTailSubmitAccepted(rec, beforeStatus, Number(score) === 0 ? 28000 : 12000);
+  let proof = await waitTailSubmitAccepted(rec, beforeStatus, Number(score) === 0 ? 28000 : 12000);
+  if ((!proof || !proof.ok) && directNeedsIdentity && alreadyBound) {
+    // 最后一份等边界情况下，已阅量可能不涨/换卷提示延迟；只读盘点一次已绑定的学生行。
+    // 若网站记录已经是老师提交的分数，直接认定收分成功，不让老师重复点提交。
+    const afterInv = await readZhixueReviewInventory();
+    const target = SiteReviewIdentity.identityOf(rec.siteIdentity);
+    const verified = afterInv && afterInv.ok && target ? SiteReviewIdentity.verifyBoundRow(afterInv.rows, target) : null;
+    if (verified && verified.ok && verified.rowNo > 0 && Math.abs(Number(verified.row.score) - score) < 0.001) {
+      proof = { ok: true, by: 'review-row-score', status: { readCount: afterInv.rows.length, pathname: gradingWin && !gradingWin.isDestroyed() ? gradingWin.webContents.getURL() : '' } };
+    }
+  }
   if (!proof || !proof.ok) {
     tailDiag('submit-unverified', { no, score, error: proof && proof.error, last: proof && proof.last ? { pathname: proof.last.pathname, hasPaper: proof.last.hasPaper, hasEditor: proof.last.hasEditor, readCount: proof.last.readCount, allDone: proof.last.allDone } : null });
     return { ok: false, unverified: true, error: (proof && proof.error) || '提交后未能确认网站收分，本地没有记为已提交' };
   }
   tailDiag('submit-proof', { no, by: proof.by, readCount: proof.status && proof.status.readCount, pathname: proof.status && proof.status.pathname });
   let directIdentityError = '';
-  if (directNeedsIdentity) {
+  if (directNeedsIdentity && !alreadyBound) {
     try {
       const bound = await bindZhixueReviewAfterSubmit(s, rec, directIdentityBefore);
       if (!bound || !bound.ok) directIdentityError = (bound && bound.error) || '未能识别唯一新增的网站行';
