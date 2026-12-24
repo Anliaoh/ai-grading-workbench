@@ -76,3 +76,85 @@ test('评分量纲取原判逐点满分之和，不因配置被折算成1分制�
   const rec = { points: [{ id: 'a', max: 2, got: 0 }, { id: 'b', max: 11, got: 2 }] };
   assert.deepEqual(repair.rulesForRecord(rec, { maxScore: 1, scoreStep: 0.5 }), { maxScore: 13, scoreStep: 0.5 });
 });
+
+test('原始分只有总分≠逐点合计时，复核可用结构化单点修正直接补齐总分', () => {
+  const rules12 = { maxScore: 12, scoreStep: 1 };
+  const original = { score: 8, points: [
+    { id: 'a', max: 2, got: 2, why: '原判' }, { id: 'b', max: 2, got: 2 },
+    { id: 'c', max: 2, got: 2 }, { id: 'd', max: 2, got: 1 }, { id: 'e', max: 2, got: 2 }, { id: 'f', max: 2, got: 0 }
+  ] };
+  const out = repair.repairMismatchedTotal(original, { score: 8, point: { id: 'e', max: 2, got: 1 } }, rules12);
+  assert.equal(out.changed, true);
+  assert.equal(out.correctedTotalOnly, false);
+  assert.equal(out.fromRejectedScore, 8);
+  assert.equal(out.fromPointSum, 9);
+  assert.equal(out.score, 8);
+  assert.deepEqual(out.points.map(p => p.got), [2, 2, 2, 1, 1, 0]);
+  assert.equal(out.points[0].why, '原判');
+  assert.equal(original.score, 8);
+  assert.equal(original.points[4].got, 2, '不得修改原判对象');
+  const raised = repair.repairMismatchedTotal({
+    score: 9, points: [{ id: 'a', max: 2, got: 2 }, { id: 'b', max: 2, got: 2 }, { id: 'c', max: 2, got: 0 }, { id: 'd', max: 2, got: 2 }, { id: 'e', max: 2, got: 1 }, { id: 'f', max: 2, got: 0 }]
+  }, { score: 9, point: { id: 'c', max: 2, got: 2 } }, rules12);
+  assert.equal(raised.changed, true);
+  assert.equal(raised.score, 9);
+  assert.deepEqual(raised.points.map(p => p.got), [2, 2, 2, 2, 1, 0]);
+});
+
+test('错配修复可仅纠正总分，但不得无点证据猜改，也不得放宽其他错误', () => {
+  const rules4 = { maxScore: 4, scoreStep: 0.5 };
+  const original = { score: 4, points: [{ id: 'a', max: 2, got: 2 }, { id: 'b', max: 2, got: 1 }] };
+  let out = repair.repairMismatchedTotal(original, { score: 3 }, rules4);
+  assert.equal(out.changed, true);
+  assert.equal(out.correctedTotalOnly, true);
+  assert.equal(out.score, 3);
+  assert.equal(out.point, null);
+  out = repair.repairMismatchedTotal(original, { score: 2 }, rules4);
+  assert.equal(out.changed, false);
+  assert.equal(out.code, 'missing-structured-point');
+  out = repair.repairMismatchedTotal(original, { score: 1, point: { id: 'a', max: 2, got: 1 } }, rules4);
+  assert.equal(out.changed, false);
+  assert.equal(out.code, 'reported-score-mismatch');
+  out = repair.repairMismatchedTotal(original, { score: 3, point: { id: 'z', max: 2, got: 1 } }, rules4);
+  assert.equal(out.changed, false);
+  assert.equal(out.code, 'point-not-unique');
+  out = repair.repairMismatchedTotal({ score: 3, points: [{ id: 'a', max: 2, got: 2 }, { id: 'b', max: 2, got: 1 }] }, { score: 3 }, rules4);
+  assert.equal(out.changed, false);
+  assert.equal(out.code, 'original-not-mismatched');
+  out = repair.repairMismatchedTotal({ score: 4, points: [{ id: 'a', max: 2, got: 2 }] }, { score: 2 }, rules4);
+  assert.equal(out.changed, false);
+  assert.equal(out.code, 'original-inconsistent:point-max-scale-mismatch');
+});
+
+test('三份被拦难卷的三类原始证据均可由复核点修正为自洽结果', () => {
+  const rules12 = { maxScore: 12, scoreStep: 1 };
+  const maxes = [2, 2, 2, 2, 2, 2];
+  const cases = [
+    { rejected: 8, got: [2, 2, 2, 1, 2, 0], report: { score: 8, point: { id: 'p5', max: 2, got: 1 } }, want: [2, 2, 2, 1, 1, 0] },
+    { rejected: 9, got: [2, 2, 0, 2, 1, 0], report: { score: 9, point: { id: 'p3', max: 2, got: 2 } }, want: [2, 2, 2, 2, 1, 0] },
+    { rejected: 8, got: [2, 2, 0, 2, 0, 0], report: { score: 8, point: { id: 'p3', max: 2, got: 2 } }, want: [2, 2, 2, 2, 0, 0] }
+  ];
+  for (const c of cases) {
+    const original = { score: c.rejected, points: c.got.map((got, i) => ({ id: 'p' + (i + 1), max: maxes[i], got })) };
+    const out = repair.repairMismatchedTotal(original, c.report, rules12);
+    assert.equal(out.changed, true, out.code);
+    assert.equal(out.score, c.report.score);
+    assert.deepEqual(out.points.map(p => p.got), c.want);
+    assert.equal(out.result.points.reduce((n, p) => n + p.got, 0), out.score);
+  }
+});
+
+test('自动补齐只放行原始总分错配的未出分 AI 卷，不碰教师卷、已写回或其他错误', () => {
+  const rec = () => ({
+    offlineState: 'undecided', recheckState: 'undecided', score: null, offlineScore: null, source: '待教师批改',
+    offlineResolvedBy: '同类卷复核', gradeContractError: { code: 'point-sum-score-mismatch', rejectedScore: 8 },
+    offlineRawPoints: [{ id: 'p1', max: 2, got: 2 }]
+  });
+  assert.equal(repair.canRepairMismatchedTotal(rec()), true);
+  for (const mutate of [
+    r => { r.source = '教师回评'; }, r => { r.offlineResolvedBy = '教师'; },
+    r => { r.offlineState = 'rescored'; }, r => { r.score = 8; }, r => { r.recheckState = 'changed'; },
+    r => { r.gradeContractError.code = 'point-max-scale-mismatch'; }, r => { r.gradeContractError = null; },
+    r => { r.offlineRawPoints = []; }, r => { r.rejectedTotalRepairFailure = { code: 'missing-structured-point' }; }
+  ]) { const r = rec(); mutate(r); assert.equal(repair.canRepairMismatchedTotal(r), false); }
+});

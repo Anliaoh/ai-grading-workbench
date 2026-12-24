@@ -5482,6 +5482,16 @@ ipcMain.handle('rules-rollback-preview', () => {
   return { ok: true, versions: history.length, changes, affected };
 });
 
+// 原始 AI 判分只错在“总分≠逐点合计”时，复核的结构化修正可以自动补齐；
+// 老师亲手定过的分、已写回的分、其他契约错误都不走这条补救通道。
+function canSalvageRejectedTotal(r) {
+  return GradingRecheckPointRepair.canRepairMismatchedTotal(r);
+}
+function classifyRecheckNeedsTotalSalvage(s, row) {
+  return !!(row && Array.isArray(row.items) && row.items.some(it => it && it.state === 'changed'
+    && Number.isFinite(Number(it.score))
+    && canSalvageRejectedTotal((s.records || []).find(r => r && String(r.no) === String(it.no || '')))));
+}
 ipcMain.handle('session-recheck-apply', (e, p) => {
   const s = currentSession();
   if (!s) return { ok: false, error: '没有进行中的会话' };
@@ -5490,6 +5500,7 @@ ipcMain.handle('session-recheck-apply', (e, p) => {
   if (!rec) return { ok: false, error: '找不到这份卷' };
   const state = String((p && p.state) || '');
   if (!['same', 'changed', 'undecided'].includes(state)) return { ok: false, error: '复核状态不合法' };
+  const salvageRejectedTotal = state === 'changed' && canSalvageRejectedTotal(rec);
   // 同一批结果在重启/轮询后可能被重放：按 batchAt 识别“本批次已应用”，不重复改分。
   const batchAt = String((p && p.batchAt) || '');
   if (batchAt && rec.recheckBatchAt === batchAt) {
@@ -5497,7 +5508,7 @@ ipcMain.handle('session-recheck-apply', (e, p) => {
   }
   // 已经判过的卷不再接受第二次结论：同一份被应用两回会把分数改来改去
   // （旧批结论被重放时就是这么出的乱子）。老师要重判，先把这条的复核结论清掉。
-  if (rec.recheckState && !(p && p.force)) {
+  if (rec.recheckState && !(p && p.force) && !salvageRejectedTotal) {
     return { ok: false, skipped: true, error: `这份已经复核过了（${rec.recheckState}），不重复应用` };
   }
   if (batchAt) rec.recheckBatchAt = batchAt;
@@ -5643,11 +5654,20 @@ ipcMain.handle('session-recheck-apply', (e, p) => {
     saveSession(s);
     return { ok: true, state: rec.recheckState, view: buildView(s) };
   }
-  // 复核子代理只许报告“哪个得分点由几分改为几分”。先验证原判逐点自洽，
-  // 再只改命中的那一个点；裸总分、错 id/满分、改点后合计数不符一律退回老师。
-  // 绝不在这里 clamp/round 或把单点分直接当成整卷总分。
-  const repaired = GradingRecheckPointRepair.repairByPoint(rec, p, GradingRecheckPointRepair.rulesForRecord(rec, s.config));
+  // 复核子代理只许报告“哪个得分点由几分改为几分”。普通卷先验证原判逐点自洽；
+  // 只错在原始总分≠逐点合计的卷，拿原判逐点与被拒总分走专门的补齐通道。
+  // 两者都必须让修正后的总分=逐点合计并重新通过契约；裸数字、其他错配一律退回老师。
+  const rules = GradingRecheckPointRepair.rulesForRecord(rec, s.config);
+  const repaired = salvageRejectedTotal
+    ? GradingRecheckPointRepair.repairMismatchedTotal(
+        { score: Number(rec.gradeContractError.rejectedScore), points: rec.offlineRawPoints }, p, rules)
+    : GradingRecheckPointRepair.repairByPoint(rec, p, rules);
   if (!repaired.changed) {
+    if (salvageRejectedTotal) rec.rejectedTotalRepairFailure = {
+      at, code: repaired.code || 'point-repair-rejected',
+      error: repaired.error || '复核未能补齐逐点与总分', rejectedScore: rec.gradeContractError.rejectedScore,
+      reportedScore: p && p.score != null ? p.score : null
+    };
     rec.recheckState = 'undecided';
     rec.recheckDoubt = repaired.error || '复核改分缺少自洽的逐点依据，交老师定分';
     rec.recheckScore = null;
@@ -5695,6 +5715,22 @@ ipcMain.handle('session-recheck-apply', (e, p) => {
     rec.offlineResolvedBy = p && p.classifyRecheck ? '同类卷复核' : '一评复核改分';
     if (p && p.classifyRecheck) rec.classifyRecheckAuto = true;
     rec.classifyRecheckSynced = false;
+    if (salvageRejectedTotal) {
+      // 复核已补齐原始错配：保存审计依据，再按普通 AI 复核改分进入队列，不再占老师待办。
+      rec.gradeContractRepair = {
+        at, by: '复核自动补正', originalError: Object.assign({}, rec.gradeContractError),
+        rejectedScore: repaired.fromRejectedScore, originalPointSum: repaired.fromPointSum,
+        repairedScore: score, point: repaired.point, correctedTotalOnly: !!repaired.correctedTotalOnly
+      };
+      delete rec.gradeContractError;
+      delete rec.rejectedTotalRepairFailure;
+      rec.offlineDoubt = '';
+      rec.offlinePlaceholder = false;
+      rec.recheckDoubt = '';
+      rec.hard = false;
+      rec.pendingReview = false;
+      rec.hardResolved = true;
+    }
   }
   // 老师 2026-12-03 21:17：按判例改的同类卷打标注——老师在同类卷里能看到
   // 「这份按谁判的、改了哪个点、从几分改到几分」，一眼判断改得对不对；不对就再写意见迭代判例。
@@ -5726,7 +5762,7 @@ ipcMain.handle('classify-recheck-poll', () => {
   const rows = readJsonl(offlineClassifyRecheckFile());
   for (let k = 1; k <= LANE_MAX; k++) rows.push(...readJsonl(offlineLaneClassifyRecheckFile(k)));
   const pending = rows.filter(x => x && String(x.kind || '') === 'recheck' && x.key && Array.isArray(x.items)
-    && !applied.has(String(x.key)));
+    && (!applied.has(String(x.key)) || classifyRecheckNeedsTotalSalvage(s, x)));
   return { ok: true, rows: pending };
 });
 ipcMain.handle('classify-recheck-done', (e, p) => {
