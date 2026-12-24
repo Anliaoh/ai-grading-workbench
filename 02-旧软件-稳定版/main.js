@@ -16,6 +16,7 @@ const SiteManualReview = require('./src/site-manual-review.js');
 const CollectReceipt = require('./src/grading/collect-receipt.js');
 const WritebackRetryPolicy = require('./src/writeback-retry-policy.js');
 const GradeScoreContract = require('./src/grade-score-contract.js');
+const GradingRecheckPointRepair = require('./src/recheck-point-repair.js');
 const RecordsPackage = require('./src/records/package.js');
 const SiteAdapters = require('./src/site-adapters/index.js');
 
@@ -2494,8 +2495,9 @@ function buildRecheckInstruction(cfg, lane) {
     '   {"id":"第1空","max":1,"got":0,"why":"整条横线空白"}  —— got 写你看原卷判出来的实际得分，max 写该点满分。',
     '   只写老师意见涉及的那个得分点和同一小问的其它分点，拿不准的整个 point 省略，不要编。',
     '4. 判完把结果写回同目录 result.json（老师 2026-12-06 定：只输出不同意见）：',
-    '   - **同判（你复核后认为原分对）**：只写一行极简的 {"no":"卷号","decidable":true,"score":原分,"why":"","doubt":""}——不写 why、不写 point。这行只是告诉软件"这份核过了、同判"。',
-    '   - **不同意见（改分或判不了）**：写完整行 {"no":"卷号","decidable":true或false,"score":新分或null,"why":"40字内","doubt":"","point":{...}}，把理由和得分点写清。',
+    '   - **同判（你复核后认为原分对）**：只写一行极简的 {"no":"卷号","decidable":true,"score":原分,"why":"","doubt":""}——这行只是告诉软件"这份核过了、同判"。',
+    '   - **改分**：写 {"no":"卷号","decidable":true,"score":新总分,"why":"40字内","doubt":"","point":{"id":"原判points里的唯一id","max":该点原满分,"got":改后该点得分}}。只改意见针对的那一个点，其他点的 max/got 原样不动；新总分必须严格等于修改后全部点 got 的总和。不得把单点分当整卷总分；没有结构化点或改点后总分不等于逐点合计，软件会退回老师。',
+    '   - **判不了**：写 {"no":"卷号","decidable":false,"score":null,"why":"40字内","doubt":"卡点","point":{...可省略}}。',
     '   - 每份卷都必须有一行（同判也要写极简行），否则软件会当成"没判"反复补派。createdAt 原样抄 batch.json 的。',
     '5. 每判完几份就整体重写一次 result.json（已判的都要带上，不要漏）。软件会边读边应用，判多少显示多少。',
     '全部判完后再写一次完整结果，然后在对话里回一句「复核完成：可判 N 份、判不了 M 份」。',
@@ -2509,6 +2511,7 @@ function buildRecheckInstruction(cfg, lane) {
     '【硬约束】',
     '- 只依据 batch.json 里的 rubric、cases、opinion，不自拟标准、不改分值和给分点。',
     '- 分数必须是 scoreStep 的整数倍、不超过 maxScore。',
+    '- 改分必须先改点再汇总；禁止只报一个与原判 points 不一致的总分。给不出可核对的 point 就判不了。',
     '- 一份卷只看一次原图就给出结论，不要生成网格图/标尺图，不要为了坐标多跑工具。',
     '- 不要去改网站上的分数：改分由老师在软件里点「同步回评」完成。',
     '',
@@ -5526,6 +5529,7 @@ ipcMain.handle('session-recheck-apply', (e, p) => {
     rec.recheckBy = 'AI';
     rec.recheckState = 'third-pending';
     rec.recheckScore = state === 'changed' && Number.isFinite(Number(p.score)) ? Number(p.score) : null;
+    rec.recheckPoint = p && p.point && typeof p.point === 'object' ? p.point : null;
     rec.recheckWhy = String((p && p.why || '二评分数不一致/判不了')).slice(0, 200);
     rec.recheckDoubt = state === 'undecided'
       ? (String((p && p.doubt) || '二评判不了') + '；待三评给意见')
@@ -5623,10 +5627,6 @@ ipcMain.handle('session-recheck-apply', (e, p) => {
     saveSession(s);
     return { ok: true, state: 'undecided', view: buildView(s) };
   }
-  const max = Number(s.config && s.config.maxScore);
-  score = Math.max(0, Number.isFinite(max) && max > 0 ? Math.min(max, score) : score);
-  const before = snapshotForUndo(rec);
-  rec.recheckScore = score;
   if (rec.score != null && Number(rec.score) === Number(score)) {
     // 同一个分再判一遍：如果这份本来就已经按判例改过（现在分 ≠ AI 原分）且还没同步，
     // 状态必须留在「改过分」，不能被降级成「原判对」——降级会让它从待同步清单里消失。
@@ -5639,6 +5639,25 @@ ipcMain.handle('session-recheck-apply', (e, p) => {
     saveSession(s);
     return { ok: true, state: rec.recheckState, view: buildView(s) };
   }
+  // 复核子代理只许报告“哪个得分点由几分改为几分”。先验证原判逐点自洽，
+  // 再只改命中的那一个点；裸总分、错 id/满分、改点后合计数不符一律退回老师。
+  // 绝不在这里 clamp/round 或把单点分直接当成整卷总分。
+  const repaired = GradingRecheckPointRepair.repairByPoint(rec, p, GradingRecheckPointRepair.rulesForRecord(rec, s.config));
+  if (!repaired.changed) {
+    rec.recheckState = 'undecided';
+    rec.recheckDoubt = repaired.error || '复核改分缺少自洽的逐点依据，交老师定分';
+    rec.recheckScore = null;
+    rec.recheckPoint = null;
+    rec.needsRecheck = true;
+    rec.allReviewed = false;
+    saveSession(s);
+    return { ok: true, state: 'undecided', code: repaired.code || 'point-repair-rejected', view: buildView(s) };
+  }
+  score = repaired.score;
+  const before = snapshotForUndo(rec);
+  rec.recheckScore = score;
+  rec.recheckPoint = repaired.point;
+  rec.points = repaired.points;
   rec.score = score;
   // AI 改分后，原来那组红框（合计是旧分）不能留着；子代理若同时给了新框，按新分校验
   const newBoxes = sanitizeBoxes(p && p.annotations);
@@ -5679,7 +5698,7 @@ ipcMain.handle('session-recheck-apply', (e, p) => {
     at, by: p && p.classifyRecheck ? '同类卷判例' : '判例复核',
     from: before.fromScore, to: score,
     point: p && p.point && typeof p.point === 'object' ? {
-      id: String(p.point.id || ''), max: Number(p.point.max), got: Number(p.point.got)
+      id: String(repaired.point.id || ''), max: Number(repaired.point.max), got: Number(repaired.point.got)
     } : null,
     why: why || '按判例复核改分',
     rev: Number(s.caseRev) || 0
@@ -5783,11 +5802,28 @@ function applyThirdOpinions(s, p) {
       undecided++;
       continue;
     }
+    // 三评多数决也必须有可核对的逐点变更：使用二评已保存的 point，且改点后
+    // 逐点合计必须等于多数分。仅有数字或与二评点变更不一致，不直接改分。
+    const repairedThird = GradingRecheckPointRepair.applyThirdPointChange(
+      rec, rec.recheckPoint || null, winner, GradingRecheckPointRepair.rulesForRecord(rec, s.config)
+    );
+    if (!repairedThird.changed) {
+      rec.recheckState = 'undecided';
+      rec.recheckDoubt = `三评多数 ${winner} 分，但${repairedThird.error || '缺少一致的结构化点变更'}，交老师定分`;
+      rec.recheckScore = null;
+      rec.recheckPoint = null;
+      rec.needsRecheck = true;
+      rec.allReviewed = false;
+      undecided++;
+      continue;
+    }
     const before = snapshotForUndo(rec);
-    rec.score = winner;
-    rec.recheckScore = winner;
+    rec.score = repairedThird.score;
+    rec.points = repairedThird.points;
+    rec.recheckScore = repairedThird.score;
+    rec.recheckPoint = repairedThird.point;
     rec.recheckState = 'third-applied';
-    rec.recheckWhy = `三评多数决 ${winner} 分（${opinionsText}）`;
+    rec.recheckWhy = `三评多数决 ${repairedThird.score} 分（${opinionsText}）`;
     rec.recheckDoubt = '';
     rec.needsRecheck = false;
     rec.allReviewed = true;
@@ -5796,12 +5832,12 @@ function applyThirdOpinions(s, p) {
     rec.siteSyncPending = false;
     {
       const now = new Date().toISOString();
-      GradingMachine.apply(rec, { type: 'require-writeback', score: winner, at: now });
+      GradingMachine.apply(rec, { type: 'require-writeback', score: repairedThird.score, at: now });
       rec.offlineAt = now;
       rec.offlineQueuedAt = rec.offlineQueuedAt || now;
       rec.offlineResolvedBy = '三评多数决';
     }
-    pushReviewLog(rec, { ...before, act: 'third-review', score: winner, comment: rec.recheckWhy, annotations: rec.annotations, siteSynced: false });
+    pushReviewLog(rec, { ...before, act: 'third-review', score: repairedThird.score, comment: rec.recheckWhy, annotations: rec.annotations, siteSynced: false });
     // D5：三评改分后更新最终判分理由，并异步重画红框/刷新同类卷快照；不阻塞收工。
     rec.reasonBeforeThird = String(rec.reason || '');
     rec.reason = rec.recheckWhy;
@@ -9190,8 +9226,8 @@ function buildClassifyInstruction(cfg) {
     '- 只复核矛盾组，不要把整批都重判；一组超过 30 份时只取分数不同的那几份 + 每档各 3 份代表。',
     '- 复核结论写 recheck.jsonl，不写 result.jsonl，不改任何 score 字段到 tasks.json，不碰网站。',
     '- 格式（一行一组，合法 JSON；key 用 tasksAt + seedNo，软件按 key 去重）：',
-    '  {"kind":"recheck","key":"<tasksAt>|<seedNo>","seedNo":"种子卷号","nos":["卷号"],"pointIds":["得分点1"],"why":"同写法不同分，复核后统一口径","tasksAt":"tasks.json 里的 at","items":[{"no":"卷号","state":"same|changed|undecided","score":0或1或null,"why":"40字内","doubt":"判不了才填"}]}',
-    '- state=same 表示原分对；changed 表示应改成 score；undecided 表示你看不清，交老师。score 必须是数字且合法，拿不准就 undecided，绝不猜。',
+    '  {"kind":"recheck","key":"<tasksAt>|<seedNo>","seedNo":"种子卷号","nos":["卷号"],"pointIds":["得分点1"],"why":"同写法不同分，复核后统一口径","tasksAt":"tasks.json 里的 at","items":[{"no":"卷号","state":"same|changed|undecided","score":改后整卷总分或null,"why":"40字内","doubt":"判不了才填","point":{"id":"该卷原判points里的唯一id","max":该点原满分,"got":改后该点得分}}]}',
+    '- state=same 表示原分对；changed 表示只改 point 指定的一个得分点，其他点不变，score 必须等于修改后全部点 got 的总和；undecided 表示你看不清，交老师。必须从该卷 tasks 里的原判 points 取 id/max，不得把单点分当整卷总分；缺 point、错 max 或合计数不符，软件会退回老师。',
     '- 同一个 key 已经写过就不要再写；软件会把复核结论标成待同步/待判，改分由老师确认后回评。',
     '',
     '【先跑一个统一口径（老师 13:56）】',
@@ -14151,7 +14187,12 @@ function zeroConfirmCode() {
 async function submitScoreToSite(payload) {
   if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
   if (gradingSiteAdapter()) {
-    try { return await siteAdapterEval('submitScore', payload, 30000) || { ok: false, error: '站点适配器未返回结果' }; }
+    try {
+      // 智学网提交本身也要核对当前题号：只读盘点/回评定位正确后，页面仍可能在异步切换中落到别的题。
+      const sitePayload = Object.assign({}, payload && typeof payload === 'object' ? payload : { score: payload },
+        { expectedQuestionNo: expectedQuestionNoOf(currentSession()) });
+      return await siteAdapterEval('submitScore', sitePayload, 30000) || { ok: false, error: '站点适配器未返回结果' };
+    }
     catch (err) { return { ok: false, error: err.message }; }
   }
   // 回评改分和正常阅卷不是同一个网页流程：回评里把 1 分改成 0 分是直接提交，
@@ -14202,12 +14243,18 @@ async function submitScoreToSite(payload) {
   } catch (err) { return { ok: false, error: err.message }; }
 }
 // 智学网阅卷记录全量盘点：执行层、主进程回评前核验和交卷后绑定共用同一严格结果。
+function expectedQuestionNoOf(session) {
+  const raw = String(((session || {}).config || {}).selectedTaskNo == null ? '' : session.config.selectedTaskNo).trim();
+  const m = raw.match(/(\d+)/);
+  return m ? m[1] : '';
+}
 async function readZhixueReviewInventory() {
   if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
   const adapter = gradingSiteAdapter();
   if (!adapter || adapter.id !== 'zhixue') return { ok: false, error: '仅智学网需要回评行身份盘点' };
   let got = null;
-  try { got = await siteAdapterEval('reviewInventory', {}, 90000); }
+  const expectedQuestionNo = expectedQuestionNoOf(currentSession());
+  try { got = await siteAdapterEval('reviewInventory', { expectedQuestionNo }, 90000); }
   catch (err) { return { ok: false, error: (err && err.message) || String(err) }; }
   if (!got) return { ok: false, error: '盘点智学网阅卷记录超时，未改动任何分数' };
   if (!got.ok) return got;
@@ -14223,7 +14270,7 @@ async function readZhixueReviewInventory() {
     if (seen[key]) return { ok: false, code: 'review-inventory-duplicate', error: '阅卷记录出现重复身份，无法确定目标' };
     seen[key] = true;
   }
-  return { ok: true, totalCount: rows.length, rows };
+  return { ok: true, totalCount: rows.length, rows, questionNo: expectedQuestionNo || String(got.questionNo || '') };
 }
 // 正常交卷确认网站收分后，只把前后盘点里唯一新增的 stable identity 写到这条记录。
 async function bindZhixueReviewAfterSubmit(session, rec, beforeRows) {
@@ -14388,7 +14435,7 @@ async function zhixueReviewRescore(payload) {
       return { handled: true, ok: false, code: target.code || 'identity-invalid-row', error: target.error || '绑定身份没有有效行号，未提交' };
     }
     let row = target.rowNo;
-    let sel = await siteAdapterEval('reviewSelect', { row, identity: bound }, 60000);
+    let sel = await siteAdapterEval('reviewSelect', { row, identity: bound, expectedQuestionNo: expectedQuestionNoOf(currentSession()) }, 60000);
     if (!sel) return { handled: true, ok: false, error: '智学网回评定位超时' };
     if (!sel.ok) return { handled: true, ok: false, code: sel.code || 'review-select-failed', error: sel.error || '定位智学网回评记录失败' };
     if (sel.scoreStable !== true) {
@@ -14434,7 +14481,7 @@ async function zhixueReviewRescore(payload) {
     // 首次保留完整窗口，已失败过的重试缩短等待。
     const isWritebackRetry = !!(rec && rec.reviewNoteAt);
     const confirmTimeoutMs = WritebackRetryPolicy.confirmTimeoutMs({ retry: isWritebackRetry });
-    const confirm = await siteAdapterEval('reviewConfirm', { row, score, identity: bound, timeoutMs: confirmTimeoutMs }, 30000);
+    const confirm = await siteAdapterEval('reviewConfirm', { row, score, identity: bound, timeoutMs: confirmTimeoutMs, expectedQuestionNo: expectedQuestionNoOf(currentSession()) }, 30000);
     let confirmProblem = null;
     if (!confirm) confirmProblem = { code: 'review-confirm-timeout', error: '智学网回评提交后等待回读超时' };
     else if (!confirm.ok) confirmProblem = { code: confirm.code || 'review-confirm-failed', error: confirm.error || '智学网回评回读失败' };
@@ -14546,7 +14593,7 @@ async function zhixueManualReviewEvidence(payload) {
   if (!stillCurrent()) return switched();
   const allowed = SiteManualReview.authorize(session, session.records || [], inv.rows, identity, { forEvidence: true });
   if (!allowed.ok) return allowed;
-  const sel = await siteAdapterEval('reviewSelect', { row: allowed.row.rowNo, identity, requireImage: true }, 60000);
+    const sel = await siteAdapterEval('reviewSelect', { row: allowed.row.rowNo, identity, requireImage: true, expectedQuestionNo: expectedQuestionNoOf(currentSession()) }, 60000);
   if (!sel || !sel.ok || sel.scoreStable !== true) return { ok: false, code: (sel && sel.code) || 'review-select-failed', error: (sel && sel.error) || '未能稳定选中这名学生的阅卷记录，请重试' };
   if (!stillCurrent()) return switched();
   const desc = await siteAdapterEval('reviewImage', { identity }, 20000);
@@ -14589,7 +14636,7 @@ async function zhixueManualReviewGrade(payload) {
   // 老师已在原卷页明确提交。SUBMITTING/UNCERTAIN 不允许自动重试，但允许老师重新看原卷、核对分数后显式处理。
   let allowed = SiteManualReview.authorize(session, session.records || [], inv.rows, identity, { recoverLocked: true });
   if (!allowed.ok) return allowed;
-  let sel = await siteAdapterEval('reviewSelect', { row: allowed.row.rowNo, identity, requireImage: true }, 60000);
+    let sel = await siteAdapterEval('reviewSelect', { row: allowed.row.rowNo, identity, requireImage: true, expectedQuestionNo: expectedQuestionNoOf(currentSession()) }, 60000);
   if (!sel || !sel.ok || sel.scoreStable !== true) return { ok: false, code: (sel && sel.code) || 'review-select-failed', error: (sel && sel.error) || '未能稳定定位这名学生的阅卷记录，未提交' };
   if (!stillCurrent()) return switched();
   // 老师看到的原卷与提交前网站当前原卷必须是同一张（按内容哈希核对）。
@@ -14641,7 +14688,7 @@ async function zhixueManualReviewGrade(payload) {
     if (!stillCurrent()) return markUncertain('manual-review-session-changed', '提交过程中任务发生切换，无法继续核对，原任务已暂停在这条记录', { row: desc.row });
     if (!submitted || !submitted.ok) return markUncertain('manual-review-submit-unconfirmed', '老师给分提交结果不确定：' + ((submitted && submitted.error) || '未知错误'), { row: desc.row });
     const confirmTimeoutMs = WritebackRetryPolicy.confirmTimeoutMs({ retry: false });
-    const confirm = await siteAdapterEval('reviewConfirm', { row: desc.row, score, identity, timeoutMs: confirmTimeoutMs }, 30000);
+    const confirm = await siteAdapterEval('reviewConfirm', { row: desc.row, score, identity, timeoutMs: confirmTimeoutMs, expectedQuestionNo: expectedQuestionNoOf(currentSession()) }, 30000);
     let confirmProblem = null;
     if (!confirm) confirmProblem = { code: 'manual-review-confirm-timeout', error: '提交后等待界面回读超时' };
     else if (!confirm.ok) confirmProblem = { code: confirm.code || 'manual-review-confirm-failed', error: confirm.error || '提交后界面回读失败' };
@@ -14658,7 +14705,7 @@ async function zhixueManualReviewGrade(payload) {
     const rowNow = outcome.row.rowNo;
     if (!(rowNow > 0)) return markUncertain('manual-review-row-location-missing', '提交后全表盘点缺少这名学生的有效行号', { row: desc.row });
     // 关闭后换一个稳定回读窗口重新打开；二次确认当前目标行仍同一学生且分数是老师给分。
-    const reread = await siteAdapterEval('reviewSelect', { row: rowNow, identity, stableMs: 2100 }, 60000);
+    const reread = await siteAdapterEval('reviewSelect', { row: rowNow, identity, stableMs: 2100, expectedQuestionNo: expectedQuestionNoOf(currentSession()) }, 60000);
     if (!stillCurrent()) return markUncertain('manual-review-session-changed', '提交后的回读确认中任务发生切换，无法继续确认，原任务已暂停在这条记录', { row: rowNow });
     const verifiedScore = Number(reread && reread.currentScore);
     if (!reread || !reread.ok || reread.scoreStable !== true || !Number.isFinite(verifiedScore) || Math.abs(verifiedScore - score) >= 0.001) {

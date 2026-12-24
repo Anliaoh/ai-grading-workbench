@@ -53,6 +53,17 @@
       m = inp && String(inp.id || '').match(/txt_marking_(\d+)/);
       return m ? m[1] : '';
     };
+    // 跨任务最大的风险是软件任务第20题、网站却还停在17题：行号和分数看似正常，
+    // 实际读/写的却是另一个学生的另一道题。所有回评读写入口都必须先核对当前题号。
+    const questionGuard = expected => {
+      const want = String(expected == null ? '' : expected).trim();
+      if (!want) return { ok: false, code: 'question-unreadable', error: '缺少任务题号，拒绝在智学网读写回评分数', expectedQuestionNo: want };
+      refresh();
+      const got = currentQuestionNo();
+      if (!got) return { ok: false, code: 'question-unreadable', error: '读不到智学网当前题号，拒绝读写回评记录', expectedQuestionNo: want };
+      if (got !== want) return { ok: false, code: 'question-mismatch', error: '智学网当前是第' + got + '题，任务要求第' + want + '题；题号不符，未读写任何回评分数', questionNo: got, expectedQuestionNo: want };
+      return null;
+    };
     const questionInput = () => {
       const no = currentQuestionNo();
       return (no && q('#txt_marking_' + no)) || qa('input.scores[type="text"]').find(visible) || q('input.scores[type="text"]');
@@ -428,6 +439,9 @@
     }
     if (op === 'submitScore') {
       refresh();
+      const expectedQuestionNo = String((arg && arg.expectedQuestionNo) || '').trim();
+      const qBad0 = questionGuard(expectedQuestionNo);
+      if (qBad0) return qBad0;
       const inp = questionInput();
       if (!inp) return { ok: false, error: '未找到智学网得分输入框', effect: 'none' };
       const val = arg && typeof arg === 'object' ? arg.score : arg;
@@ -464,6 +478,8 @@
       }
       const btn = q('#bnt_save') || qa('button').find(b => txt(b).replace(/\s+/g, '') === '提交分数');
       if (!btn) return { ok: false, error: '未找到智学网「提交分数」按钮', effect: 'none' };
+      const qBadBeforeClick = questionGuard(expectedQuestionNo);
+      if (qBadBeforeClick) return qBadBeforeClick;
       const beforeSubmitKey = paperKey();
       try { btn.click(); } catch (e) { return { ok: false, error: '点击提交分数失败：' + (e && e.message), effect: 'none' }; }
       // 回评只更新“阅卷记录”这一行的分数，不会像普通阅卷那样自动换到下一张卷。
@@ -552,8 +568,13 @@
       // 必须先走到最后一页，再逐页回到1页收齐。只从当前页往前翻会漏掉1/2页。
       refresh();
       if (!isMarking()) return { ok: false, error: '智学网当前不在阅卷页，无法盘点回评记录' };
+      const expectedQuestionNo = String((arg && arg.expectedQuestionNo) || '').trim();
+      const qBad0 = questionGuard(expectedQuestionNo);
+      if (qBad0) return qBad0;
       if (continueRecheck()) await sleep(120);
       refresh();
+      const qBad1 = questionGuard(expectedQuestionNo);
+      if (qBad1) return qBad1;
       // 首次交卷前记录数可能为0；盘点必须把“空记录面板已打开”当成合法基线，
       // 不能套用回评定位里“必须看见至少一行”的等待条件。
       if (!reviewRows().length) {
@@ -587,6 +608,8 @@
         }
         if (!moved) return { ok: false, error: '盘点翻页超时：仍停在第' + fromPage + '页' };
         if (!(await waitPageIdle())) return { ok: false, error: '盘点翻页后数据加载超时' };
+        const qBad = questionGuard(expectedQuestionNo);
+        if (qBad) return qBad;
         return { ok: true };
       };
       const first = reviewPageRows();
@@ -634,7 +657,9 @@
           if (!reviewRows().length) break;
         }
       }
-      return { ok: true, totalCount: count, totalPages: pageCount, rows: pageRows, capturedAt: new Date().toISOString() };
+      const qBad2 = questionGuard(expectedQuestionNo);
+      if (qBad2) return qBad2;
+      return { ok: true, totalCount: count, totalPages: pageCount, rows: pageRows, questionNo: expectedQuestionNo || currentQuestionNo(), capturedAt: new Date().toISOString() };
     }
     if (op === 'reviewSelect') {
       // arg: { row: 编号, identity?: { id, userCode } }；绑定身份后，行号只用于定位，必须核对身份。
@@ -656,11 +681,16 @@
       };
       refresh();
       if (!isMarking()) return { ok: false, error: '智学网当前不在阅卷页，无法打开回评记录' };
+      const expectedQuestionNo = String((arg && arg.expectedQuestionNo) || '').trim();
+      const qBad0 = questionGuard(expectedQuestionNo);
+      if (qBad0) return qBad0;
       // 上一次提交可能停在确认框上。先清掉，再打开/定位记录。
       // 只有真的点掉了「继续重阅」确认框，才需要让出一帧等列表恢复；
       // 常态下每份都白睡100ms没有意义。
       if (continueRecheck()) await sleep(100);
       refresh();
+      const qBad1 = questionGuard(expectedQuestionNo);
+      if (qBad1) return qBad1;
       if (!(await openReviewPanel())) return { ok: false, error: '打不开回评记录：未找到“阅卷记录”按钮或列表未加载' };
       if (!(await waitReviewIdle(15000))) return { ok: false, error: '回评记录加载超时：仍在“数据获取中”' };
       const targetPage = Math.ceil(rowNo / 10);
@@ -700,6 +730,8 @@
       const previousImage = q('img.marking-answer-image');
       const alreadyOnTarget = !!(previousSelected && reviewRowNo(previousSelected) === String(rowNo));
       const previousSrc = previousImage ? String(previousImage.currentSrc || previousImage.getAttribute('src') || previousImage.src || '').trim() : '';
+      const qBad2 = questionGuard(expectedQuestionNo);
+      if (qBad2) return qBad2;
       try { li.click(); } catch (e) { return { ok: false, error: '点击回评记录失败：' + (e && e.message) }; }
       // 点行后，Vue 异步把输入框、当前卷和提交用的行索引一起切换。输入框串值一次
       // 绝不能算就绪：旧版用 `i >= 7` 兜底，约半秒就带着未稳定的选中状态去提交，
@@ -715,6 +747,9 @@
       for (let i = 0; i < 250; i++) {
         await sleep(70);
         refresh();
+        if (expectedQuestionNo && currentQuestionNo() !== expectedQuestionNo) {
+          return questionGuard(expectedQuestionNo) || { ok: false, code: 'question-mismatch', error: '选中过程中题号发生变化，未提交' };
+        }
         const current = qa('li[name="reMarkTopic"]').find(el => el.classList && el.classList.contains('cur'));
         const input = qa('input[id^="txt_marking_"]').find(visible) || q('input[id^="txt_marking_"]');
         const selected = !!(current && reviewRowNo(current) === String(rowNo) && input);
@@ -768,6 +803,9 @@
       if (!Number.isFinite(rowNo) || !Number.isFinite(want)) return { ok: false, error: '智学网回评确认参数无效' };
       const wantIdentity = reviewIdentityWant(arg && arg.identity);
       if (!wantIdentity) return { ok: false, code: 'identity-unbound', error: '回评确认缺少绑定身份，拒绝据旧行号判成功' };
+      const expectedQuestionNo = String((arg && arg.expectedQuestionNo) || '').trim();
+      const qBad0 = questionGuard(expectedQuestionNo);
+      if (qBad0) return qBad0;
       // 提交后网站有时先弹确认框；一旦出现就点“继续重阅”，然后再读回列表分数。
       // 网站会先乐观改写列表再等待服务端结果，旧版第一次读到目标值就结账，真实出现过
       // “本地记为成功、网站后来回到 0/旧分”。要求加载结束且目标分数连续不变 2 秒才算确认。
@@ -782,6 +820,9 @@
       while (Date.now() - confirmStartedAt < confirmTimeoutMs) {
         refresh();
         continueRecheck();
+        if (expectedQuestionNo && currentQuestionNo() !== expectedQuestionNo) {
+          return questionGuard(expectedQuestionNo) || { ok: false, code: 'question-mismatch', error: '确认回读时题号发生变化，不能记为成功' };
+        }
         const loading = qa('.change_content').some(el => visible(el) && /数据获取中/.test(String(el.textContent || '')));
         const identityHere = reviewPageHasIdentity(wantIdentity);
         if (!identityHere.ok) { matchedAt = 0; lastGot = null; await sleep(70); continue; }
@@ -794,7 +835,13 @@
         lastGot = got == null ? null : got;
         if (!loading && got != null && Math.abs(got - want) < 0.001) {
           if (!matchedAt) matchedAt = Date.now();
-          if (Date.now() - matchedAt >= holdMs) return { ok: true, row: liveRowNo, requestedRow: rowNo, score: got, stableMs: Date.now() - matchedAt };
+          if (Date.now() - matchedAt >= holdMs) {
+            refresh();
+            if (expectedQuestionNo && currentQuestionNo() !== expectedQuestionNo) {
+              return questionGuard(expectedQuestionNo) || { ok: false, code: 'question-mismatch', error: '分数字样稳定时题号发生变化，不能记为成功' };
+            }
+            return { ok: true, row: liveRowNo, requestedRow: rowNo, score: got, stableMs: Date.now() - matchedAt, questionNo: currentQuestionNo() };
+          }
         } else matchedAt = 0;
         await sleep(70);
       }

@@ -215,7 +215,7 @@ async function pollClassifyRecheck(force) {
       if (!no || !['same', 'changed', 'undecided'].includes(state)) continue;
       try {
         const a = await window.api.sessionRecheckApply({
-          no, state, score: it.score,
+          no, state, score: it.score, point: it.point && typeof it.point === 'object' ? it.point : null,
           why: String(it.why || row.why || '同类卷矛盾复核'),
           doubt: String(it.doubt || ''),
           force: false,
@@ -5915,6 +5915,7 @@ let recheckStop = false;
 function buildRecheckPrompt(rec) {
   const opinion = String(rec.feedbackComment || rec.teacherComment || '').trim();
   const cases = buildTeacherCaseNotes();
+  const gradePoints = (Array.isArray(rec.points) ? rec.points : []).map(p => ({ id: String(p.id || ''), max: Number(p.max), got: Number(p.got) }));
   const list = (cfg.assignment || []).map(a => `- ${a.no || '题目'}：${a.title || '按评分标准给分'}${a.fullScore != null ? `（满分 ${a.fullScore}）` : ''}`).join('\n');
   return [
     '你是复核助手。这份答卷之前已经判过分，现在老师看了同类卷，指出了同一个得分点上的问题，请你按老师的口径重新判这一份。',
@@ -5935,16 +5936,18 @@ function buildRecheckPrompt(rec) {
     '【这份卷之前的结果】',
     `AI 原判 ${rec.aiScore == null ? '（无）' : rec.aiScore + ' 分'}${String(rec.reason || '').trim() ? `；原判理由：${String(rec.reason).slice(0, 200)}` : ''}`,
     `当前分数 ${rec.score == null ? '（无）' : rec.score + ' 分'}`,
+    `原判逐得分点（id/max/got）：${JSON.stringify(gradePoints)}`,
     '',
     '【怎么判】',
     '1. 先看这份卷在这个得分点上的写法，是不是和老师说的那种问题一样。',
-    '2. 一样 → 按老师口径给出应得分（可以是原分，也可以改分），decidable=true。',
+    '2. 一样 → 按老师口径判断。若与原分不同，必须从原判逐得分点中选唯一一个 id，只修改它的 got，其他点不得改；改后的整卷 score 必须等于所有点 got 的总和。',
     '3. 不一样，但标准能唯一确定 → 也按标准给分，decidable=true，并在 why 里说明不同在哪。',
     '4. 只有这几种情况才 decidable=false：字迹/涂改看不清、写法介于两种判法之间、老师的口径没覆盖到这个情形、标准本身有歧义。判不了就不要猜分。',
     '5. 分数必须是给分步长的整数倍，不超过满分。',
+    '6. 绝不允许把某个得分点的分数当成整卷总分；没有唯一命中且自洽的 point 就不要报改分。',
     '',
     '【返回格式】只返回严格 JSON，不要 Markdown，不要解释文字：',
-    '{"decidable": true或false, "score": 数字或null, "sameAsCase": true或false, "why": "为什么这么判（40 字内）", "doubt": "判不了时卡在哪（没有就空字符串）"}'
+    '{"decidable": true或false, "score": 数字或null, "sameAsCase": true或false, "why": "为什么这么判（40 字内）", "doubt": "判不了时卡在哪（没有就空字符串）", "point": {"id": "原判中的得分点id", "max": 原满分, "got": 改后该点得分}}'
   ].join('\n');
 }
 
@@ -5963,10 +5966,9 @@ function parseRecheckAnswer(text) {
   if (score == null || score === '') return { state: 'undecided', why, doubt: doubt || 'AI 说能判但没给分' };
   score = Number(score);
   if (!Number.isFinite(score)) return { state: 'undecided', why, doubt: doubt || 'AI 给的分数不是数字' };
-  score = roundStep(score, cfg.scoreStep);
-  const max = Number(cfg.maxScore);
-  score = Math.min(Number.isFinite(max) && max > 0 ? max : score, Math.max(0, score));
-  return { state: 'changed', score, why, doubt: '' };
+  // 不在这里悄悄四舍五入或截断；主进程会用评分契约和原判逐点校验。
+  const point = obj.point && typeof obj.point === 'object' && !Array.isArray(obj.point) ? obj.point : null;
+  return { state: 'changed', score, why, doubt: '', point };
 }
 
 // 复核批次：一次把整批交给复核子代理（它读本地 batch.json，不碰网站），
@@ -6031,11 +6033,12 @@ async function recheckRecordsViaAi(nos, opts = {}) {
           '老师判例与意见：' + (caseText || '（无）'),
           '本题满分：' + (lane.maxScore != null ? lane.maxScore : (cfg.maxScore || '')),
           '这份卷：AI 原判 ' + (it.aiScore != null ? it.aiScore : '无') + ' 分、当前 ' + (it.score != null ? it.score : '无') + ' 分；原判理由：' + (it.reason || '无'),
+          '原判逐得分点（id/max/got）：' + JSON.stringify((Array.isArray(it.points) ? it.points : []).map(p => ({ id: String(p.id || ''), max: Number(p.max), got: Number(p.got) }))),
           '老师这条意见：' + (it.opinion || '无'),
           it.pointTag ? ('只复核这个得分点：' + String(it.pointTag.name || it.pointTag.label || it.pointTag.k) + '，原来 ' + (it.pointTag.got != null ? it.pointTag.got : '?') + ' 分') : '请从老师意见里识别针对哪个得分点',
-          '逐条判断原判对不对：对就保持原分；不对就按判例给出新分；看不清就判不了。',
+          '逐条判断原判对不对：对就保持原分；不对只改老师指出那一个得分点的 got，整卷 score 必须等于全部点 got 合计；看不清就判不了。不得把单点分当整卷总分。',
           '严格只输出 JSON（不要 markdown、不要解释）：{"decidable":true|false,"score":数字或null,"why":"40字内","point":{"id":"得分点id","name":"名称","max":满分,"got":得分,"why":"理由"},"annotations":[]}',
-          '判不了输出 {"decidable":false,"score":null,"why":"卡在哪","doubt":"理由"}；score 必须是 ' + (lane.scoreStep || cfg.scoreStep || 0.5) + ' 的整数倍且不超过满分。'
+          '改分必须给出 point（id 必须唯一命中原判逐得分点中的一项，max 必须等于原点满分，只改 got）；看不见请返回 decidable:false。判不了输出 {"decidable":false,"score":null,"why":"卡在哪","doubt":"理由"}；score 必须是 ' + (lane.scoreStep || cfg.scoreStep || 0.5) + ' 的整数倍且不超过满分。'
         ].join('\n');
         const ans = await window.api.aiScore({ images: img ? [img] : [], prompt, ai });
         if (!ans || !ans.ok) { stat.failed++; stat.lastError = String((ans && ans.error) || 'AI 请求失败'); continue; }

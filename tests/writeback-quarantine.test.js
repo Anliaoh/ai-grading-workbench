@@ -41,7 +41,7 @@ test('rescore submits once, confirms by bound identity, and ordinary failures st
   const fn = main.slice(start, end);
   const bind = fn.indexOf('SiteReviewIdentity.verifyBoundRow(inv.rows, bound)');
   const submit = fn.indexOf('const submitted = await submitScoreToSite({ score, review: true, identity: bound })');
-  const confirm = fn.indexOf("const confirm = await siteAdapterEval('reviewConfirm', { row, score, identity: bound, timeoutMs: confirmTimeoutMs }");
+  const confirm = fn.search(/const confirm = await siteAdapterEval\('reviewConfirm', \{ row, score, identity: bound, timeoutMs: confirmTimeoutMs, expectedQuestionNo:[^}]+\}/);
   const success = fn.indexOf("verifiedBy: 'bound-identity-confirm-readback'");
   assert.ok(bind > 0 && submit > bind && confirm > submit && success > confirm, '顺序：绑定身份→提交→一次稳定回读→成功');
   assert.doesNotMatch(fn, /rec\.writebackQuarantine\s*=/, '普通一次回读失败不能再把整任务锁死');
@@ -78,5 +78,5 @@ test('stable readback remains identity-bound while waiting for the submitted sco
   assert.match(adapter, /const holdMs = 2000;/);
   assert.match(adapter, /const identityHere = reviewPageHasIdentity\(wantIdentity\)/);
   assert.match(adapter, /if \(!loading && got != null && Math\.abs\(got - want\) < 0\.001\)[\s\S]{0,180}matchedAt/);
-  assert.match(adapter, /if \(Date\.now\(\) - matchedAt >= holdMs\) return \{ ok: true, row: liveRowNo/);
+  assert.match(adapter, /if \(Date\.now\(\) - matchedAt >= holdMs\) \{[\s\S]{0,500}return \{ ok: true, row: liveRowNo/);
 });
