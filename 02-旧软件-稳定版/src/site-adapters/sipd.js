@@ -301,9 +301,126 @@
       return ok ? { ok: true } : { ok: false, error: '点击返回任务列表后未到任务列表' };
     }
     if (op === 'gotoPaper') return { ok: false, error: '上进网按卷号跳转暂未适配' };
-    if (op === 'reviewInventory') return { ok: false, code: 'review-not-adapted', error: '上进网回评盘点尚未接入统一身份接口；旧回评模板仍保留，未切换写入路径' };
-    if (op === 'reviewSelect' || op === 'reviewImage' || op === 'reviewConfirm' || op === 'reviewClose') {
-      return { ok: false, code: 'review-not-adapted', error: '上进网回评动作尚未接入统一身份接口；拒绝无身份写分' };
+    // ---- 回评：只复刻旧模板已有依据的页面原语，不把“点击过”当成写入成功 ----
+    const reviewTable = () => q('#reviewTab');
+    const reviewRows = () => qa('#reviewTab tbody tr').filter(tr => tr.cells && tr.cells.length > 0);
+    const rowSecret = tr => {
+      const id = String(tr && tr.id || '');
+      return id.indexOf('row_') === 0 ? id.slice(4) : clean(tr && tr.getAttribute ? tr.getAttribute('data-no') : '');
+    };
+    const visibleSecret = () => {
+      const m = String(document.body && document.body.innerText || '').match(/密号\s*[:：]\s*([0-9A-Za-z_-]+)/);
+      return m ? m[1] : '';
+    };
+    const scoreColumn = () => {
+      const ths = qa('#reviewTab thead th');
+      const i = ths.findIndex(th => /分值|分数|得分/.test(txt(th)));
+      return i >= 0 ? i : 1;
+    };
+    const scoreOf = s => {
+      const m = String(s == null ? '' : s).replace(/\s+/g, '').match(/-?\d+(?:\.\d+)?/);
+      return m ? Number(m[0]) : NaN;
+    };
+    const openReview = async () => {
+      if (reviewRows().length) return true;
+      const cands = qa('a,button,input[type=button],span,div,li').filter(el => vis(el) && /回\s*评/.test(txt(el)) && clean(txt(el)).length <= 12);
+      cands.sort((a, b) => {
+        const sa = /showReview/.test(String(a.getAttribute('onclick') || '')) ? 0 : 1;
+        const sb = /showReview/.test(String(b.getAttribute('onclick') || '')) ? 0 : 1;
+        return sa - sb || a.querySelectorAll('*').length - b.querySelectorAll('*').length;
+      });
+      if (!cands.length) return false;
+      try { dispatchClick(cands[0]); } catch (e) {}
+      await waitFor(() => reviewRows().length > 0, 5500);
+      try {
+        const jq = window.jQuery || window.$;
+        if (jq && reviewTable()) {
+          const dt = jq('#reviewTab').DataTable && jq('#reviewTab').DataTable();
+          if (dt && dt.page) { dt.page.len(-1).draw(false); await sleep(350); }
+        }
+      } catch (e) {}
+      return reviewRows().length > 0;
+    };
+    const selectRow = async secret => {
+      try {
+        const jq = window.jQuery || window.$;
+        if (jq && reviewTable()) {
+          const dt = jq('#reviewTab').DataTable && jq('#reviewTab').DataTable();
+          if (dt && dt.page) {
+            dt.page.len(-1).draw(false);
+            let found = reviewRows().some(tr => rowSecret(tr) === secret);
+            if (!found) {
+              const info = dt.page.info && dt.page.info();
+              const pages = info ? info.pages : 0;
+              for (let i = 0; i < pages && !found; i++) { dt.page(i).draw(false); await sleep(80); found = reviewRows().some(tr => rowSecret(tr) === secret); }
+            }
+            if (found) { dt.page.len(-1).draw(false); await sleep(80); }
+          }
+        }
+      } catch (e) {}
+      const tr = reviewRows().find(x => rowSecret(x) === secret) || document.getElementById('row_' + secret);
+      if (!tr) return null;
+      try { tr.scrollIntoView({ block: 'center' }); } catch (e) {}
+      dispatchClick(tr);
+      const ok = await waitFor(() => visibleSecret() === secret, 4000);
+      return ok ? tr : null;
+    };
+    if (op === 'reviewInventory') {
+      try {
+        const opened = await openReview();
+        if (!opened) return { ok: false, code: 'review-open-failed', error: '上进网回评记录未打开或没有行，未读写分数' };
+        const rows = reviewRows().map((tr, i) => ({ id: rowSecret(tr), userCode: '', score: scoreOf(txt(tr.cells[scoreColumn()])), rowNo: i + 1, secret: rowSecret(tr) })).filter(x => x.secret);
+        if (!rows.length) return { ok: false, code: 'review-empty', error: '上进网回评表行没有密号，无法稳定身份绑定' };
+        return { ok: true, totalCount: rows.length, rows, questionNo: state().p.questionNo };
+      } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+    }
+    if (op === 'reviewSelect') {
+      const rowWant = d.row;
+      const want = String(rowWant && typeof rowWant === 'object' ? (rowWant.secret || rowWant.id || '') : (rowWant || '')).replace(/^row_/, '');
+      if (!want) return { ok: false, code: 'identity-missing', error: '缺少上进网回评行密号' };
+      const opened = await openReview();
+      if (!opened) return { ok: false, code: 'review-open-failed', error: '上进网回评记录未打开' };
+      const tr = await selectRow(want);
+      if (!tr) return { ok: false, code: 'row-not-found', error: '上进网回评表中未定位到密号 ' + want };
+      const inputEl = input();
+      const info = { row: { id: want, secret: want, score: scoreOf(txt(tr.cells[scoreColumn()])), rowNo: reviewRows().findIndex(x => rowSecret(x) === want) + 1 }, secret: want };
+      if (d.requireImage) {
+        const p = paper();
+        if (!p.img || !p.loaded) return { ok: false, code: 'image-not-ready', error: '已定位回评行但对应原卷尚未加载', observed: info };
+        info.image = { src: p.src, questionNo: p.questionNo, secret: p.secret };
+      }
+      return Object.assign({ ok: true, alreadySelected: visibleSecret() === want, hasInput: !!inputEl }, info);
+    }
+    if (op === 'reviewImage') {
+      const p = paper();
+      if (!p.img || !p.loaded) return { ok: false, code: 'image-not-ready', error: '上进网回评原卷尚未加载' };
+      return { ok: true, src: p.src, url: p.src, secret: visibleSecret() || p.secret, questionNo: p.questionNo, row: { id: visibleSecret() || p.secret, secret: visibleSecret() || p.secret } };
+    }
+    if (op === 'reviewConfirm') {
+      const want = String(d.identity && (d.identity.secret || d.identity.id) || d.row && (d.row.secret || d.row.id) || '').replace(/^row_/, '');
+      if (!want) return { ok: false, effect: 'none', error: '缺少上进网回评身份，拒绝写分' };
+      if (visibleSecret() !== want) return { ok: false, effect: 'none', error: '上进网当前显示的密号与绑定行不一致，拒绝写分' };
+      const result = await pageOp('submitScore', Object.assign({}, d, { review: true }));
+      if (!result.ok) return result;
+      const target = Number(d.score);
+      let checked = false;
+      const limit = Math.min(Math.max(Number(d.timeoutMs) || 12000, 800), 30000);
+      const t0 = Date.now();
+      while (Date.now() - t0 < limit) {
+        const tr = reviewRows().find(x => rowSecret(x) === want);
+        const shown = tr ? scoreOf(txt(tr.cells[scoreColumn()])) : NaN;
+        if (Number.isFinite(shown) && Math.abs(shown - target) < 0.001) { checked = true; break; }
+        await sleep(250);
+      }
+      return checked ? { ok: true, done: true, confirmed: true, score: target, secret: want }
+        : { ok: false, effect: 'unknown', retryable: false, error: '上进网回评提交后未回读到目标分数，请人工核对，不自动重复提交', secret: want, target };
+    }
+    if (op === 'reviewClose') {
+      const btn = qa('a,button,span,div').find(el => vis(el) && /^(关闭|退出回评|收起回评)$/.test(clean(txt(el))));
+      if (!btn) return { ok: true, closed: !reviewRows().length };
+      try { dispatchClick(btn); } catch (e) {}
+      const closed = await waitFor(() => !reviewRows().length, 3000);
+      return closed ? { ok: true, closed: true } : { ok: false, error: '上进网回评记录未关闭' };
     }
     return { ok: false, error: '未知上进网页面操作：' + op };
   }
@@ -321,7 +438,7 @@
     },
     // 仅表示统一接口中已经由本适配器接管的操作。review 未接入前明确不声明，
     // 主流程不得把旧的“点击即成功”回评模板当作已确认写入。
-    capabilities: { collect: true, score: true, waitNext: true, review: false },
+    capabilities: { collect: true, score: true, waitNext: true, review: true, reviewUiOnly: true },
     code,
     pageOp
   };

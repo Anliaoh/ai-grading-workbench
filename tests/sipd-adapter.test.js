@@ -16,8 +16,13 @@ test('Shangjin adapter is isolated, registered and self-contained', () => {
   assert.match(src, /#submitMark/);
   assert.match(src, /密号/);
   assert.doesNotMatch(sipd.pageOp.toString(), /marking-answer-image|AfterCorrect|readCard\b|初评已阅量/);
-  assert.equal(sipd.capabilities.review, false);
-  assert.match(src, /review-not-adapted/);
+  assert.equal(sipd.capabilities.review, true);
+  assert.equal(sipd.capabilities.reviewUiOnly, true);
+  for (const op of ['reviewInventory', 'reviewSelect', 'reviewImage', 'reviewConfirm', 'reviewClose']) {
+    assert.doesNotThrow(() => new Function('return ' + sipd.code(op, {})));
+  }
+  assert.match(sipd.pageOp.toString(), /未回读到目标分数/);
+  assert.match(sipd.pageOp.toString(), /reviewTab/);
 });
 
 test('Shangjin legacy template selectors stay inside its own adapter', () => {
