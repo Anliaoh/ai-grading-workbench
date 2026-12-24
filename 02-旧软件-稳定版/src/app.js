@@ -3609,7 +3609,12 @@ async function tailDirectAdvance(submittedNo, submittedRec) {
 // 尾卷直判实时校验：老师没提交时，一旦网站超时/换卷，立即作废本地这份未提交尾卷并抓新卷，
 // 不允许把旧分交给新卷，也不把超时卷长期留在本地。
 function tailUrlCoreLocal(u) {
-  return String(u || '').split('?')[0].trim();
+  const s = String(u || '').trim();
+  // 新收集的本地截图以 data:/blob: 内联保存，这只是图片数据，不是阅卷页上的卷标识。
+  // 把它当作稳定身份会让每次提交都在 click 返回后立刻误判为“已经换到新卷”，
+  // 抢在网站真正收分/新增记录之前标记 submitted，随后身份绑定必然找不到新增行。
+  if (!s || /^(data|blob):/i.test(s)) return '';
+  return s.split('?')[0].trim();
 }
 
 function tailRecordHasIdentity(rec) {
@@ -10666,11 +10671,15 @@ async function offlineStep(paper) {
     try {
       const identityBound = await bindSiteReviewRowAfterSubmit(recNo);
       if (!identityBound.ok) {
-        toast('这份卷已交到网站，但未能绑定学生身份：' + identityBound.error + '；已暂停继续过卷和自动回写，请先核对网站名单', true);
+        // 回执计数可能短暂先变，但全表没有唯一新增行就不能算已提交。
+        // 撤销本地 submitted 标记，避免留下一份网站根本不存在的“幽灵已交卷”。
+        try { if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no: recNo, state: 'failed' }); } catch (e) {}
+        toast('未能确认这份卷已写入网站，本地已撤销提交标记：' + identityBound.error + '；已暂停继续过卷和自动回写，请先核对网站名单', true);
         return 'break';
       }
     } catch (e) {
-      toast('这份卷已交到网站，但绑定学生身份异常：' + ((e && e.message) || e) + '；已暂停继续过卷和自动回写，请先核对网站名单', true);
+      try { if (window.api.sessionMarkSubmitted) await window.api.sessionMarkSubmitted({ no: recNo, state: 'failed' }); } catch (e2) {}
+      toast('核对这份卷是否写入网站时异常，本地已撤销提交标记：' + ((e && e.message) || e) + '；已暂停继续过卷和自动回写，请先核对网站名单', true);
       return 'break';
     }
   }
