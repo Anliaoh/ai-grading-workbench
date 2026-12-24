@@ -10482,17 +10482,16 @@ function mergeAbandonedSameQuestionSessions(s) {
     if (!s || !s.config || !fs.existsSync(SESSIONS_DIR)) return 0;
     const q = String(s.config.selectedTaskNo || '').trim();
     const examId = String(s.config.examTaskId || '').trim();
-    if (!q) return 0;
-    const wantTitle = '第' + q + '题';
+    const siteHostOf = u => { try { return new URL(String(u || '')).hostname.toLowerCase().replace(/^www\./, ''); } catch (e) { return ''; } };
+    // 新建任务向导先 config-new-task 再 session-new，此时新配置按设计还是空的。
+    // 明确标记的交接必须凭旧会话自己的 carryoverSite/Question 元数据接回，
+    // 否则会永远返回0：真实向导拿到的是空配置，只有单元测试预先塞满了同题配置。
+    const curHost = siteHostOf(s.config.siteUrl);
+    const curSubject = String(s.config.subject || '').trim();
+    const curEmpty = !q && !curHost && !curSubject;
     // 上进 adapter 的 paperTitle 是页头「第20（3-4）」，不带末尾「题」；
     // 智学仍用「第N题」。两个都是同一道题，不能因为后缀不同漏接或误接。
-    const acceptedTitles = new Set([wantTitle, '第' + q]);
-    const siteHostOf = u => { try { return new URL(String(u || '')).hostname.toLowerCase().replace(/^www\./, ''); } catch (e) { return ''; } };
-    const sameSiteAndSubject = (o, cur) => {
-      const a = siteHostOf(cur.siteUrl), b = siteHostOf(o.config && o.config.siteUrl);
-      return !!a && a === b
-        && String(cur.subject || '').trim() === String((o.config && o.config.subject) || '').trim();
-    };
+    const acceptedFor = qq => new Set(['第' + qq + '题', '第' + qq]);
     const currentFile = safeName(s.id) + '.json';
     const candidates = [];
     for (const fn of fs.readdirSync(SESSIONS_DIR)) {
@@ -10504,28 +10503,60 @@ function mergeAbandonedSameQuestionSessions(s) {
       // carryoverPending，可跨会话接进同站、同科、同题的新任务；该标记只能由
       // 运维/测试在确认这些占位确实计入网站已阅量后写入，普通归档任务绝不参与。
       const explicitCarry = o.carryoverPending === true && !o.carryoverConsumedAt;
+      let acceptedTitles = null;
+      let carry = null;
       if (explicitCarry) {
-        if (!sameSiteAndSubject(o, s.config)) continue;
+        const oc = o.config || {};
+        const cq = String(o.carryoverQuestion || oc.selectedTaskNo || '').trim();
+        // carryoverSite 是归档时的人读标记（如 'sipd'），不是可解析URL；优先取旧会话真实siteUrl。
+        const ch = siteHostOf(oc.siteUrl) || siteHostOf(o.carryoverSite);
+        const cs = String(oc.subject || '').trim();
+        if (!cq || !ch || !cs) continue;
+        if (!curEmpty && (curHost !== ch || curSubject !== cs || q !== cq)) continue;
+        acceptedTitles = acceptedFor(cq);
+        carry = { oc, cq };
       } else {
+        if (!q) continue;
         if (!examId || String(oc.examTaskId || '').trim() !== examId) continue;
         if (o.archived || o.phase === 'done') continue;
+        acceptedTitles = acceptedFor(q);
       }
       // 旧会话的 selectedTaskNo 可能被全局配置后来改写过，不能单独信它；
       // 以各卷保存的题目标题判断它究竟属于哪一题（第18题不能补进第19题）。
       const titles = new Set(o.records.map(r => String((r && r.paperTitle) || '').trim()).filter(Boolean));
       if (!titles.size || [...titles].some(t => !acceptedTitles.has(t))) continue;
-      candidates.push({ o, fn, explicitCarry });
+      candidates.push({ o, fn, explicitCarry, carry });
     }
     candidates.sort((a, b) => String(a.o.createdAt || '').localeCompare(String(b.o.createdAt || '')));
     let added = 0;
+    let adoptedMeta = false;
     const have = new Set((s.records || []).map(r => String((r && r.no) || '')).filter(Boolean));
     const dstImgDir = sessionImagesDirFor(s.id);
-    for (const { o, fn, explicitCarry } of candidates) {
+    for (const { o, fn, explicitCarry, carry } of candidates) {
       const eligible = explicitCarry
         ? o.records.filter(r => r && r.no && r.siteSubmitState === 'submitted' && r.offlineState === 'wait' && Number(r.score) === 0)
         : o.records.filter(r => r && r.no);
       const add = eligible.filter(r => !have.has(String(r.no)));
       if (!add.length) continue;
+      if (explicitCarry && curEmpty && !adoptedMeta) {
+        // 只从明确交接的旧任务恢复正式新任务的题/科/老师/核对份数等上下文。
+        // 成绩记录仍按上面的严格白名单复制；不清空账号配置，不把别的普通归档卷带进来。
+        const oc = carry.oc;
+        s.config.siteUrl = String(oc.siteUrl || '');
+        s.config.subject = String(oc.subject || '');
+        s.config.teacher = String(oc.teacher || oc.teacherName || '');
+        s.config.teacherName = String(oc.teacherName || oc.teacher || '');
+        s.config.selectedTaskNo = carry.cq;
+        s.config.totalPapers = Number(oc.totalPapers) || 0;
+        s.config.totalPinned = !!oc.totalPinned;
+        s.config.assignment = JSON.parse(JSON.stringify(oc.assignment || []));
+        s.config.assignmentConfirmed = !!oc.assignmentConfirmed;
+        s.config.siteReadCount = Number(oc.siteReadCount) || 0;
+        s.config.siteExternalRead = Number(oc.siteExternalRead) || 0;
+        if (oc.offline) s.config.offline = JSON.parse(JSON.stringify(oc.offline));
+        adoptedMeta = true;
+        try { if (typeof CONFIG_FILE !== 'undefined') writeJson(CONFIG_FILE, s.config); } catch (e) {}
+      }
       const srcImgDir = sessionImagesDirFor(o.id);
       try { fs.mkdirSync(dstImgDir, { recursive: true }); } catch (e) {}
       for (const r of add) {
@@ -13214,6 +13245,21 @@ function ensureGradingWin() {
   try { tailDiag('dialog-handler-installed', { at: new Date().toISOString() }); } catch (e) {}
   // 建视图时不自动显示：显示只由“内嵌提示栏”或老师点悬浮按钮触发。
   win.placeHiddenInMain();
+  // 上进旧版登录页的主视觉容器固定高度且 overflow:hidden，会裁掉登录框里的
+  // 「网上阅卷」按钮。只在上进站点命中时放开主视觉高度；智学/通用页面不注入。
+  const installSipdPresentation = () => {
+    try {
+      if (win.isDestroyed()) return;
+      const adapter = SiteAdapters.forUrl(win.webContents.getURL());
+      if (!adapter || adapter.id !== 'sipd') return;
+      win.webContents.insertCSS(
+        '.main{height:auto!important;min-height:470px!important;overflow:visible!important}' +
+        'body{overflow-y:auto!important}'
+      ).catch(() => {});
+    } catch (e) {}
+  };
+  win.webContents.on('dom-ready', installSipdPresentation);
+  win.webContents.on('did-navigate-in-page', installSipdPresentation);
   // 页面每次导航都触发：可靠地识别任务页/阅卷页，不依赖轮询定时器。
   win.webContents.on('did-navigate', (e, url) => { onGradingNavigate(url, win); });
   win.webContents.on('did-navigate-in-page', (e, url) => { onGradingNavigate(url, win); });
