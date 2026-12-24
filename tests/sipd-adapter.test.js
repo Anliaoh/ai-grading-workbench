@@ -79,3 +79,34 @@ test('Shangjin zero-submit does not press the confirmed native submit twice', ()
   assert.match(op, /jq\(chk\)\.iCheck\('uncheck'\)/);
   assert.match(op, /if \(!review\) zeroCheckCleared = await clearZeroCheck\(\)/);
 });
+
+test('Shangjin waitNext accepts the next paper when submit already waited into the page switch', async () => {
+  const vm = require('node:vm');
+  const img = {
+    tagName: 'IMG', id: 'imageFullScreen', naturalWidth: 942, naturalHeight: 618,
+    currentSrc: '', src: '', getAttribute(name) { return name === 'data-stu' ? '' : null; },
+  };
+  let secret = '421797102';
+  const body = {};
+  Object.defineProperty(body, 'innerText', { get() { return '密号：' + secret + ' 已阅 : 2 满分 <= 6'; } });
+  const document = {
+    title: '江西上进教育服务云平台', body,
+    querySelector(s) { return s === '#imageFullScreen' ? img : null; }, querySelectorAll() { return [img]; },
+  };
+  Object.defineProperty(img, 'src', { get() { return 'https://sjjy-yuejuan.oss-cn-hangzhou.aliyuncs.com/markpic/scan/t/' + secret + '.jpg'; } });
+  img.currentSrc = img.src;
+  const ctx = {
+    document, location: { pathname: '/mark/v6/view/test', href: 'https://www.sipd.cn/mark/v6/view/test' },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+    setTimeout, clearTimeout, Date, Promise,
+  };
+  const pageOp = vm.runInNewContext('(' + sipd.pageOp.toString() + ')', ctx);
+  // 提交前是 421797108；220ms 后页面已经换成第三份 421797102，才进入 waitNext。
+  const moved = await pageOp('waitNext', { oldNo: '421797108', timeout: 100 });
+  assert.equal(moved.ok, true);
+  assert.equal(moved.changedBy, 'already-advanced');
+  assert.equal(moved.secret, '421797102');
+  // 不是上进新建记录的数字密号时不能凭不相等就认换卷，必须继续等真实变化/超时。
+  const uncertain = await pageOp('waitNext', { oldNo: 'legacy-hash-or-row-id', timeout: 40 });
+  assert.equal(uncertain.ok, false);
+});

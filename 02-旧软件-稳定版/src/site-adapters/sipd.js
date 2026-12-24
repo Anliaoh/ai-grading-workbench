@@ -377,6 +377,13 @@
       const startState = state();
       const start = { loaded: startState.hasPaper, stu: String(startState.p.stu || ''), secret: String(startState.p.secret || ''), src: String(startState.p.src || '') };
       const oldMatchesStart = !!old && (old === start.stu || old === start.secret || old === start.src);
+      // submitScore 会等待 220ms 再取提交后状态；上进在这个窗口内可能已经换好了下一份。
+      // 此时 waitNext 才被调用，拿到的 start 已是新卷，不能再等它“相对新卷”变化一次。
+      // 上进新建记录的 no 是数字密号（不是哈希/学生号），旧密号与当前已加载密号不同即可确认已换卷。
+      // 不匹配旧卷的 src/stu 或非数字旧 no 不做此判断，避免把同一旧卷误当下一份。
+      if (start.loaded && /^\d{6,}$/.test(old) && /^\d{6,}$/.test(start.secret) && old !== start.secret) {
+        return { ok: true, no: identity(startState.p), stu: start.stu, secret: start.secret, src: start.src, questionNo: startState.p.questionNo, changedBy: 'already-advanced' };
+      }
       let listedSince = 0, doneSince = 0;
       while (Date.now() - t0 < limit) {
         const s = state(), now = identity(s.p);
