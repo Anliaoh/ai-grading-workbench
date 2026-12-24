@@ -8381,11 +8381,14 @@ ipcMain.handle('offline-rescore-plan', () => {
   // 它们的 offlineState 也会是 graded，但绝不能被普通回评队列捞走：
   // 否则普通回评会在后台翻回评记录，与老师当前尾卷的提交/换卷抢同一个网页
   // （表现为页面一直“数据获取中”，提交超时，rescoreBatchRunning 与 tailDirectLoop 同时为真）。
-  const quarantined = (s.records || []).filter(r => r && r.writebackQuarantine);
+  // 旧版 review-reread-failed 是“分数已写对，仅额外重开界面失败”的误锁。
+  // 让它进入只读复核队列，由 zhixueReviewRescore 重新盘点证实后清锁；未知锁仍完全排除。
+  const recoverableLegacyLock = r => !!(r && r.writebackQuarantine && r.writebackQuarantine.code === 'review-reread-failed');
+  const quarantined = (s.records || []).filter(r => r && r.writebackQuarantine && !recoverableLegacyLock(r));
   const graded = offlineRecs(s).filter(r => r.offlineState === OFFLINE_GRADED
     && Number.isFinite(Number(r.offlineScore))
     && !r.tailDirect && !r.tailPred && !r.tailConfirm
-    && !r.writebackQuarantine);
+    && (!r.writebackQuarantine || recoverableLegacyLock(r)));
   // 老师要求：收到结果就立即录入，不因旧失败备注等待冷却。
   // 按判完时间排序：时间兜底触发时先录等得最久的那份，别让最早判好的卷在网站挂 0 分。
   graded.sort((a, b) => (Date.parse(a.offlineAt) || 0) - (Date.parse(b.offlineAt) || 0));
@@ -14245,25 +14248,28 @@ async function zhixueReviewRescore(payload) {
     return { handled: true, ok: false, code: 'site-review-identity-unbound',
       error: '这份记录没有绑定网站阅卷行的学生身份，无法证明该改哪一份。已停止自动回写，未改动网站分数；请先在网站核对成绩和名单。' };
   }
+  const inventory = () => readZhixueReviewInventory();
   if (rec.writebackQuarantine) {
+    // 旧版把“分数已经落库、全表差异也确认只改了目标学生，仅第二次打开记录表看UI失败”
+    // 也当成未知副作用锁死。这里只做只读复核，不提交：新鲜全表能证明绑定学生分数=目标，
+    // 就解除这条误锁；任何盘点/身份/分数不符仍然保持锁定。
+    const held = rec.writebackQuarantine;
+    if (held && held.code === 'review-reread-failed') {
+      const fresh = await inventory();
+      const proof = fresh && fresh.ok ? SiteReviewIdentity.verifyBoundRow(fresh.rows, bound) : null;
+      if (proof && proof.ok && proof.rowNo > 0 && Math.abs(Number(proof.row.score) - score) < 0.001) {
+        const closed = await siteAdapterEval('reviewClose', {}, 20000);
+        if (closed && closed.ok) {
+          delete rec.writebackQuarantine;
+          saveSession(session);
+          return { handled: true, ok: true, reviewed: true, skipped: true, verifiedScore: Number(proof.row.score), row: proof.rowNo,
+            verifiedBy: 'bound-identity-full-inventory-reconcile', recoveredFrom: held.code };
+        }
+      }
+    }
     return { handled: true, ok: false, quarantined: true, code: 'writeback-quarantined',
       error: '该记录上次提交后的全表核对未通过，已锁定自动回写；请先在网站核对成绩，不能自动重试或猜分结账。', row: rec.writebackQuarantine };
   }
-  const inventory = () => readZhixueReviewInventory();
-  let postSubmitStarted = false;
-  // 提交调用一旦开始，任何无法完整证明“只改了绑定学生”的结果都必须锁定这一份。
-  // 不能降级为普通失败：重试时若目标已等于期望分，旧的“分数相同即跳过”分支
-  // 会把上一次已经改到别人的错误当成成功结案，或者把上次的副作用当作新基线。
-  const quarantine = (code, error, extra) => {
-    const entry = { at: new Date().toISOString(), code: String(code || 'post-submit-unverified'),
-      error: String(error || '').slice(0, 500), no: String((rec && rec.no) || p.no || ''),
-      generation: GradingMachine.generation(rec) };
-    rec.writebackQuarantine = entry;
-    try { saveSession(session); } catch (e) {}
-    return { handled: true, ok: false, quarantined: true, code: entry.code,
-      error: '回写提交后未能证明全表仅目标学生发生变化，已锁定本任务自动回写，不会自动重试：' + entry.error,
-      row: entry, ...(extra || {}) };
-  };
   try {
     let inv = await inventory();
     if (!inv.ok) return { handled: true, ok: false, code: inv.code || 'review-inventory-failed', error: inv.error || '无法核对阅卷记录身份，未提交' };
@@ -14283,16 +14289,38 @@ async function zhixueReviewRescore(payload) {
       if (!closed || !closed.ok) {
         return { handled: true, ok: false, error: '目标分已一致，但退出阅卷记录表失败：' + ((closed && closed.error) || '未知错误'), row };
       }
+      if (rec.writebackPending) { delete rec.writebackPending; saveSession(session); }
       return { handled: true, ok: true, reviewed: true, skipped: true, verifiedScore: Number(sel.currentScore), row, verifiedBy: 'bound-identity-stable' };
     }
-    postSubmitStarted = true;
+    // 已点过提交但上轮没等到确认：先给服务端最多30秒的静默窗口，只读核对这份学生的当前分。
+    // 若已经落库，直接按当前分结账；未落库才清除在途标记并允许再次提交。健康路径没有这段等待。
+    if (rec.writebackPending) {
+      const pendingAt = Date.parse(rec.writebackPending.at || '') || 0;
+      const remaining = Math.max(0, 30000 - (Date.now() - pendingAt));
+      if (remaining) await new Promise(r => setTimeout(r, remaining));
+      const fresh = await inventory();
+      const settled = fresh && fresh.ok ? SiteReviewIdentity.verifyBoundRow(fresh.rows, bound) : null;
+      if (!settled || !settled.ok || !(settled.rowNo > 0)) {
+        await new Promise(r => setTimeout(r, 2000));
+        return { handled: true, ok: false, code: 'review-submit-settling', error: '上次提交还在等待网站入账，暂时读不到绑定学生的记录；没有重复提交，稍后会自动再核对。', row };
+      }
+      delete rec.writebackPending;
+      saveSession(session);
+      if (Math.abs(Number(settled.row.score) - score) < 0.001) {
+        await siteAdapterEval('reviewClose', {}, 20000);
+        return { handled: true, ok: true, reviewed: true, skipped: true, verifiedScore: Number(settled.row.score), row: settled.rowNo, verifiedBy: 'bound-identity-pending-settled' };
+      }
+      row = settled.rowNo;
+    }
+    rec.writebackPending = { at: new Date().toISOString(), score, generation: GradingMachine.generation(rec) };
+    saveSession(session);
     const submitted = await submitScoreToSite({ score, review: true, identity: bound });
     if (!submitted || !submitted.ok) {
-      return quarantine('review-submit-unconfirmed', '智学网回评提交结果不确定：' + ((submitted && submitted.error) || '未知错误'), { row });
+      // 不锁任务：下一次重试会先按绑定身份读网站当前分数。已落库则直接结账，未落库才可重试提交。
+      return { handled: true, ok: false, code: 'review-submit-unconfirmed', error: '智学网回评提交没有确认成功，可再点继续重试：' + ((submitted && submitted.error) || '未知错误'), row };
     }
-    const beforeReview = inv.rows;
-    // 首次写入保留完整确认窗口；此前已失败过的重试缩短等待上限，减少后台录入卡顿。
-    // 身份绑定、稳定回读 2 秒和关闭后全量复核均保持不变。
+    // 只做一次必要确认：按绑定身份打开这条记录，提交分数，等界面稳定回读目标分。
+    // 首次保留完整窗口，已失败过的重试缩短等待。
     const isWritebackRetry = !!(rec && rec.reviewNoteAt);
     const confirmTimeoutMs = WritebackRetryPolicy.confirmTimeoutMs({ retry: isWritebackRetry });
     const confirm = await siteAdapterEval('reviewConfirm', { row, score, identity: bound, timeoutMs: confirmTimeoutMs }, 30000);
@@ -14300,43 +14328,19 @@ async function zhixueReviewRescore(payload) {
     if (!confirm) confirmProblem = { code: 'review-confirm-timeout', error: '智学网回评提交后等待回读超时' };
     else if (!confirm.ok) confirmProblem = { code: confirm.code || 'review-confirm-failed', error: confirm.error || '智学网回评回读失败' };
     else if (Math.abs(Number(confirm.score) - score) >= 0.001) confirmProblem = { code: 'review-confirm-score-mismatch', error: '智学网回评界面回读值与目标不一致', score: Number(confirm.score) };
-    // 无论界面确认是否因翻页/重排而超时，都重新盘点整个列表并核对副作用：
-    // 只允许绑定学生的分数变为目标值，其他学生分数和全表名单必须原样不变。
-    // 若目标实际已落分、仅界面确认受干扰，下面仍必须通过重新打开后的稳定回读才能结账。
     const closed = await siteAdapterEval('reviewClose', {}, 20000);
+    if (confirmProblem) {
+      return { handled: true, ok: false, code: confirmProblem.code, error: '回评提交后暂未读到稳定目标分：' + confirmProblem.error + '。未记为成功；稍后可点继续，软件会先重读网站分数，已落库就直接结账，不会重复提交。', row };
+    }
     if (!closed || !closed.ok) {
-      return quarantine(confirmProblem ? confirmProblem.code : 'review-close-failed',
-        '回评提交后无法关闭记录表做全量核验：' + ((closed && closed.error) || '未知错误') + (confirmProblem ? '；界面回读：' + confirmProblem.error : ''), { row });
+      delete rec.writebackPending;
+      saveSession(session);
+      return { handled: true, ok: true, reviewed: true, verifiedScore: Number(confirm.score), row, verifiedBy: 'bound-identity-confirm-readback', interfaceWarning: '分数已经网站稳定回读确认，仅退出记录表失败：' + ((closed && closed.error) || '未知错误') };
     }
-    inv = await inventory();
-    if (!inv.ok) {
-      return quarantine(inv.code || 'review-inventory-failed',
-        '回评后重新盘点失败：' + (inv.error || '未知错误') + (confirmProblem ? '；界面回读：' + confirmProblem.error : ''), { row });
-    }
-    const outcome = SiteReviewIdentity.verifyReviewOutcome(beforeReview, inv.rows, bound, score);
-    if (!outcome.ok) {
-      return quarantine(outcome.code, '回评后全表核对未通过：' + outcome.error + '（未记为成功，已停止本次回写' + (outcome.changed ? '；受影响其他学生 ' + outcome.changed.length + ' 条' : '') + '）', { row, ...(outcome.changed ? { changed: outcome.changed } : {}), ...(outcome.score != null ? { verifiedScore: outcome.score } : {}) });
-    }
-    target = { ok: true, rowNo: outcome.row.rowNo, row: outcome.row };
-    if (!(target.rowNo > 0)) return quarantine('review-row-location-missing', '回评后全表盘点缺少绑定学生的有效行号，无法重新打开核验', { row });
-    row = target.rowNo;
-    const reread = await siteAdapterEval('reviewSelect', { row, identity: bound, stableMs: 2100 }, 60000);
-    if (!reread || !reread.ok) {
-      return quarantine((reread && reread.code) || 'review-reread-failed', '回评提交后重新打开记录表核验失败：' + ((reread && reread.error) || '未知错误'), { row });
-    }
-    const verifiedScore = Number(reread.currentScore);
-    if (reread.scoreStable !== true || !Number.isFinite(verifiedScore) || Math.abs(verifiedScore - score) >= 0.001) {
-      return quarantine('review-reread-mismatch', '回评后重新打开记录表仍未稳定读到目标分 ' + score + '，实际 ' + (Number.isFinite(verifiedScore) ? verifiedScore : '未知') + '（未记为成功）', { row, verifiedScore });
-    }
-    const closedAgain = await siteAdapterEval('reviewClose', {}, 20000);
-    if (!closedAgain || !closedAgain.ok) {
-      return quarantine('review-close-after-reread-failed', '回评分数已稳定回读正确，但退出阅卷记录表失败，无法结束本次核对（未记为成功）：' + ((closedAgain && closedAgain.error) || '未知错误'), { row, verifiedScore });
-    }
-    return { handled: true, ok: true, reviewed: true, verifiedScore, row,
-      verifiedBy: confirmProblem ? 'bound-identity-inventory-reopen-readback' : 'bound-identity-reopen-readback',
-      ...(confirmProblem ? { interfaceWarning: confirmProblem.error } : {}) };
+    delete rec.writebackPending;
+    saveSession(session);
+    return { handled: true, ok: true, reviewed: true, verifiedScore: Number(confirm.score), row, verifiedBy: 'bound-identity-confirm-readback' };
   } catch (err) {
-    if (postSubmitStarted) return quarantine('review-post-submit-exception', '回评提交后的核对过程异常：' + ((err && err.message) || String(err)), {});
     return { handled: true, ok: false, error: (err && err.message) || String(err) };
   }
 }

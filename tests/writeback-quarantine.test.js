@@ -10,26 +10,51 @@ const app = fs.readFileSync(path.join(root, 'src', 'app.js'), 'utf8');
 const adapter = fs.readFileSync(path.join(root, 'src', 'site-adapters', 'zhixue.js'), 'utf8');
 
 test('quarantined graded records are excluded from plan and reported in view', () => {
-  assert.match(main, /!r\.writebackQuarantine\)/);
+  assert.match(main, /writebackQuarantine\.code === 'review-reread-failed'/);
+  assert.match(main, /\(!r\.writebackQuarantine \|\| recoverableLegacyLock\(r\)\)/);
+  assert.match(main, /r\.writebackQuarantine && !recoverableLegacyLock\(r\)/);
   assert.match(main, /quarantineCount: quarantined\.length/);
   assert.match(main, /writebackQuarantine: \(s\.records \|\| \[\]\)\.filter\(r => r && r\.writebackQuarantine\)/);
 });
 
-test('post-submit unknown outcomes persist quarantine and cannot be retried as graded', () => {
+test('only a proven legacy re-read false lock self-heals; unknown quarantine stays blocked', () => {
   const guard = main.indexOf("code: 'writeback-quarantined'");
   const skip = main.indexOf('sel.currentScore != null && Math.abs');
   assert.ok(guard > 0 && skip > guard, '入口隔离必须早于旧的同分跳过分支');
-  assert.match(main, /rec\.writebackQuarantine = entry;[\s\S]{0,160}saveSession\(session\)/);
-  const start = main.indexOf('postSubmitStarted = true');
-  const submit = main.indexOf('const submitted = await submitScoreToSite({ score, review: true, identity: bound })');
-  assert.ok(start > 0 && submit > start, '提交调用开始前即进入不可自动重试阶段');
-  for (const code of ['review-submit-unconfirmed', 'review-close-failed', 'review-inventory-failed',
-    'review-row-location-missing', 'review-reread-failed', 'review-reread-mismatch',
-    'review-close-after-reread-failed', 'review-post-submit-exception']) {
-    assert.match(main, new RegExp(code.replaceAll('-', '\\-')), code + ' 必须走隔离处理');
-  }
-  assert.match(main, /const outcome = SiteReviewIdentity\.verifyReviewOutcome[\s\S]{0,620}return quarantine\(outcome\.code/);
-  assert.match(main, /if \(postSubmitStarted\) return quarantine\('review-post-submit-exception'/);
+  assert.match(main, /held && held\.code === 'review-reread-failed'/);
+  assert.match(main, /const proof = fresh && fresh\.ok \? SiteReviewIdentity\.verifyBoundRow\(fresh\.rows, bound\) : null;/);
+  assert.match(main, /proof && proof\.ok && proof\.rowNo > 0 && Math\.abs\(Number\(proof\.row\.score\) - score\) < 0\.001/);
+  assert.match(main, /delete rec\.writebackQuarantine;[\s\S]{0,160}saveSession\(session\)/);
+  assert.match(main, /verifiedBy: 'bound-identity-full-inventory-reconcile'/);
+  const start = main.indexOf("if (rec.writebackQuarantine) {");
+  const end = main.indexOf('try {', start);
+  assert.ok(start > 0, '入口隔离仍在');
+  assert.ok(end > start);
+  const legacyBlock = main.slice(start, end);
+  assert.doesNotMatch(legacyBlock, /submitScoreToSite|reviewSelect|-reviewConfirm/, '清锁只能基于新鲜只读盘点和关闭面板，不能提交或重改');
+});
+
+test('rescore submits once, confirms by bound identity, and ordinary failures stay retryable', () => {
+  const start = main.indexOf('async function zhixueReviewRescore(');
+  const end = main.indexOf('// 智学网「无主旧记录', start);
+  assert.ok(start > 0 && end > start);
+  const fn = main.slice(start, end);
+  const bind = fn.indexOf('SiteReviewIdentity.verifyBoundRow(inv.rows, bound)');
+  const submit = fn.indexOf('const submitted = await submitScoreToSite({ score, review: true, identity: bound })');
+  const confirm = fn.indexOf("const confirm = await siteAdapterEval('reviewConfirm', { row, score, identity: bound, timeoutMs: confirmTimeoutMs }");
+  const success = fn.indexOf("verifiedBy: 'bound-identity-confirm-readback'");
+  assert.ok(bind > 0 && submit > bind && confirm > submit && success > confirm, '顺序：绑定身份→提交→一次稳定回读→成功');
+  assert.doesNotMatch(fn, /rec\.writebackQuarantine\s*=/, '普通一次回读失败不能再把整任务锁死');
+  assert.doesNotMatch(fn, /return quarantine\(|verifyReviewOutcome|stableMs:\s*2100|closedAgain/, '不再做第二次打开与全表重盘');
+  assert.match(fn, /if \(!submitted \|\| !submitted\.ok\) \{[\s\S]{0,420}ok: false, code: 'review-submit-unconfirmed'/);
+  assert.match(fn, /if \(confirmProblem\) \{[\s\S]{0,420}ok: false, code: confirmProblem\.code/);
+  const same = fn.indexOf('if (sel.currentScore != null && Math.abs(Number(sel.currentScore) - score) < 0.001)');
+  const skipped = fn.indexOf('skipped: true', same);
+  assert.ok(same > 0 && skipped > same && skipped - same < 1100, '同分只跳过一次打开，不做二次核对');
+  assert.match(fn, /if \(rec\.writebackPending\) \{[\s\S]{0,700}verifyBoundRow\(fresh\.rows, bound\)/);
+  assert.match(fn, /verifiedBy: 'bound-identity-pending-settled'/);
+  assert.match(fn, /rec\.writebackPending = \{ at: new Date\(\)\.toISOString\(\), score, generation: GradingMachine\.generation\(rec\) \};[\s\S]{0,100}saveSession\(session\)/);
+  assert.match(fn, /delete rec\.writebackPending;[\s\S]{0,120}saveSession\(session\);\s*return \{ handled: true, ok: true, reviewed: true, verifiedScore: Number\(confirm\.score\)/);
 });
 
 test('renderer quarantines timeout and main quarantined result without ordinary failNote', () => {
@@ -45,12 +70,13 @@ test('renderer quarantines timeout and main quarantined result without ordinary 
   assert.match(app, /const quarantineInLoop = writebackQuarantineOf\(currentView\)/);
   assert.match(app, /!writebackQuarantineOf\(currentView\)/);
   assert.match(app, /b\.textContent = `自动回写已锁定/);
+  assert.match(app, /const active = c && Array\.isArray\(c\.writebackQuarantine\)[\s\S]{0,180}filter\(q => !\(q && q\.code === 'review-reread-failed'\)\)/);
+  assert.ok(app.indexOf("function writebackQuarantineOf(v)") < app.indexOf("const held = writebackQuarantineOf(currentView)"));
 });
 
-test('final reread requires explicit stable window independent of commit confirmation', () => {
-  assert.match(main, /stableMs: 2100/);
-  assert.match(adapter, /const requestedStableMs = Number\(arg && arg\.stableMs\)/);
-  assert.match(adapter, /Math\.ceil\(stableTargetMs \/ 70\)/);
-  assert.match(adapter, /const readyForFinal = valueMatches && identityMatches && !reviewLoading\(\)/);
-  assert.ok(adapter.indexOf('requestedStableMs') < adapter.indexOf('scoreReadyStreak++'));
+test('stable readback remains identity-bound while waiting for the submitted score', () => {
+  assert.match(adapter, /const holdMs = 2000;/);
+  assert.match(adapter, /const identityHere = reviewPageHasIdentity\(wantIdentity\)/);
+  assert.match(adapter, /if \(!loading && got != null && Math\.abs\(got - want\) < 0\.001\)[\s\S]{0,180}matchedAt/);
+  assert.match(adapter, /if \(Date\.now\(\) - matchedAt >= holdMs\) return \{ ok: true, row: liveRowNo/);
 });

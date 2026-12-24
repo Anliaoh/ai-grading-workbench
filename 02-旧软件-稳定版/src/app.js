@@ -428,7 +428,12 @@ function ledgerIssueOf(v) {
 
 function writebackQuarantineOf(v) {
   const c = canonicalView(v);
-  return c && Array.isArray(c.writebackQuarantine) && c.writebackQuarantine.length ? c.writebackQuarantine : null;
+  // 旧版二次重开界面失败形成的误锁可由主进程只读复核后清除：
+  // 让它进入正常回写队列去触发复核；复核不通过会重新返回 quarantined，由下面原有逻辑立刻停下。
+  // 其他隔离原因仍在这里先挡住，未知冲突绝不自动重试。
+  const active = c && Array.isArray(c.writebackQuarantine)
+    ? c.writebackQuarantine.filter(q => !(q && q.code === 'review-reread-failed')) : [];
+  return active.length ? active : null;
 }
 
 function renderLedgerBanner(v) {
