@@ -6958,12 +6958,8 @@ function renderPendingReviews(force) {
   const body = $('reviewPendingBody');
   const panel = $('reviewPanel');
   if (!body || !panel) return;
-  const rows = ((currentSession && currentSession.records) || []).filter(r => {
-    const isHard = !(r.tailPred || r.tailConfirm) && (!!r.hard || r.offlineState === 'undecided' || !!r.offlineDoubt
-      || r.recheckState === 'undecided');
-    return isHard && (r.pendingReview || r.recheckState === 'undecided'
-      || (r.score == null && r.offlineState === 'undecided'));
-  });
+  const rows = ((currentSession && currentSession.records) || []).filter(r =>
+    window.TeacherReviewQueue.needsTeacher(r));
   // 指纹不含 teacherComment / 教师分输入：老师正在填的字不能成为「数据变了」的触发条件
   const sig = String((currentSession && currentSession.id) || '') + '#'
     + rows.map(r => [r.no, r.aiScore, r.hardOpinion, r.hardOpinionPossibleScore, r.feedbackComment,
@@ -7053,15 +7049,9 @@ function renderPendingReviewsInner() {
   const panel = $('reviewPanel');
   const body = $('reviewPendingBody');
   if (!panel || !body) return;
-  const rows = ((currentSession && currentSession.records) || []).filter(r => {
-    // 这里是「AI 判不了、等老师定分」的难卷，不是尾卷确认/已交卷的回收站。
-    // 尾卷带 tailConfirm，只是等老师看原卷后点确认；AI 能判、也有分，不该混进来。
-    const isHard = !(r.tailPred || r.tailConfirm) && (!!r.hard || r.offlineState === 'undecided' || !!r.offlineDoubt
-      || r.recheckState === 'undecided');
-    const needTeacher = r.pendingReview || r.recheckState === 'undecided'
-      || (r.score == null && r.offlineState === 'undecided');
-    return isHard && needTeacher;
-  });
+  // 只收真正还未定分的难卷。已结账的历史记录可能残留 recheckState/hard，不能再次展示成可提交回评。
+  const rows = ((currentSession && currentSession.records) || []).filter(r =>
+    window.TeacherReviewQueue.needsTeacher(r));
   panel.hidden = rows.length === 0;
   if (!rows.length) {
     body.innerHTML = '<tr><td colspan="5" class="empty">暂无难卷</td></tr>';
@@ -7118,13 +7108,7 @@ function hardTodoOf(v) {
   // 以前先读快照字段、读不到再退回 hard 总数，两条来源不一致时数字就来回跳
   // （2026-12-03 09:13 老师截图：难卷 4 一直闪）。
   const recs = (currentSession && currentSession.records) || [];
-  if (recs.length) {
-    // F341：静态模式难卷=子代理判不出来的（hard-review/undecided，无教师分），不靠 r.hard 标记
-    // （静态子代理写 decidable=false 不设 r.hard→旧口径数不到、界面显示0、实际17份待判）。
-    return recs.filter(r => r && r.recheckState !== 'teacher'
-      && (r.offlineState === 'hard-review' || r.offlineState === 'undecided'
-        || (r.hard && (r.recheckState === 'undecided' || r.score == null)))).length;
-  }
+  if (recs.length) return recs.filter(r => window.TeacherReviewQueue.needsTeacher(r)).length;
   return Number(o.hardTodo != null ? o.hardTodo : (o.hard || 0)) || 0;
 }
 
