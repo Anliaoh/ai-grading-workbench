@@ -19,6 +19,10 @@ const GradeScoreContract = require('./src/grade-score-contract.js');
 const GradingRecheckPointRepair = require('./src/recheck-point-repair.js');
 const RecordsPackage = require('./src/records/package.js');
 const SiteAdapters = require('./src/site-adapters/index.js');
+const SiteOperationQueue = require('./src/site-operation-queue.js');
+
+// 回写、老师回评、尾卷直判共用同一个主进程队列；不能只依赖渲染层 TailLease。
+const siteOperationQueue = SiteOperationQueue.createQueue();
 
 let mainWindow = null;
 let gradingWin = null;
@@ -11330,7 +11334,7 @@ async function waitTailSubmitAccepted(rec, beforeStatus, timeoutMs) {
   };
 }
 
-ipcMain.handle('tail-direct-fetch', async () => {
+ipcMain.handle('tail-direct-fetch', async () => withSiteOperationLock('tail-direct-fetch', async () => {
   const s = currentSession();
   tailDiag('enter', { hasSession: !!s, archived: !!(s && s.archived), hasWin: !!gradingWin && !gradingWin.isDestroyed() });
   if (!s || s.archived) return { ok: false, error: '没有进行中的会话' };
@@ -11396,10 +11400,10 @@ ipcMain.handle('tail-direct-fetch', async () => {
     saveSession(s);
     return { ok: true, no, image: r.dataURL, reused: false, record: rec };
   } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
-});
+}));
 
 // 老师填完分：写回记录 + 提交网站 + 清标记。提交失败就不改本地分，避免两边不一致。
-ipcMain.handle('tail-direct-submit', async (e, p) => {
+ipcMain.handle('tail-direct-submit', async (e, p) => withSiteOperationLock('tail-direct-submit', async () => {
   const s = currentSession();
   if (!s || s.archived) return { ok: false, error: '没有进行中的会话' };
   const no = String((p && p.no) || '');
@@ -11486,7 +11490,7 @@ ipcMain.handle('tail-direct-submit', async (e, p) => {
   } catch (e) {}
   saveSession(s);
   return { ok: true, record: rec, view: buildView(s), identityWarning: directIdentityError ? ('网站已收下老师的分数，但未能绑定网站行身份：' + directIdentityError + '；这份已结案，不会自动回写，请核对网站记录。') : '', aiFollowUp: { annotateQueued, classifyWoken } };
-});
+}));
 
 ipcMain.handle('session-draw', () => {
   const s = currentSession();
@@ -14511,11 +14515,17 @@ async function zhixueReviewRescore(payload) {
 }
 // 智学网「无主旧记录—老师核对」通道。它与本地 AI 记录的自动回写是两本账：
 // 不根据分数/行号/考生编号认领旧 AI 记录，只处理网站中确实没有本机归属的行。
-let siteManualReviewTail = Promise.resolve();
-function withSiteManualReviewLock(fn) {
-  const run = siteManualReviewTail.then(fn, fn);
-  siteManualReviewTail = run.catch(() => {});
-  return run;
+// 同一个受控网站窗口在同一时刻只能运行一个站点事务。以前只有人工核对通道
+// 串行，尾卷直判（tail-direct-submit）不在队列里：自动回写已经发出 IPC 后，
+// 老师点尾卷提交仍可能插进同一个页面，两边等 DOM、提交、换卷互相踩。
+// 现在所有会盘点/操作/写入网站的主进程入口统一排这一个 FIFO；任务内部继续
+// 调用直接函数（submitScoreToSite/readZhixueReviewInventory），不要嵌套 run。
+function withSiteOperationLock(owner, fn) {
+  if (typeof owner === 'function' && fn === undefined) {
+    fn = owner;
+    owner = 'site-operation';
+  }
+  return siteOperationQueue.run(owner, fn);
 }
 
 function zhixueManualGuard() {
@@ -14736,18 +14746,18 @@ async function zhixueManualReviewGrade(payload) {
   }
 }
 
-ipcMain.handle('site-zhixue-review', async (e, payload) => withSiteManualReviewLock(async () => {
+ipcMain.handle('site-zhixue-review', async (e, payload) => withSiteOperationLock('zhixue-review', async () => {
   const session = currentSession();
   const result = await zhixueReviewRescore(payload);
   return recordZhixueRescoreOutcome(session, payload, result);
 }));
-ipcMain.handle('site-review-evidence', async (e, payload) => withSiteManualReviewLock(() => zhixueManualReviewEvidence(payload)));
-ipcMain.handle('site-review-manual-grade', async (e, payload) => withSiteManualReviewLock(() => zhixueManualReviewGrade(payload)));
-ipcMain.handle('site-review-inventory', async () => {
+ipcMain.handle('site-review-evidence', async (e, payload) => withSiteOperationLock('review-evidence', () => zhixueManualReviewEvidence(payload)));
+ipcMain.handle('site-review-manual-grade', async (e, payload) => withSiteOperationLock('review-manual-grade', () => zhixueManualReviewGrade(payload)));
+ipcMain.handle('site-review-inventory', async () => withSiteOperationLock('review-inventory', async () => {
   const inv = await readZhixueReviewInventory();
   if (!inv.ok) return inv;
   return { ok: true, totalCount: inv.totalCount, rows: inv.rows.map(r => ({ id: r.id, userCode: r.userCode, totalScore: r.score, rowNo: r.rowNo })) };
-});
+}));
 // 正常交卷前后由渲染层做差异，只把唯一新增的网站行绑定给该本地记录。
 // 已绑定后禁止改为另一个学生；之后的回写、重试和重启都以这里的 id + userCode 为准。
 ipcMain.handle('session-bind-site-review-row', (e, p) => {
@@ -14884,7 +14894,7 @@ ipcMain.handle('session-collect-count', (e, p) => {
   }
   return { ok: false, error: '未知的已阅量过卷操作' };
 });
-ipcMain.handle('site-submit-score', async (e, payload) => withSiteManualReviewLock(() => submitScoreToSite(payload)));
+ipcMain.handle('site-submit-score', async (e, payload) => withSiteOperationLock('submit-score', () => submitScoreToSite(payload)));
 
 ipcMain.handle('site-wait-next', async (e, oldNo, timeout) => {
   if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
