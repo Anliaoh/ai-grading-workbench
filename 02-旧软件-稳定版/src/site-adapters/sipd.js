@@ -46,17 +46,28 @@
       const t = allText();
       const sm = t.match(/密号\s*[:：]?\s*([0-9A-Za-z_-]+)/);
       const secret = sm ? sm[1] : '';
-      const fm = t.match(/满分\s*[:：]?\s*(\d+(?:\.\d+)?)/);
+      // 阅卷页正文含快捷按钮「满分 0 分」，不能把第一个「满分」后的 0 当成题目满分。
+      // 给分输入对应的上限是 font.text-error 里的数字（真实页为 <= 6），题面分值其次兜底。
+      let fullScore = null;
+      const maxEl = q('font.text-error span') || q('font.text-error');
+      const mm = maxEl && clean(maxEl.textContent).match(/(\d+(?:\.\d+)?)/);
+      if (mm && Number(mm[1]) > 0) fullScore = Number(mm[1]);
+      if (fullScore == null) {
+        for (const hit of t.matchAll(/满分\s*[:：]?\s*(\d+(?:\.\d+)?)/g)) {
+          if (Number(hit[1]) > 0) { fullScore = Number(hit[1]); break; }
+        }
+      }
       const h = questionTitle();
       return { box, img, src: img ? String(img.src || src) : '', stu, loaded, secret,
-        fullScore: fm ? Number(fm[1]) : null, title: h ? (/^\d+/.test(h) ? '第' + h : h) : '',
+        fullScore, title: h ? (/^\d+/.test(h) ? '第' + h : h) : '',
         questionNo: questionDigits(h) || questionDigits(t.match(/第\s*(\d+)\s*题/)?.[1] || ''),
         pageTitle: document.title || '', pathname: path(), url: String(location.href || '') };
     };
     const identity = p => p.secret || p.stu || p.src || '';
     const editor = () => !!(q('.panel-item-input .ipt_score') || q('#submitMark'));
     const isView = () => path().toLowerCase().indexOf('/view/') >= 0;
-    const isMark = () => path().toLowerCase().indexOf('/mark/') >= 0;
+    // 真实入口既可能是 /mark/v6/view/...，也可能是无尾斜杠的 /mark 任务列表。
+    const isMark = () => /^\/mark(?:\/|$)/i.test(path());
     const errorText = t => {
       const m = t.match(/数据类型\s*tinyint\s*的算术溢出错误[\s\S]{0,40}?值\s*=\s*(\d+)/i) || t.match(/算术溢出错误[\s\S]{0,30}?值\s*=\s*(\d+)/i);
       return m ? 'tinyint算术溢出(值=' + m[1] + ')' : '';
@@ -74,17 +85,26 @@
     const readCounts = t => {
       const onList = !isView() && isMark();
       let total = 0, read = 0;
+      let planned = 0;
       const row = onList ? t.match(/(\d+)\s+(\d+)\s*[（(]分发(?:中|结束)[）)]\s*(\d+)/) : null;
-      if (row) { total = Number(row[2]); read = Number(row[3]); }
+      if (row) { planned = Number(row[1]); total = Number(row[2]); read = Number(row[3]); }
+      // 阅卷页只显示“计划量: 990”，不显示分发量；通用已阅量收据需要 0<总数 的边界，
+      // 这里保留计划量作为额度上界，不把它改名叫分发量或任务份数。实际任务份数仍取任务表/配置。
+      if (!planned) {
+        const pm = t.match(/计划量\s*[:：]?\s*(\d+)/);
+        if (pm) planned = Number(pm[1]);
+      }
+      if (!total && isView()) total = planned;
       if (!total) {
         const m = t.match(/分发阅卷量\s*[:：]?\s*(\d+)/);
         if (m) total = Number(m[1]);
       }
       if (!row) {
+        // 真实上进阅卷页显示为「已阅 : 0」，冒号前可能有空白；别的页面写作「已阅量：N」。
         const m = t.match(/已阅\s*量?\s*[:：]\s*(\d+)/);
         if (m) read = Number(m[1]);
       }
-      return { totalPapers: total, readCount: read };
+      return { totalPapers: total, planned, readCount: read };
     };
     const readInfo = () => {
       const t = allText();
@@ -95,7 +115,7 @@
       if (sm) subjectText = sm[1];
       if (!subjectText) { const m = t.match(/学科\s*[:：]\s*([\u4e00-\u9fa5]{2,8})/); if (m) subjectText = m[1]; }
       const tm = t.match(/欢迎您[，,]\s*([\u4e00-\u9fa5]{2,8})\s*老师/);
-      return { t, totalPapers: c.totalPapers, readCount: c.readCount, avgScore: am ? Number(am[1]) : 0, subjectText, teacherText: tm ? tm[1] : '' };
+      return { t, totalPapers: c.totalPapers, planned: c.planned, readCount: c.readCount, avgScore: am ? Number(am[1]) : 0, subjectText, teacherText: tm ? tm[1] : '' };
     };
     const items = () => {
       const out = [];
@@ -148,16 +168,44 @@
       const own = el.ownerDocument && el.ownerDocument.defaultView || window;
       for (const ev of ['input', 'change', 'blur']) { try { el.dispatchEvent(new own.Event(ev, { bubbles: true })); } catch (e) {} }
     };
-    const closeZeroModal = async () => {
-      for (let i = 0; i < 12; i++) {
-        const btn = q('#btn_0_ok');
-        const open = q('#zeroCheckModal');
-        if (btn && open && (open.classList.contains('in') || getComputedStyle(open).display !== 'none' || vis(btn))) {
-          try { btn.click(); } catch (e) {}
-          await sleep(100);
-        } else if (i > 2) break;
-        await sleep(100);
+    // 真站的 #btn_0_ok 每点一次都会直接调用 Mark.setMark 提交，没有防重复回执。
+    // 零分提交前优先取消勾选 0分确认；只有取消未生效、确认框真的出现时才点一次。
+    const clearZeroCheck = async () => {
+      const chk = q('#lbl0OK') || q('input.zeroCheck');
+      if (!chk) return false;
+      try { if (chk.checked || chk.getAttribute('checked') != null) chk.click(); } catch (e) {}
+      const deadline = Date.now() + 500;
+      while (Date.now() < deadline) {
+        try { if (!chk.checked) return true; } catch (e) { return true; }
+        await sleep(40);
       }
+      return false;
+    };
+    const closeZeroModalOnce = async () => {
+      let clicked = false;
+      const deadline = Date.now() + 3500;
+      while (Date.now() < deadline) {
+        const btn = q('#btn_0_ok');
+        const modal = q('#zeroCheckModal');
+        const shown = !!(modal && (modal.classList.contains('in') || getComputedStyle(modal).display !== 'none') && vis(btn));
+        if (!shown) return { closed: true, clicked };
+        if (!clicked && btn && vis(btn)) { clicked = true; try { btn.click(); } catch (e) {} }
+        await sleep(120);
+      }
+      const modal = q('#zeroCheckModal');
+      return { closed: !(modal && modal.classList.contains('in')), clicked };
+    };
+    const dismissTips = async () => {
+      const modal = q('#tipsModal');
+      if (!modal) return true;
+      const shown = () => modal.classList.contains('in') || (getComputedStyle(modal).display !== 'none' && vis(modal));
+      if (!shown()) return true;
+      // 用头部 × 关闭；不点「不再提示」，避免擅自修改老师在该网站上的持久偏好。
+      const close = modal.querySelector('button.close[data-dismiss="modal"], [data-dismiss="modal"]');
+      if (close) { try { close.click(); } catch (e) {} }
+      const deadline = Date.now() + 3500;
+      while (Date.now() < deadline) { if (!shown()) return true; await sleep(120); }
+      return !shown();
     };
     if (op === 'status') {
       const s = state(), info = readInfo();
@@ -167,7 +215,7 @@
         ready: s.hasPaper || s.hasEditor, adapter: 'sipd', questions: items(), currentQuestionNo: qno,
         examTitle: '', pathname: path(), url: String(location.href || ''), title: document.title || '',
         questionTitle: questionTitle(), maxScoreText: q('font.text-error span') ? txt(q('font.text-error span')) : '',
-        totalPapers: info.totalPapers, readCount: info.readCount, avgScore: info.avgScore,
+        totalPapers: info.totalPapers, planned: info.planned, readCount: info.readCount, avgScore: info.avgScore,
         subjectText: info.subjectText, teacherText: info.teacherText,
         dataKeys: qa('.panel-item-input').map(el => clean(el.getAttribute('data-key'))).filter(Boolean).slice(0, 10),
         bodyText: s.t.slice(0, 2000) };
@@ -197,7 +245,10 @@
         const no = nm ? nm[1].replace(/\s/g, '') : '';
         if (!no || seen.has(no)) return;
         seen.add(no);
-        out.push({ no, fullScore: fm ? Number(fm[1]) : null, total: dm ? Number(dm[1]) : 0,
+        // 表格四列是「计划阅卷量 / 分发阅卷量 / 已阅量」。total 沿用阅卷任务数含义＝分发量，
+        // 计划量另存，不能把分配计划 990 当成本次实际要批的 909 份。
+        out.push({ no, fullScore: fm ? Number(fm[1]) : null, total: dm ? Number(dm[2]) : 0,
+          planned: dm ? Number(dm[1]) : 0,
           distributed: dm ? Number(dm[2]) : 0, readCount: dm ? Number(dm[3]) : 0, rowIdx: idx });
       });
       const info = readInfo();
@@ -213,7 +264,11 @@
         { ok: false, code: 'question-mismatch', error: '上进网当前第' + cur + '题，任务要求第' + questionDigits(want) + '题；未操作' };
     }
     if (op === 'clickTask') {
-      if (state().hasPaper || (editor() && isView())) return { ok: true, alreadyMarking: true, questionNo: state().p.questionNo };
+      if (state().hasPaper || (editor() && isView())) {
+        const tipsDismissed = await dismissTips();
+        if (!tipsDismissed) return { ok: false, code: 'tips-modal-open', error: '已在阅卷页，但「阅卷小提示」未能关闭；未提交分数' };
+        return { ok: true, alreadyMarking: true, questionNo: state().p.questionNo };
+      }
       const target = questionDigits(d && typeof d === 'object' ? (d.targetNo || d.no || '') : (arg || ''));
       const candidates = qa('a,button,input[type=button],span,div').filter(n => vis(n) && clean(n.innerText || n.value || '') === '开始阅卷');
       let btn = null;
@@ -232,6 +287,9 @@
       try { dispatchClick(btn); } catch (e) { return { ok: false, error: '点击开始阅卷失败：' + (e && e.message) }; }
       const entered = await waitFor(() => state().hasPaper || (editor() && isView()), 20000);
       if (!entered) return { ok: false, error: '点击开始阅卷后未进入阅卷页' };
+      await sleep(250);
+      const tipsDismissed = await dismissTips();
+      if (!tipsDismissed) return { ok: false, code: 'tips-modal-open', error: '已进入阅卷页，但「阅卷小提示」未能关闭；未提交分数' };
       const got = questionDigits(state().p.questionNo || questionTitle());
       if (target && got && got !== target) return { ok: false, code: 'question-mismatch', error: '进入后是第' + got + '题，不是任务第' + target + '题；已停止，未操作' };
       return { ok: true, clicked: true, questionNo: got };
@@ -262,40 +320,75 @@
       if (wantQ && curQ && wantQ !== String(curQ)) return { ok: false, code: 'question-mismatch', error: '上进网当前第' + curQ + '题，任务要求第' + wantQ + '题；未提交', effect: 'none' };
       const el = input();
       if (!el) return { ok: false, error: '未找到上进网得分输入框', effect: 'none' };
-      const v = d && typeof d === 'object' ? d.score : arg;
+      const rawScore = d && typeof d === 'object' ? d.score : arg;
       const review = !!(d && typeof d === 'object' && d.review === true);
+      if (rawScore !== null && rawScore !== undefined && rawScore !== '' && !Number.isFinite(Number(rawScore))) {
+        return { ok: false, error: '上进网分数不是有效数字，未提交', effect: 'none' };
+      }
+      // 旧调用链以空值表示 0 分；真站的回评 submitRecords 对 parseFloat('')=NaN 会静默不提交。
+      const v = (rawScore === null || rawScore === undefined || rawScore === '') ? 0 : Number(rawScore);
+      const max = Number(state().p.fullScore);
+      if (v < 0 || (Number.isFinite(max) && max > 0 && v > max)) {
+        return { ok: false, error: '上进网分数超出允许范围，未提交', effect: 'none' };
+      }
       const before = identity(state().p);
-      setValue(el, v);
+      const beforePaper = state().p;
+      setValue(el, String(v));
       await sleep(40);
       const btn = q('#submitMark') || qa('button,input[type=button],a').find(b => clean(b.innerText || b.value || '') === '提交分数' && vis(b));
       if (!btn || btn.disabled) return { ok: false, error: '未找到可用的上进网提交分数按钮', effect: 'none' };
-      if (!review && Number(v) === 0) {
-        const chk = q('#lbl0OK') || q('input.zeroCheck');
-        if (chk && chk.checked) { try { chk.click(); } catch (e) {} }
-      }
+      let zeroCheckCleared = false;
+      if (!review && v === 0) zeroCheckCleared = await clearZeroCheck();
       try { btn.click(); } catch (e) { return { ok: false, error: '点击提交分数失败：' + (e && e.message), effect: 'none' }; }
-      if (!review) await closeZeroModal();
-      await sleep(120);
-      return { ok: true, done: !review, review, beforeNo: before, questionNo: state().p.questionNo,
+      let zeroConfirm = null;
+      if (!review) {
+        await sleep(160);
+        zeroConfirm = await closeZeroModalOnce();
+        if (!zeroConfirm.closed) return { ok: false, effect: 'unknown', retryable: false, error: '上进网零分确认框未关闭，无法确认是否已提交，请人工核对，不自动重复提交', beforeNo: before };
+      }
+      await sleep(review ? 500 : 220);
+      const after = state().p;
+      return { ok: true, done: !review, review, accepted: review ? null : 'submitted', beforeNo: before,
+        afterNo: identity(after), paperChanged: !!(before && identity(after) && before !== identity(after)),
+        zeroCheckCleared, zeroConfirmed: !!(zeroConfirm && zeroConfirm.clicked), questionNo: after.questionNo,
         message: qa('.alert,.toast,.layui-layer-content,.el-message').map(txt).filter(Boolean).slice(0, 3).join(' | ') };
     }
     if (op === 'waitNext') {
       const old = String(d.oldNo || arg || '').trim();
       const limit = Number(d.timeout) > 0 ? Number(d.timeout) : 15000;
       const t0 = Date.now();
+      // 不能直接拿 rec.no 与当前页面 identity 比：旧记录编号可能是 data-stu/哈希，而当前页优先密号。
+      // 用进入等待时的真实页面快照作基线；仅在图片真正 loaded 后比较稳定身份变化。
+      const startState = state();
+      const start = { loaded: startState.hasPaper, stu: String(startState.p.stu || ''), secret: String(startState.p.secret || ''), src: String(startState.p.src || '') };
+      const oldMatchesStart = !!old && (old === start.stu || old === start.secret || old === start.src);
+      let listedSince = 0, doneSince = 0;
       while (Date.now() - t0 < limit) {
         const s = state(), now = identity(s.p);
-        if (s.hasPaper && now && now !== old) return { ok: true, no: now, secret: s.p.secret, questionNo: s.p.questionNo };
-        if (!s.hasPaper && s.allDone) return { ok: true, allDone: true, no: '', page: 'all-done' };
-        if (s.taskList) return { ok: true, allDone: false, no: '', page: 'task-list' };
+        if (s.hasPaper) {
+          listedSince = 0; doneSince = 0;
+          const p = s.p;
+          const stuChanged = !!(start.stu && p.stu && start.stu !== p.stu);
+          const noStu = !start.stu || !p.stu;
+          const secretChanged = !!(start.secret && p.secret && start.secret !== p.secret);
+          const srcChanged = !!(start.src && p.src && start.src !== p.src);
+          const firstLoad = !start.loaded;
+          if (stuChanged || firstLoad || (noStu && (secretChanged || srcChanged)) || (!oldMatchesStart && start.loaded && (secretChanged || srcChanged))) {
+            return { ok: true, no: now, stu: p.stu, secret: p.secret, src: p.src, questionNo: p.questionNo, changedBy: stuChanged ? 'paper-id' : firstLoad ? 'first-loaded-paper' : secretChanged ? 'secret' : 'src' };
+          }
+        } else {
+          // 提交后短暂卸载/刷新也可能出现 task-list：必须连续观察稳定期，避免把过渡态当已完成。
+          if (s.allDone) { doneSince = doneSince || Date.now(); if (Date.now() - doneSince >= 450) return { ok: true, allDone: true, no: '', page: 'all-done', stabilizedMs: Date.now() - doneSince }; } else doneSince = 0;
+          if (s.taskList) { listedSince = listedSince || Date.now(); if (Date.now() - listedSince >= 900) return { ok: true, allDone: false, no: '', page: 'task-list', stabilizedMs: Date.now() - listedSince }; } else listedSince = 0;
+        }
         await sleep(150);
       }
-      return { ok: false, error: '等待上进网换卷超时', current: identity(state().p) };
+      return { ok: false, error: '等待上进网换卷超时', current: identity(state().p), startedFrom: start };
     }
     if (op === 'goTaskList') {
       if (state().taskList) return { ok: true, already: true };
-      const btn = qa('a,button,span,div').find(el => vis(el) && clean(el.innerText) === '返回任务列表');
-      if (!btn) return { ok: false, error: '上进网当前未找到「返回任务列表」' };
+      const btn = qa('a,button,span,div').find(el => vis(el) && /^(返回任务列表|返回列表)$/.test(clean(el.innerText)));
+      if (!btn) return { ok: false, error: '上进网当前未找到「返回列表」' };
       try { dispatchClick(btn); } catch (e) {}
       const ok = await waitFor(() => state().taskList, 10000);
       return ok ? { ok: true } : { ok: false, error: '点击返回任务列表后未到任务列表' };
@@ -303,7 +396,8 @@
     if (op === 'gotoPaper') return { ok: false, error: '上进网按卷号跳转暂未适配' };
     // ---- 回评：只复刻旧模板已有依据的页面原语，不把“点击过”当成写入成功 ----
     const reviewTable = () => q('#reviewTab');
-    const reviewRows = () => qa('#reviewTab tbody tr').filter(tr => tr.cells && tr.cells.length > 0);
+    const reviewRows = () => qa('#reviewTab tbody tr').filter(tr => tr.cells && tr.cells.length >= 3
+      && !tr.querySelector('td.dataTables_empty') && !/表中数据为空|没有匹配结果/.test(clean(tr.innerText)));
     const rowSecret = tr => {
       const id = String(tr && tr.id || '');
       return id.indexOf('row_') === 0 ? id.slice(4) : clean(tr && tr.getAttribute ? tr.getAttribute('data-no') : '');
@@ -321,8 +415,9 @@
       const m = String(s == null ? '' : s).replace(/\s+/g, '').match(/-?\d+(?:\.\d+)?/);
       return m ? Number(m[0]) : NaN;
     };
+    const reviewPanelOpen = () => { const p = q('#reviewPanel'); return !!(p && vis(p)); };
     const openReview = async () => {
-      if (reviewRows().length) return true;
+      if (reviewPanelOpen() || reviewRows().length) return true;
       const cands = qa('a,button,input[type=button],span,div,li').filter(el => vis(el) && /回\s*评/.test(txt(el)) && clean(txt(el)).length <= 12);
       cands.sort((a, b) => {
         const sa = /showReview/.test(String(a.getAttribute('onclick') || '')) ? 0 : 1;
@@ -331,7 +426,7 @@
       });
       if (!cands.length) return false;
       try { dispatchClick(cands[0]); } catch (e) {}
-      await waitFor(() => reviewRows().length > 0, 5500);
+      await waitFor(() => reviewPanelOpen() || reviewRows().length > 0, 5500);
       try {
         const jq = window.jQuery || window.$;
         if (jq && reviewTable()) {
@@ -339,7 +434,7 @@
           if (dt && dt.page) { dt.page.len(-1).draw(false); await sleep(350); }
         }
       } catch (e) {}
-      return reviewRows().length > 0;
+      return reviewPanelOpen() || reviewRows().length > 0;
     };
     const selectRow = async secret => {
       try {
@@ -367,14 +462,27 @@
     };
     if (op === 'reviewInventory') {
       try {
+        const wantQ = questionDigits(d.expectedQuestionNo);
+        const curQ = questionDigits(questionTitle()) || state().p.questionNo;
+        if (wantQ && String(curQ || '') !== wantQ) {
+          return { ok: false, code: 'question-mismatch', error: '上进网当前第' + (curQ || '未知') + '题，任务要求第' + wantQ + '题；未盘点回评记录', effect: 'none' };
+        }
         const opened = await openReview();
-        if (!opened) return { ok: false, code: 'review-open-failed', error: '上进网回评记录未打开或没有行，未读写分数' };
-        const rows = reviewRows().map((tr, i) => ({ id: rowSecret(tr), userCode: '', score: scoreOf(txt(tr.cells[scoreColumn()])), rowNo: i + 1, secret: rowSecret(tr) })).filter(x => x.secret);
-        if (!rows.length) return { ok: false, code: 'review-empty', error: '上进网回评表行没有密号，无法稳定身份绑定' };
+        if (!opened) return { ok: false, code: 'review-open-failed', error: '上进网回评记录未打开，未读写分数' };
+        // 上进不提供学生编号，回评行的稳定身份就是密号。统一身份层要求 id+userCode，
+        // 这里两者都取密号，绝不拿行号/分数猜人；传给旧回评执行层时仍用 secret。
+        const rows = reviewRows().map((tr, i) => {
+          const secret = rowSecret(tr);
+          return { id: secret, userCode: secret, score: scoreOf(txt(tr.cells[scoreColumn()])), rowNo: i + 1, secret };
+        }).filter(x => x.secret);
+        if (reviewRows().length && !rows.length) return { ok: false, code: 'review-identity-unavailable', error: '上进网回评表有记录但当前行没有可核对的密号，未读写分数' };
         return { ok: true, totalCount: rows.length, rows, questionNo: state().p.questionNo };
       } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
     }
     if (op === 'reviewSelect') {
+      const wantQ = questionDigits(d.expectedQuestionNo);
+      const curQ = questionDigits(questionTitle()) || state().p.questionNo;
+      if (wantQ && String(curQ || '') !== wantQ) return { ok: false, code: 'question-mismatch', error: '上进网当前第' + (curQ || '未知') + '题，任务要求第' + wantQ + '题；未选回评行', effect: 'none' };
       const rowWant = d.row;
       const want = String(rowWant && typeof rowWant === 'object' ? (rowWant.secret || rowWant.id || '') : (rowWant || '')).replace(/^row_/, '');
       if (!want) return { ok: false, code: 'identity-missing', error: '缺少上进网回评行密号' };
@@ -397,6 +505,9 @@
       return { ok: true, src: p.src, url: p.src, secret: visibleSecret() || p.secret, questionNo: p.questionNo, row: { id: visibleSecret() || p.secret, secret: visibleSecret() || p.secret } };
     }
     if (op === 'reviewConfirm') {
+      const wantQ = questionDigits(d.expectedQuestionNo);
+      const curQ = questionDigits(questionTitle()) || state().p.questionNo;
+      if (wantQ && String(curQ || '') !== wantQ) return { ok: false, code: 'question-mismatch', error: '上进网当前第' + (curQ || '未知') + '题，任务要求第' + wantQ + '题；未提交回评分数', effect: 'none' };
       const want = String(d.identity && (d.identity.secret || d.identity.id) || d.row && (d.row.secret || d.row.id) || '').replace(/^row_/, '');
       if (!want) return { ok: false, effect: 'none', error: '缺少上进网回评身份，拒绝写分' };
       if (visibleSecret() !== want) return { ok: false, effect: 'none', error: '上进网当前显示的密号与绑定行不一致，拒绝写分' };
@@ -419,7 +530,7 @@
       const btn = qa('a,button,span,div').find(el => vis(el) && /^(关闭|退出回评|收起回评)$/.test(clean(txt(el))));
       if (!btn) return { ok: true, closed: !reviewRows().length };
       try { dispatchClick(btn); } catch (e) {}
-      const closed = await waitFor(() => !reviewRows().length, 3000);
+      const closed = await waitFor(() => !reviewPanelOpen() && !reviewRows().length, 3000);
       return closed ? { ok: true, closed: true } : { ok: false, error: '上进网回评记录未关闭' };
     }
     return { ok: false, error: '未知上进网页面操作：' + op };

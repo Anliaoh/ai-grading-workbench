@@ -34,3 +34,37 @@ test('Shangjin legacy template selectors stay inside its own adapter', () => {
   const cap = rep.slice(capStart, capEnd);
   assert.doesNotMatch(cap, /webContents\.capturePage/);
 });
+
+test('Shangjin count and score adapters match the real page format without sharing Zhixue selectors', () => {
+  const op = sipd.pageOp.toString();
+  // Real Shangjin pages render "已阅 : N" (spaces before the colon), while task lists may say "已阅量：N".
+  assert.match(op, /已阅\\s\*量\?\\s\*\[:：\]/);
+  assert.match(op, /planned/);
+  assert.match(op, /question-mismatch/);
+  const generic = require('../02-旧软件-稳定版/src/grading/collect-count.js');
+  assert.deepEqual(generic.classifyReadCount(3, 4), { ok: true, accepted: true, readCount: 4 });
+  assert.deepEqual(generic.classifyReadCount(3, 5), {
+    ok: false, code: 'read-count-jumped', error: '网站已阅数从 3 变成 5，不是本次提交增加 1 份，请核对网站',
+  });
+});
+
+test('Shangjin is wired only through its own adapter and generic count loop', () => {
+  const root = path.join(__dirname, '..', '02-旧软件-稳定版');
+  const rep = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
+  const app = fs.readFileSync(path.join(root, 'src', 'app.js'), 'utf8');
+  assert.match(rep, /tad\.id === 'zhixue' \|\| tad\.id === 'sipd'/);
+  assert.match(rep, /adapter\.id !== 'zhixue' && adapter\.id !== 'sipd'/);
+  // Only Zhixue may reopen the old question page through its private switcher.
+  assert.match(rep, /if \(adapter\.id === 'zhixue'\) \{[\s\S]{0,600}ensureQuestion/);
+  assert.match(app, /sipd\\\.cn\$/);
+  assert.match(app, /ad && ad\.id === 'zhixue'\) \|\|/);
+  const indexHtml = fs.readFileSync(path.join(root, 'src', 'index.html'), 'utf8');
+  assert.doesNotMatch(indexHtml, /site-adapters\/sipd\.js/);
+});
+
+test('Shangjin zero-submit does not press the confirmed native submit twice', () => {
+  const op = sipd.pageOp.toString();
+  assert.match(op, /clearZeroCheck/);
+  assert.match(op, /closeZeroModalOnce/);
+  assert.match(op, /零分确认框未关闭，无法确认是否已提交/);
+});

@@ -11230,9 +11230,9 @@ async function readCurrentSitePaperForTail() {
   if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
   try {
     const tad = gradingSiteAdapter();
-    if (tad && tad.id === 'zhixue') {
+    if (tad && (tad.id === 'zhixue' || tad.id === 'sipd')) {
       const p = await siteAdapterEval('paper', null, 8000);
-      if (!p || !p.ok) return { ok: false, error: (p && p.error) || '当前不是智学网答题卡页面，可能已超时退出', current: null };
+      if (!p || !p.ok) return { ok: false, error: (p && p.error) || `当前不是${tad.name || tad.id}答题卡页面，可能已超时退出`, current: null };
       return { ok: true, no: p.no || '', url: p.url || p.src || '', secret: p.secret || '', fullScore: p.fullScore, title: p.title || '', pathname: p.pathname || '' };
     }
     const r = await cdpEvalWithTimeout(gradingWin, adaptSiteCode(SITE_PAPER_CODE), 8000);
@@ -11310,9 +11310,9 @@ async function readSiteStatusForTailProof() {
   if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
   try {
     const tad = gradingSiteAdapter();
-    if (tad && tad.id === 'zhixue') {
+    if (tad && (tad.id === 'zhixue' || tad.id === 'sipd')) {
       const st = await siteAdapterEval('status', null, 8000);
-      if (!st || !st.ok) return { ok: false, error: (st && st.error) || '读取智学网状态失败' };
+      if (!st || !st.ok) return { ok: false, error: (st && st.error) || `读取${tad.name || tad.id}状态失败` };
       return st;
     }
     const r = await cdpEvalWithTimeout(gradingWin, adaptSiteCode(SITE_STATUS_CODE), 6000);
@@ -14302,16 +14302,18 @@ function expectedQuestionNoOf(session) {
 async function readZhixueReviewInventory() {
   if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
   const adapter = gradingSiteAdapter();
-  if (!adapter || adapter.id !== 'zhixue') return { ok: false, error: '仅智学网需要回评行身份盘点' };
+  if (!adapter || (adapter.id !== 'zhixue' && adapter.id !== 'sipd')) return { ok: false, error: '当前站点没有回评行身份盘点能力' };
   let got = null;
   const expectedQuestionNo = expectedQuestionNoOf(currentSession());
-  // 回评/写回入口先真正切到任务题号，再做只读盘点。只加题号守卫会在软件恢复或
-  // 网站自动回跳时永远卡在 question-mismatch；切题能力必须属于同一条回写链路。
-  let ensured = null;
-  try { ensured = await siteAdapterEval('ensureQuestion', { expectedQuestionNo }, 45000); }
-  catch (err) { return { ok: false, code: 'question-switch-failed', error: '切换智学网任务题号异常：' + ((err && err.message) || String(err)) }; }
-  if (!ensured) return { ok: false, code: 'question-switch-timeout', error: '切换智学网第' + expectedQuestionNo + '题超时，未读写任何回评分数' };
-  if (!ensured.ok) return ensured;
+  // 智学网的阅卷页会被首页恢复/多个任务页切回旧题，写回链先切题再盘点。
+  // 上进只有当前分配的一题；只允许逐题校验，不在别的站套用智学的切题动作。
+  if (adapter.id === 'zhixue') {
+    let ensured = null;
+    try { ensured = await siteAdapterEval('ensureQuestion', { expectedQuestionNo }, 45000); }
+    catch (err) { return { ok: false, code: 'question-switch-failed', error: '切换智学网任务题号异常：' + ((err && err.message) || String(err)) }; }
+    if (!ensured) return { ok: false, code: 'question-switch-timeout', error: '切换智学网第' + expectedQuestionNo + '题超时，未读写任何回评分数' };
+    if (!ensured.ok) return ensured;
+  }
   try { got = await siteAdapterEval('reviewInventory', { expectedQuestionNo }, 90000); }
   catch (err) { return { ok: false, error: (err && err.message) || String(err) }; }
   if (!got) return { ok: false, error: '盘点智学网阅卷记录超时，未改动任何分数' };

@@ -10329,12 +10329,17 @@ async function offlineSelfJudge(recs) {
   return { judged, undecided, total: items.length, proxyDead };
 }
 
-/* 智学网收集期最短路径：下载原卷 → 记下“初评已阅量” → 交 0 分占位 → 已阅量 +1 → 换到下一份。
+/* 按网站已阅量收集的最短路径：下载原卷 → 记下已阅量 → 交 0 分占位 → 已阅量 +1 → 换到下一份。
  * 不在每一份上打开/盘点回评名单。收齐后只核对一次完整名单，一次绑定所有新原卷的学生。 */
 function collectCountAvailable() {
   try {
     const ad = currentSiteAdapter();
-    return !!(ad && ad.id === 'zhixue' && window.CollectCount && window.api.sessionCollectCount
+    let host = '';
+    try { host = new URL(String((cfg && cfg.siteUrl) || '')).hostname.toLowerCase(); } catch (e) {}
+    // 上进旧页面走 main 里独立注册的 sipd 适配器，渲染层暂不加载其回评扩展；
+    // 这里只按站点启用通用“已阅量收据”能力，具体提交/读状态仍由主进程路由到对应适配器。
+    const countSite = !!(ad && ad.id === 'zhixue') || /(^|\.)sipd\.cn$/.test(host);
+    return !!(countSite && window.CollectCount && window.api.sessionCollectCount
       && window.api.siteReadStatus && window.api.siteReadPaper && window.api.sessionBindSiteReviewRow);
   } catch (e) { return false; }
 }
