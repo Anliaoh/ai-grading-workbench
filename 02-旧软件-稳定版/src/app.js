@@ -4420,6 +4420,21 @@ async function reviewDecide(act) {
       if (dr.identityWarning) toast(dr.identityWarning, true, 9000);
       item.resolved = true;
       item.score = override;
+      // 提交成功先同步主进程的权威会话，再判断是否还有下一份。
+      // 最后一份交完网站不会换卷；旧逻辑仍空等 18 秒换卷，界面停在旧分数且不提醒结束。
+      await refreshSession();
+      const remainingTail = ((currentSession && currentSession.records) || [])
+        .filter(r => r && r.tailDirect && r.score == null && !r.siteSubmitted && r.siteSubmitState !== 'submitted').length;
+      const allDoneNow = !!(currentView && Number(currentView.done) >= Number(currentView.total)
+        && Number(currentView.todo || 0) === 0);
+      if (!remainingTail || allDoneNow) {
+        if ($('teacherComment')) $('teacherComment').value = '';
+        if (allDoneNow) toast('最后一份已提交成功，本轮批改已全部完成（' + currentView.done + '/' + currentView.total + '）', false, 7000);
+        else toast('尾卷已全部提交，本轮没有待处理的尾卷了', false, 6000);
+        closeReview();
+        updateStartButton();
+        return;
+      }
       // F182b（老师纠正）：直判模式有判例、没连 WB 时，**软件绝不自己复核改分**——
       // 那等于绕过二评、AI 自己给自己打分。只提醒老师连 WB 走正规二评流程。
       try {
