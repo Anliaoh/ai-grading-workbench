@@ -14662,6 +14662,54 @@ ipcMain.handle('session-collect-receipt', async (e, p) => {
   }
   return { ok: false, error: '未知的过卷收据操作' };
 });
+// 收集期只按阅卷页“初评已阅量”推进：提交前保存基线，提交后已阅数 +1 才算这一份交上。
+// 这里不打开回评名单；学生身份等全部收齐后由 collect-count.planBatchBind 一次核对。
+ipcMain.handle('session-collect-count', (e, p) => {
+  const s = currentSession();
+  if (!s) return { ok: false, error: '没有进行中的会话' };
+  const matches = (s.records || []).filter(r => r && String(r.no || '') === String((p && p.no) || ''));
+  if (matches.length !== 1) return { ok: false, code: matches.length > 1 ? 'duplicate-record-no' : 'not-found', error: '无法唯一定位这份原卷记录' };
+  const rec = matches[0];
+  const op = String((p && p.op) || '');
+  const now = new Date().toISOString();
+  if (op === 'prepare') {
+    if (rec.siteIdentity || rec.offlineState !== OFFLINE_WAIT || rec.offlineProof) return { ok: false, code: 'not-collecting', error: '这份原卷已不是待收集的占位记录，不能重建交卷基线' };
+    let baseline = Number(rec.collectCount && rec.collectCount.baseline);
+    if (!Number.isInteger(baseline) || baseline < 0) {
+      // 兼容现场唯一一份旧的“待盘点收据”：只取它提交前已经保存的已阅数，不再打开回评列表。
+      baseline = rec.collectReceipt && rec.collectReceipt.phase === 'prepared' ? Number(rec.collectReceipt.beforeReadCount) : Number(p && p.baseline);
+    }
+    if (!Number.isInteger(baseline) || baseline < 0) return { ok: false, code: 'invalid-baseline', error: '提交前的已阅数无效' };
+    if (rec.collectCount && Number(rec.collectCount.baseline) !== baseline) return { ok: false, code: 'baseline-conflict', error: '这份原卷已保存不同的交卷前已阅数，请核对网站' };
+    rec.collectCount = rec.collectCount || { baseline, preparedAt: now };
+    delete rec.collectReceipt;
+    rec.siteSubmitState = 'collecting';
+    rec.siteSubmitted = false;
+    delete rec.submittedAt;
+    saveSession(s);
+    return { ok: true, record: rec, already: !!rec.collectCount.confirmedAt };
+  }
+  if (op === 'confirm') {
+    if (rec.siteIdentity || rec.offlineState !== OFFLINE_WAIT || rec.offlineProof || rec.siteSubmitState !== 'collecting' || rec.siteSubmitted) {
+      return { ok: false, code: 'not-collecting', error: '这份原卷没有待确认的 0 分占位提交，不能改记账' };
+    }
+    const baseline = Number(rec.collectCount && rec.collectCount.baseline);
+    const seen = Number(p && p.readCount);
+    if (!Number.isInteger(baseline) || baseline < 0 || !Number.isInteger(seen) || seen !== baseline + 1) {
+      return { ok: false, code: 'count-mismatch', error: `提交后已阅数必须恰好从 ${Number.isFinite(baseline) ? baseline : '?'} 增到 ${baseline + 1}，当前为 ${Number.isFinite(seen) ? seen : '未知'}` };
+    }
+    rec.collectCount = { ...rec.collectCount, baseline, readCount: seen, confirmedAt: now };
+    delete rec.collectReceipt;
+    rec.siteSubmitState = 'submitted';
+    rec.siteSubmitted = true;
+    if (!rec.submittedAt) rec.submittedAt = now;
+    if (!s.config || typeof s.config !== 'object') s.config = {};
+    s.config.siteReadCount = Math.max(Number(s.config.siteReadCount) || 0, seen);
+    saveSession(s);
+    return { ok: true, record: rec, readCount: seen, view: buildView(s) };
+  }
+  return { ok: false, error: '未知的已阅量过卷操作' };
+});
 ipcMain.handle('site-submit-score', async (e, payload) => withSiteManualReviewLock(() => submitScoreToSite(payload)));
 
 ipcMain.handle('site-wait-next', async (e, oldNo, timeout) => {

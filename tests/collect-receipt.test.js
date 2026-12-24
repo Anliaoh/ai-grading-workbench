@@ -3,116 +3,99 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const CollectReceipt = require('../02-旧软件-稳定版/src/grading/collect-receipt.js');
-const SiteReviewIdentity = require('../02-旧软件-稳定版/src/site-review-identity.js');
+const CollectCount = require('../02-旧软件-稳定版/src/grading/collect-count.js');
 
-const rows = (extra = []) => [
-  { id: 'row-a', userCode: 'A001', totalScore: 1, rowNo: 1 },
-  { id: 'row-b', userCode: 'B002', totalScore: 0.5, rowNo: 2 },
-  ...extra
-];
-const prepared = () => {
-  const p = CollectReceipt.prepare(rows(), 2, '2026-12-24T00:00:00.000Z');
-  assert.equal(p.ok, true);
-  return p.receipt;
-};
-
-test('receipt saves a complete baseline and reports pending while inventory is unchanged', () => {
-  const r = prepared();
-  assert.equal(r.phase, 'prepared');
-  assert.equal(r.beforeReadCount, 2);
-  assert.equal(r.beforeRows.length, 2);
-  assert.deepEqual(CollectReceipt.classify(r, rows()), { status: 'pending', code: 'no-new-row', readCount: 2 });
+const siteRows = (n) => Array.from({ length: n }, (_, j) => {
+  // 网站在最上面显示最新提交：row1 收得最晚，row n 收得最早。
+  const serial = n - j;
+  return { id: 'row-' + serial, userCode: 'U' + String(serial).padStart(2, '0'), totalScore: 0, rowNo: j + 1 };
+});
+const local = (bound, total, unconfirmed = 0) => Array.from({ length: total }, (_, i) => {
+  const r = { no: 'paper-' + (i + 1), offlineState: 'wait', siteSubmitState: i < total - unconfirmed ? 'submitted' : 'collecting', siteSubmitted: i < total - unconfirmed };
+  if (i < bound) r.siteIdentity = { id: 'row-' + (i + 1), userCode: 'U' + String(i + 1).padStart(2, '0') };
+  return r;
 });
 
-test('receipt accepts exactly one new stable identity, regardless of other scores or order', () => {
-  const r = prepared();
-  const after = [
-    { id: 'row-b', userCode: 'B002', totalScore: 0.5, rowNo: 2 },
-    { id: 'row-new', userCode: 'C003', totalScore: 0, rowNo: 1 },
-    { id: 'row-a', userCode: 'A001', totalScore: 1, rowNo: 3 }
-  ];
-  assert.deepEqual(CollectReceipt.classify(r, after), { status: 'accepted', identity: { id: 'row-new', userCode: 'C003' }, readCount: 3 });
+test('submitted count must increase by exactly one; equal is pending, regression or jump blocks', () => {
+  assert.deepEqual(CollectCount.classifyReadCount(9, 10), { ok: true, accepted: true, readCount: 10 });
+  assert.deepEqual(CollectCount.classifyReadCount(9, 9), { ok: true, accepted: false });
+  assert.equal(CollectCount.classifyReadCount(9, 8).ok, false);
+  assert.equal(CollectCount.classifyReadCount(9, 11).code, 'read-count-jumped');
+  assert.equal(CollectCount.classifyReadCount(-1, 0).ok, false);
 });
 
-test('two new rows block binding instead of picking the first', () => {
-  const r = prepared();
-  const result = CollectReceipt.classify(r, rows([{ id: 'new-1', userCode: 'C', totalScore: 0 }, { id: 'new-2', userCode: 'D', totalScore: 0 }]));
-  assert.equal(result.status, 'blocked');
-  assert.equal(result.code, 'multiple-new-rows');
+test('one final inventory maps new rows newest-first and keeps all existing bindings', () => {
+  const records = local(9, 29);
+  for (let i = 9; i < 29; i++) delete records[i].siteIdentity;
+  const rows = siteRows(29);
+  const plan = CollectCount.planBatchBind(records, rows);
+  assert.equal(plan.ok, true);
+  assert.equal(plan.assignments.length, 20);
+  assert.deepEqual(plan.assignments[0], { no: 'paper-10', userCode: 'U10', rowNo: 20, identity: { id: 'row-10', userCode: 'U10' } });
+  assert.deepEqual(plan.assignments[19], { no: 'paper-29', userCode: 'U29', rowNo: 1, identity: { id: 'row-29', userCode: 'U29' } });
 });
 
-test('a missing old row blocks classification even if exactly one new row appears', () => {
-  const r = prepared();
-  const result = CollectReceipt.classify(r, [rows()[0], { id: 'new', userCode: 'C', totalScore: 0 }]);
-  assert.equal(result.status, 'blocked');
-  assert.equal(result.code, 'baseline-row-missing');
+test('unbound local record must have been confirmed by count before binding', () => {
+  const records = local(9, 29); records[28].siteSubmitState = 'collecting'; records[28].siteSubmitted = false;
+  assert.equal(CollectCount.planBatchBind(records, siteRows(29)).code, 'local-not-confirmed');
 });
 
-test('malformed baseline or newly added row never counts as an accepted receipt', () => {
-  const bad = rows(); delete bad[0].userCode;
-  assert.equal(CollectReceipt.prepare(bad, 2).ok, false);
-  const r = prepared();
-  const missingId = rows([{ userCode: 'C', totalScore: 0 }]);
-  const result = CollectReceipt.classify(r, missingId);
-  assert.equal(result.status, 'blocked');
-  assert.equal(result.code, 'identity-inventory-invalid');
-  const badScore = rows([{ id: 'new', userCode: 'C', totalScore: null }]);
-  assert.equal(CollectReceipt.classify(r, badScore).status, 'blocked');
+test('extra, missing or duplicated site rows never get guessed onto a local paper', () => {
+  const records = local(9, 29);
+  assert.equal(CollectCount.planBatchBind(records, siteRows(28)).code, 'count-mismatch');
+  assert.equal(CollectCount.planBatchBind(records, siteRows(30)).code, 'count-mismatch');
+  const dup = siteRows(29); dup[2].id = dup[3].id;
+  assert.equal(CollectCount.planBatchBind(records, dup).code, 'duplicate-site-identity');
+  const missing = local(9, 29); missing[0].siteIdentity.id = 'gone';
+  assert.equal(CollectCount.planBatchBind(missing, siteRows(29)).code, 'bound-row-missing');
 });
 
-test('accepted receipt is idempotent and later checks the bound student specifically', () => {
-  const r = prepared();
-  const after = rows([{ id: 'row-new', userCode: 'C003', totalScore: 0, rowNo: 1 }]);
-  const first = CollectReceipt.classify(r, after);
-  const accepted = { ...r, phase: 'accepted', identity: first.identity, readCount: 3 };
-  assert.deepEqual(CollectReceipt.classify(accepted, after), { status: 'accepted', identity: first.identity, readCount: 3 });
-  const renamed = after.map(x => x.id === 'row-new' ? { ...x, id: 'different', userCode: 'OTHER' } : x);
-  const lost = CollectReceipt.classify(accepted, renamed);
-  assert.equal(lost.status, 'blocked');
-  assert.equal(lost.code, 'identity-not-found');
+test('new rows must still be zero score; partial saved binding is idempotent', () => {
+  const records = local(9, 29); const rows = siteRows(29);
+  rows[0].totalScore = 1;
+  assert.equal(CollectCount.planBatchBind(records, rows).code, 'unexpected-score');
+  rows[0].totalScore = 0;
+  const first = CollectCount.planBatchBind(records, rows); assert.equal(first.ok, true);
+  for (let i = 0; i < 5; i++) records[9 + i].siteIdentity = first.assignments[i].identity;
+  const again = CollectCount.planBatchBind(records, rows);
+  assert.equal(again.ok, true); assert.equal(again.assignments.length, 15);
+  assert.equal(again.assignments[0].no, 'paper-15'); assert.equal(again.assignments[0].rowNo, 15);
+  for (let i = 9; i < 29; i++) records[i].siteIdentity = first.assignments[i - 9].identity;
+  assert.deepEqual(CollectCount.planBatchBind(records, rows), { ok: true, assignments: [], done: true });
 });
 
-test('collect-only renderer uses the dedicated receipt path and never legacy resubmit recovery', () => {
+test('renderer hot path reads only status/image/submit; inventory is used only by final batch', () => {
   const source = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/src/app.js'), 'utf8');
   const start = source.indexOf('async function offlineCollectOnlyStep(');
   const end = source.indexOf('\nasync function offlineStep(', start);
   assert.ok(start >= 0 && end > start);
   const fn = source.slice(start, end);
-  const helperStart = source.indexOf('async function finishAcceptedCollectReceipt(');
-  assert.ok(helperStart >= 0 && helperStart < start);
-  const helper = source.slice(helperStart, start);
-  assert.match(fn, /window\.api\.sessionCollectReceipt/);
-  assert.match(fn, /finishAcceptedCollectReceipt\(/);
-  assert.match(helper, /waitNextPaper\(rec\.no\)/);
-  assert.match(helper, /\{ op: 'accept', no: rec\.no \}/);
-  assert.doesNotMatch(fn, /recoverHungCollectSubmit|sessionMarkSubmitted|setTimeout\([^)]*submit/);
-  assert.match(fn, /const blocked = records\.filter\(r => r && r\.collectReceipt && !\['prepared', 'accepted', 'done'\]\.includes\(r\.collectReceipt\.phase\)\);/);
-  assert.match(fn, /if \(blocked\.length\) \{\s*toast\([^\n]+\n\s*return 'break';/);
-  assert.match(fn, /const preparedAgain = await window\.api\.sessionCollectReceipt\(\{ op: 'prepare'/);
-  assert.match(fn, /if \(!preparedAgain \|\| !preparedAgain\.ok \|\| !preparedAgain\.record\) \{/);
-  assert.match(fn, /const sameNo = paper\.no \? records\.find\(r => r && String\(r\.no \|\| ''\) === String\(paper\.no\)\) : null;/);
-  assert.match(source, /if \(collectOnly && collectReceiptAvailable\(\)\) return await offlineCollectOnlyStep\(paper\);/);
-  // 最后一份本地数量已经到顶时调用方会传 null；必须先从网站读当前卷，不能误报成“网站换了卷”并永久卡死。
-  assert.match(fn, /let currentPaper = paper;\s*if \(!currentPaper\) \{\s*try \{ currentPaper = await window\.api\.siteReadPaper\(\); \}/);
-  assert.match(fn, /if \(!currentPaper \|\| currentPaper\.ok === false \|\| !currentPaper\.no\) \{/);
-  assert.match(fn, /String\(currentPaper\.no \|\| ''\) !== String\(old\.no \|\| ''\)/);
-  // accepted / blocked 已在前面返回；走到读取 currentPaper 的分支只能是 pending（无新增）。
-  assert.match(fn, /if \(checked\.status === 'blocked'\) \{[\s\S]+let currentPaper = paper;[\s\S]+if \(String\(currentPaper\.no \|\| ''\) !== String\(old\.no \|\| ''\)\)/);
-  assert.match(fn, /preparedAgain = await window\.api\.sessionCollectReceipt\(\{ op: 'prepare', no: old\.no, beforeRows: inv\.rows/);
+  const batchStart = source.indexOf('async function readCollectInventory(');
+  const batchEnd = source.indexOf('async function offlineCollectOnlyStep(', batchStart);
+  const batch = source.slice(batchStart, batchEnd);
+  assert.match(fn, /waitCollectReadCount\(rec, 30000\)/);
+  assert.match(fn, /sessionCollectCount\(\{ op: 'prepare'/);
+  assert.match(fn, /bindCollectedIdentitiesOnce\(/);
+  assert.doesNotMatch(fn, /waitCollectReceipt|finishAcceptedCollectReceipt|sessionCollectReceipt|CollectReceipt|siteReviewInventory/);
+  assert.match(batch, /readCollectInventory\(\)/);
+  assert.match(batch, /async function readCollectInventory\(/);
+  assert.match(batch, /window\.CollectCount\.planBatchBind\(records, inv\.rows\)/);
+  assert.doesNotMatch(batch, /readZhixueReviewInventory|collectReceipt/i);
+  assert.match(source, /if \(collectOnly && collectCountAvailable\(\)\) return await offlineCollectOnlyStep\(paper\);/);
+  assert.doesNotMatch(source, /if \(collectOnly && collectReceiptAvailable\(\)\) return await offlineCollectOnlyStep\(paper\);/);
 });
 
-test('main receipt handler validates identity against a fresh inventory and sets submitted atomically', () => {
+test('main count handler persists baseline atomically and only confirms exactly +1', () => {
   const source = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/main.js'), 'utf8');
-  const start = source.indexOf("ipcMain.handle('session-collect-receipt'");
+  const start = source.indexOf("ipcMain.handle('session-collect-count'");
   const end = source.indexOf("ipcMain.handle('site-submit-score'", start);
   assert.ok(start >= 0 && end > start);
   const h = source.slice(start, end);
-  assert.match(h, /const inv = await readZhixueReviewInventory\(\)/);
-  assert.match(h, /CollectReceipt\.classify\(receipt, inv\.rows\)/);
-  assert.match(h, /const matches = \(s\.records \|\| \[\]\)\.filter\(r => String\(r\.no \|\| ''\) === String\(\(p && p\.no\) \|\| ''\)\);/);
-  assert.match(h, /if \(matches\.length !== 1\) return \{ ok: false, code: matches\.length > 1 \? 'duplicate-record-no' : 'not-found'/);
-  assert.match(h, /if \(rec\.collectReceipt && rec\.collectReceipt\.phase !== 'prepared'\) return \{ ok: false, code: 'receipt-' \+ rec\.collectReceipt\.phase/);
-  assert.match(h, /rec\.siteIdentity = \{ id: checked\.identity\.id, userCode: checked\.identity\.userCode/);
-  assert.match(h, /rec\.siteSubmitState = 'submitted';\s*rec\.siteSubmitted = true;\s*if \(!rec\.submittedAt\) rec\.submittedAt = now;\s*saveSession\(s\);/);
+  assert.match(h, /rec\.collectCount = rec\.collectCount \|\| \{ baseline, preparedAt: now \};/);
+  assert.match(h, /already: !!rec\.collectCount\.confirmedAt/);
+  assert.match(h, /rec\.siteSubmitState !== 'collecting' \|\| rec\.siteSubmitted/);
+  assert.match(h, /rec\.siteSubmitState = 'collecting'/);
+  assert.match(h, /seen !== baseline \+ 1/);
+  assert.match(h, /rec\.siteSubmitState = 'submitted';\s*rec\.siteSubmitted = true;/);
+  assert.doesNotMatch(h, /ReviewInventory|CollectReceipt\.classify/);
 });
