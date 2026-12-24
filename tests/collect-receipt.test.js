@@ -203,7 +203,9 @@ test('Zhixue image snapshot carries baseline metadata through capture without ch
   const capEnd = main.indexOf("ipcMain.handle('site-image'", capStart);
   const cap = main.slice(capStart, capEnd);
   assert.match(cap, /const captureMeta = \{ no: String\(r\.no \|\| ''\), ready: r\.ready === true, readCount: r\.readCount, totalPapers: r\.totalPapers \};/);
-  assert.equal((cap.match(/\.\.\.captureMeta/g) || []).length, 3);
+  assert.equal((cap.match(/\.\.\.captureMeta/g) || []).length, 2);
+  assert.doesNotMatch(cap, /webContents\.capturePage|source: 'capture'/);
+  assert.match(cap, /original-image-unavailable/);
   assert.match(main, /ready: r\.ready === true, readCount: r\.readCount, totalPapers: r\.totalPapers \} : r;/);
 });
 

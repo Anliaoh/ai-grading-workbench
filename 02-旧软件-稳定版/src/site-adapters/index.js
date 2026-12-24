@@ -5,9 +5,9 @@
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory({ zhixue: require('./zhixue.js') });
+    module.exports = factory({ zhixue: require('./zhixue.js'), sipd: require('./sipd.js') });
   } else {
-    root.SiteAdapters = factory(root.SiteAdaptersZhixue ? { zhixue: root.SiteAdaptersZhixue } : {});
+    root.SiteAdapters = factory({ zhixue: root.SiteAdaptersZhixue, sipd: root.SiteAdaptersSipd });
   }
 })(typeof globalThis !== 'undefined' ? globalThis : this, function (known) {
   'use strict';

@@ -14087,12 +14087,9 @@ async function captureSiteImage() {
           return { ok: true, dataURL, source: 'download', ...captureMeta, url: String(r.url || r.src || ''), secret: String(r.secret || ''), fullScore: Number(r.fullScore) || 0, title: String(r.title || '') };
         } catch (e) {}
       }
-      try {
-        const img = await gradingWin.webContents.capturePage(r.rect);
-        return { ok: true, dataURL: 'data:image/png;base64,' + img.toPNG().toString('base64'), source: 'capture', ...captureMeta, url: String(r.url || r.src || ''), secret: String(r.secret || ''), fullScore: Number(r.fullScore) || 0, title: String(r.title || '') };
-      } catch (capErr) {
-        return { ok: false, error: '取图失败：' + (capErr && capErr.message ? capErr.message : String(capErr)) };
-      }
+      // 原卷只能来自网站原图或原图 URL 下载。网页截图会带上红框/工具条/弹层，
+      // 不是这张卷子的原图，绝不能拿它冒充并送去评分或保存进证据链。
+      return { ok: false, code: 'original-image-unavailable', error: '原图下载失败；为免带入网页标注/工具条，未使用页面截图冒充原卷' };
     }
     return { ok: false, error: r.error || '取图失败' };
   } catch (err) { return { ok: false, error: err.message }; }
