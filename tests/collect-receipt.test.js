@@ -93,6 +93,13 @@ test('collect-only renderer uses the dedicated receipt path and never legacy res
   assert.match(fn, /if \(!preparedAgain \|\| !preparedAgain\.ok \|\| !preparedAgain\.record\) \{/);
   assert.match(fn, /const sameNo = paper\.no \? records\.find\(r => r && String\(r\.no \|\| ''\) === String\(paper\.no\)\) : null;/);
   assert.match(source, /if \(collectOnly && collectReceiptAvailable\(\)\) return await offlineCollectOnlyStep\(paper\);/);
+  // 最后一份本地数量已经到顶时调用方会传 null；必须先从网站读当前卷，不能误报成“网站换了卷”并永久卡死。
+  assert.match(fn, /let currentPaper = paper;\s*if \(!currentPaper\) \{\s*try \{ currentPaper = await window\.api\.siteReadPaper\(\); \}/);
+  assert.match(fn, /if \(!currentPaper \|\| currentPaper\.ok === false \|\| !currentPaper\.no\) \{/);
+  assert.match(fn, /String\(currentPaper\.no \|\| ''\) !== String\(old\.no \|\| ''\)/);
+  // accepted / blocked 已在前面返回；走到读取 currentPaper 的分支只能是 pending（无新增）。
+  assert.match(fn, /if \(checked\.status === 'blocked'\) \{[\s\S]+let currentPaper = paper;[\s\S]+if \(String\(currentPaper\.no \|\| ''\) !== String\(old\.no \|\| ''\)\)/);
+  assert.match(fn, /preparedAgain = await window\.api\.sessionCollectReceipt\(\{ op: 'prepare', no: old\.no, beforeRows: inv\.rows/);
 });
 
 test('main receipt handler validates identity against a fresh inventory and sets submitted atomically', () => {

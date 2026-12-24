@@ -10357,7 +10357,17 @@ async function offlineCollectOnlyStep(paper) {
         return 'break';
       }
       // 名单完全没新增。只有网站仍停在这份原卷时，才允许用户再次点继续重试；否则不得重复交。
-      if (!paper || String(paper.no || '') !== String(old.no || '')) {
+      // 最后一份时 runGradingLoop 因本地记录数到顶会传 null；此时直接向受控网站读当前原卷再判断，
+      // 不能把“调用没传卷”误当成“网站已经换了卷”，否则最后一份的临时失败永远无法重试。
+      let currentPaper = paper;
+      if (!currentPaper) {
+        try { currentPaper = await window.api.siteReadPaper(); } catch (e) { currentPaper = null; }
+      }
+      if (!currentPaper || currentPaper.ok === false || !currentPaper.no) {
+        toast('暂时读不到网站当前原卷，无法重试上次未确认的提交；已暂停，不会再次提交。请稍后点继续，软件会重新核对。', true, 18000);
+        return 'break';
+      }
+      if (String(currentPaper.no || '') !== String(old.no || '')) {
         toast('上次交卷未得到网站唯一新增回执，但网站已经换了原卷；不能把零分补交到下一份。已暂停，请核对网站名单。', true, 18000);
         return 'break';
       }
