@@ -6509,12 +6509,16 @@ function offlineBatchSize(cfg) {
 function offlineRecs(s) { return (s.records || []).filter(r => r && r.offlineState); }
 function offlineCounts(s) {
   // 显式列出每个终态，避免 hard-review 这类状态没有对应计数槽而被漏掉。
-  const out = { wait: 0, sent: 0, graded: 0, undecided: 0, hardReview: 0, rescored: 0, other: 0, total: 0 };
+  const out = { wait: 0, sent: 0, graded: 0, manualReview: 0, autoRetry: 0, undecided: 0, hardReview: 0, rescored: 0, other: 0, total: 0 };
   for (const r of offlineRecs(s)) {
     const k = String(r.offlineState || '');
     if (k === 'wait') out.wait++;
     else if (k === 'sent') out.sent++;
-    else if (k === 'graded') out.graded++;
+    else if (k === 'graded') {
+      out.graded++;
+      if (r.writebackManualReview) out.manualReview++;
+      else if (r.writebackRetry) out.autoRetry++;
+    }
     else if (k === 'undecided') out.undecided++;
     else if (k === 'hard-review') out.hardReview++;
     else if (k === 'rescored') out.rescored++;
@@ -8385,10 +8389,21 @@ ipcMain.handle('offline-rescore-plan', () => {
   // 让它进入只读复核队列，由 zhixueReviewRescore 重新盘点证实后清锁；未知锁仍完全排除。
   const recoverableLegacyLock = r => !!(r && r.writebackQuarantine && r.writebackQuarantine.code === 'review-reread-failed');
   const quarantined = (s.records || []).filter(r => r && r.writebackQuarantine && !recoverableLegacyLock(r));
+  // 两次自动重试之间按持久化的 nextRetryAt 冷却；到点后看门狗自然会接上。
+  // 缺字段的旧记录没有重试预算，不因升级被无故拖延。
+  const retryReady = r => {
+    if (!r || !r.writebackRetry) return true;
+    const due = Date.parse(r.writebackRetry.nextRetryAt || '');
+    return !Number.isFinite(due) || Date.now() >= due;
+  };
   const graded = offlineRecs(s).filter(r => r.offlineState === OFFLINE_GRADED
     && Number.isFinite(Number(r.offlineScore))
     && !r.tailDirect && !r.tailPred && !r.tailConfirm
+    // 自动重试已耗尽或明确需要老师核对：不再进自动队列，重启也不会自己复活。
+    && !r.writebackManualReview
+    && retryReady(r)
     && (!r.writebackQuarantine || recoverableLegacyLock(r)));
+  const manualReview = offlineRecs(s).filter(r => r.offlineState === OFFLINE_GRADED && r.writebackManualReview);
   // 老师要求：收到结果就立即录入，不因旧失败备注等待冷却。
   // 按判完时间排序：时间兜底触发时先录等得最久的那份，别让最早判好的卷在网站挂 0 分。
   graded.sort((a, b) => (Date.parse(a.offlineAt) || 0) - (Date.parse(b.offlineAt) || 0));
@@ -8415,6 +8430,14 @@ ipcMain.handle('offline-rescore-plan', () => {
     contractRejected,
     quarantineCount: quarantined.length,
     quarantined: quarantined.map(r => ({ no: String(r.no || ''), ...r.writebackQuarantine })),
+    manualReviewCount: manualReview.length,
+    manualReview: manualReview.map(r => ({
+      no: String(r.no),
+      score: Number(r.offlineScore),
+      generation: GradingMachine.generation(r),
+      siteIdentity: SiteReviewIdentity.identityOf(r.siteIdentity),
+      ...r.writebackManualReview
+    })),
     items: graded.map(r => ({
       no: String(r.no),
       score: Number(r.offlineScore),
@@ -8422,6 +8445,8 @@ ipcMain.handle('offline-rescore-plan', () => {
       paperSecret: String(r.paperSecret || ''),
       submittedAt: String(r.submittedAt || ''),
       createdAt: String(r.createdAt || ''),
+      retryAttempts: Number(r.writebackRetry && r.writebackRetry.attempts) || 0,
+      maxAutoAttempts: WritebackRetryPolicy.MAX_AUTO_ATTEMPTS,
       // 回写目标必须来自交卷时绑定到这份本地记录的网站稳定身份；行号/已阅数会移动。
       siteIdentity: SiteReviewIdentity.identityOf(r.siteIdentity)
     })),
@@ -8504,6 +8529,9 @@ ipcMain.handle('session-offline-score', (e, p) => {
   rec.source = teacherDecided ? '教师回评' : OFFLINE_DONE_SRC;
   rec.pendingReview = false;
   // 状态、终分、写回证明（kind=writeback，绑定本次代号）已由状态机写入。
+  delete rec.writebackRetry;
+  delete rec.writebackManualReview;
+  delete rec.writebackPending;
   delete rec.reviewNote;
   delete rec.reviewNoteAt;
   // 这一步就是「回评写成功之后结账」：分数已经在网站上了，待同步标记必须在这里结掉。
@@ -10088,6 +10116,8 @@ function buildViewCore(s) {
   // 旧 done/todo 继续留给动作阈值与兼容逻辑；界面/状态/速度只消费这里的 canonical。
   const canonicalQueued = offlineAny ? (offline.wait + offline.sent) : 0;
   const canonicalAwaitingRescore = offlineAny ? offline.graded : 0;
+  const canonicalManualReview = offlineAny ? (offline.manualReview || 0) : 0;
+  const canonicalAutoRetry = offlineAny ? (offline.autoRetry || 0) : 0;
   // 两类待办都要给老师看：静态难卷还没有分（计入待批改）；复核判不了的可能已有真分，
   // 但同样需要老师定夺。awaitingTeacher 是统一的可操作总数，unscoredTeacher 仅是前者。
   const canonicalUnscoredTeacher = s.archived ? 0 : hardTodo;
@@ -10129,7 +10159,8 @@ function buildViewCore(s) {
     if (canonicalCollecting) canonicalStatus = passed >= canonicalCollectTarget ? '原卷已收齐' : '正在收集原卷';
     else if (canonicalTodo === 0) canonicalStatus = '已批改完';
     else if (canonicalQueued > 0) canonicalStatus = canonicalAwaitingRescore > 0 ? 'AI判分及回写中' : 'AI判分中';
-    else if (canonicalAwaitingRescore > 0) canonicalStatus = '正在回写真分';
+    else if (canonicalAwaitingRescore > 0) canonicalStatus = canonicalAutoRetry > 0 ? '正在自动重试回写'
+      : (canonicalManualReview > 0 ? '待老师核对回写' : '正在回写真分');
     else if (canonicalAwaitingTeacher > 0) canonicalStatus = '待老师定分';
     else if (canonicalTailPending > 0) canonicalStatus = '待确认尾卷';
     else canonicalStatus = '待继续AI批改';
@@ -10144,6 +10175,8 @@ function buildViewCore(s) {
     todo: canonicalTodo,
     queued: canonicalQueued,
     awaitingRescore: canonicalAwaitingRescore,
+    manualReview: canonicalManualReview,
+    autoRetry: canonicalAutoRetry,
     awaitingTeacher: canonicalAwaitingTeacher,
     unscoredTeacher: canonicalUnscoredTeacher,
     tailPending: canonicalTailPending,
@@ -14217,6 +14250,82 @@ async function bindZhixueReviewAfterSubmit(session, rec, beforeRows) {
 }
 // 智学网回评：只改交卷时绑定到本地记录的网站行（id + userCode）。
 // 已阅数、历史序号、同分同号都不能代替身份；新行必须先由正常交卷前后差异绑定。
+// 有限自动重试的账只记在主进程的答卷上。渲染层刷新、软件重启或后台看门狗都不会把它清零；
+// 新的评分/成功结账/老师主动重新排队才会清。策略本身在 writeback-retry-policy.js，不绑定站点。
+function recordZhixueRescoreOutcome(session, payload, result) {
+  if (!session || !result || result.handled === false) return result;
+  // 只有后台自动回写队列的调用受有限预算管理。老师当场改分/撤销/同类卷同步
+  // 有自己的失败提示与重试入口，不能悄悄被降成后台重试或更改为人工待核对。
+  if (!payload || payload.autoRescore !== true) return result;
+  const rec = (session.records || []).find(r => String(r.no || '') === String((payload && payload.no) || ''));
+  if (!rec) return result;
+  const score = Number(result.verifiedScore != null ? result.verifiedScore : (payload && payload.score));
+  const sameScore = Number.isFinite(Number(rec.offlineScore)) && Number.isFinite(score)
+    && Math.abs(Number(rec.offlineScore) - score) < 0.001;
+  if (result.ok) {
+    if (sameScore && (rec.writebackRetry || rec.writebackManualReview || rec.writebackPending)) {
+      delete rec.writebackRetry;
+      delete rec.writebackManualReview;
+      delete rec.writebackPending;
+      saveSession(session);
+    }
+    return result;
+  }
+  // 迟到的旧调用不能给一份已结账或已改分的答卷增加失败次数/贴“需老师核对”标签。
+  if (rec.offlineState !== OFFLINE_GRADED || !sameScore || result.quarantined) return result;
+  // 已交给老师的答卷只允许成功结账或老师主动重新排队，不能被并发的迟到失败
+  // 重新降级成“稍后自动重试”，否则看门狗会越过人工核对这一道闸。
+  const heldForTeacher = rec.writebackManualReview;
+  if (heldForTeacher) {
+    return { ...result, retryScheduled: false, manualReview: true,
+      attempts: Number(heldForTeacher.attempts) || 0,
+      maxAutoAttempts: WritebackRetryPolicy.MAX_AUTO_ATTEMPTS,
+      manualReason: heldForTeacher.reason || 'requires-teacher' };
+  }
+  const before = Number(rec.writebackRetry && rec.writebackRetry.attempts) || 0;
+  const verdict = WritebackRetryPolicy.decide(before, result);
+  if (verdict.action === 'settle') return result;
+  const at = new Date().toISOString();
+  const code = String(result.code || (verdict.action === 'manual' ? 'writeback-manual' : 'writeback-retryable'));
+  const errorText = String(result.error || '回写暂未确认成功').slice(0, 500);
+  // 适配器明确证实尚未点“提交分数”：清掉在途标记，下次无需白等30秒的静默窗口。
+  if (result.effect === 'none') delete rec.writebackPending;
+  if (verdict.action === 'manual') {
+    rec.writebackManualReview = { at, code, error: errorText, attempts: verdict.attempts, reason: verdict.reason };
+    delete rec.writebackRetry;
+    saveSession(session);
+    return { ...result, retryScheduled: false, manualReview: true,
+      attempts: verdict.attempts, maxAutoAttempts: WritebackRetryPolicy.MAX_AUTO_ATTEMPTS, manualReason: verdict.reason };
+  }
+  const delayMs = Math.max(0, Number(verdict.delayMs) || 0);
+  rec.writebackRetry = { attempts: verdict.attempts, lastAt: at, lastCode: code,
+    nextRetryAt: new Date(Date.now() + delayMs).toISOString(),
+    lastError: errorText.slice(0, 240), lastEffect: String(result.effect || 'unknown') };
+  saveSession(session);
+  return { ...result, retryScheduled: true, manualReview: false,
+    attempts: verdict.attempts, maxAutoAttempts: WritebackRetryPolicy.MAX_AUTO_ATTEMPTS,
+    retryReason: verdict.reason, nextRetryAt: rec.writebackRetry.nextRetryAt, retryDelayMs: delayMs };
+}
+
+ipcMain.handle('session-writeback-manual-requeue', (e, p) => {
+  const session = currentSession();
+  if (!session) return { ok: false, error: '没有进行中的会话' };
+  const no = String((p && p.no) || '');
+  const rec = (session.records || []).find(r => String(r.no || '') === no);
+  if (!rec) return { ok: false, error: '未找到该答卷' };
+  if (rec.offlineState !== OFFLINE_GRADED || !rec.writebackManualReview) {
+    return { ok: false, error: '这份答卷已不在待老师核对的回写列表里，请刷新后查看最新状态' };
+  }
+  // 老师已核对：从新的三次预算开始；保留可能尚未入账的 writebackPending，
+  // 下次仍先读网站当前分，已落库只结账，不会把同一个分数重复提交。
+  delete rec.writebackManualReview;
+  delete rec.writebackRetry;
+  delete rec.reviewNote;
+  delete rec.reviewNoteAt;
+  saveSession(session);
+  return { ok: true, no, maxAutoAttempts: WritebackRetryPolicy.MAX_AUTO_ATTEMPTS };
+});
+
 async function zhixueReviewRescore(payload) {
   if (!gradingWin || gradingWin.isDestroyed()) return { handled: true, ok: false, error: '受控窗口未打开' };
   const adapter = gradingSiteAdapter();
@@ -14318,7 +14427,8 @@ async function zhixueReviewRescore(payload) {
     const submitted = await submitScoreToSite({ score, review: true, identity: bound });
     if (!submitted || !submitted.ok) {
       // 不锁任务：下一次重试会先按绑定身份读网站当前分数。已落库则直接结账，未落库才可重试提交。
-      return { handled: true, ok: false, code: 'review-submit-unconfirmed', error: '智学网回评提交没有确认成功，可再点继续重试：' + ((submitted && submitted.error) || '未知错误'), row };
+      return { handled: true, ok: false, code: 'review-submit-unconfirmed', error: '智学网回评提交没有确认成功：' + ((submitted && submitted.error) || '未知错误'), row,
+        effect: (submitted && submitted.effect) || 'unknown', submitted: !!(submitted && submitted.effect !== 'none') };
     }
     // 只做一次必要确认：按绑定身份打开这条记录，提交分数，等界面稳定回读目标分。
     // 首次保留完整窗口，已失败过的重试缩短等待。
@@ -14572,7 +14682,11 @@ async function zhixueManualReviewGrade(payload) {
   }
 }
 
-ipcMain.handle('site-zhixue-review', async (e, payload) => withSiteManualReviewLock(() => zhixueReviewRescore(payload)));
+ipcMain.handle('site-zhixue-review', async (e, payload) => withSiteManualReviewLock(async () => {
+  const session = currentSession();
+  const result = await zhixueReviewRescore(payload);
+  return recordZhixueRescoreOutcome(session, payload, result);
+}));
 ipcMain.handle('site-review-evidence', async (e, payload) => withSiteManualReviewLock(() => zhixueManualReviewEvidence(payload)));
 ipcMain.handle('site-review-manual-grade', async (e, payload) => withSiteManualReviewLock(() => zhixueManualReviewGrade(payload)));
 ipcMain.handle('site-review-inventory', async () => {

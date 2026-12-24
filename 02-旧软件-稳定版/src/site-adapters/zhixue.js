@@ -414,7 +414,7 @@
     if (op === 'fillScore') {
       refresh();
       const inp = questionInput();
-      if (!inp) return { ok: false, error: '未找到智学网得分输入框' };
+      if (!inp) return { ok: false, error: '未找到智学网得分输入框', effect: 'none' };
       const v = String(arg == null ? '' : arg);
       try { inp.focus(); } catch (e) {}
       try {
@@ -429,7 +429,7 @@
     if (op === 'submitScore') {
       refresh();
       const inp = questionInput();
-      if (!inp) return { ok: false, error: '未找到智学网得分输入框' };
+      if (!inp) return { ok: false, error: '未找到智学网得分输入框', effect: 'none' };
       const val = arg && typeof arg === 'object' ? arg.score : arg;
       const v = String(val == null ? '' : val);
       const isReview = !!(arg && typeof arg === 'object' && arg.review === true);
@@ -437,10 +437,12 @@
       let guardedIdentity = null;
       if (isReview && arg && typeof arg === 'object' && arg.identity) {
         guardedIdentity = reviewIdentityWant(arg.identity);
-        if (!guardedIdentity) return { ok: false, code: 'identity-unbound', error: '提交缺少绑定身份，拒绝写入' };
+        if (!guardedIdentity) return { ok: false, code: 'identity-unbound', error: '提交缺少绑定身份，拒绝写入', effect: 'none' };
         const cur = qa('li[name="reMarkTopic"]').find(el => el.classList && el.classList.contains('cur'));
         const hit = reviewPageHasIdentity(guardedIdentity);
-        if (!cur || !hit.ok || hit.rowNo !== Number(reviewRowNo(cur))) return { ok: false, code: 'review-selection-changed', error: '提交前网站选中行已不是老师核对的考生，已停止写入' };
+        if (!cur || !hit.ok || hit.rowNo !== Number(reviewRowNo(cur))) return { ok: false, code: 'review-selection-changed', error: '提交前网站选中行已不是老师核对的考生，已停止写入',
+          guard: 'before-fill', effect: 'none', submitted: false,
+          observed: { selectedRow: cur ? reviewRowNo(cur) : '', boundRow: hit.ok ? hit.rowNo : null, identityCheck: hit.ok ? 'ok' : (hit.code || hit.error || 'failed') } };
       }
       try {
         const setter = Object.getOwnPropertyDescriptor(W.HTMLInputElement.prototype, 'value').set;
@@ -454,13 +456,16 @@
         const hitNow = reviewPageHasIdentity(guardedIdentity);
         const inpNow = questionInput();
         if (!curNow || !hitNow.ok || hitNow.rowNo !== Number(reviewRowNo(curNow)) || !inpNow || Math.abs(Number(inpNow.value) - Number(v)) > 0.001) {
-          return { ok: false, code: 'review-selection-changed', error: '提交前网站选中行或分数输入发生变化，已停止写入' };
+          return { ok: false, code: 'review-selection-changed', error: '提交前网站选中行或分数输入发生变化，已停止写入',
+            guard: 'after-fill', effect: 'none', submitted: false,
+            observed: { selectedRow: curNow ? reviewRowNo(curNow) : '', boundRow: hitNow.ok ? hitNow.rowNo : null,
+              identityCheck: hitNow.ok ? 'ok' : (hitNow.code || hitNow.error || 'failed'), inputId: inpNow ? String(inpNow.id || '') : '', inputValue: inpNow ? String(inpNow.value) : null, expectedValue: v } };
         }
       }
       const btn = q('#bnt_save') || qa('button').find(b => txt(b).replace(/\s+/g, '') === '提交分数');
-      if (!btn) return { ok: false, error: '未找到智学网「提交分数」按钮' };
+      if (!btn) return { ok: false, error: '未找到智学网「提交分数」按钮', effect: 'none' };
       const beforeSubmitKey = paperKey();
-      try { btn.click(); } catch (e) { return { ok: false, error: '点击提交分数失败：' + (e && e.message) }; }
+      try { btn.click(); } catch (e) { return { ok: false, error: '点击提交分数失败：' + (e && e.message), effect: 'none' }; }
       // 回评只更新“阅卷记录”这一行的分数，不会像普通阅卷那样自动换到下一张卷。
       // 原逻辑在回评时也套用换卷轮询，点提交后白等 180+700ms；随后 reviewConfirm
       // 本来就会等待异步回读并点“继续重阅”。这里回评只让出很短的一次 DOM 更新，

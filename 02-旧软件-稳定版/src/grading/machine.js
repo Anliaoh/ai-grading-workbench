@@ -225,6 +225,10 @@
         if (!finiteScore(rec.offlineScore)) return ignored('score-required');
         bump(rec);
         clearProof(rec);
+        // 新的一次评分或重判是新的回写任务：旧分数的重试次数、待老师标记和在途标记不能沿用。
+        delete rec.writebackRetry;
+        delete rec.writebackManualReview;
+        delete rec.writebackPending;
         rec.offlineState = STATES.GRADED;
         changed = true;
         return done();
@@ -244,6 +248,9 @@
         bump(rec);
         rec.offlineState = STATES.RESCORED;
         setProof(rec, kind, nowAt, event.by ? { by: String(event.by) } : null);
+        delete rec.writebackRetry;
+        delete rec.writebackManualReview;
+        delete rec.writebackPending;
         changed = true;
         return done();
       }
@@ -273,6 +280,9 @@
         rec.score = finalScore;
         rec.offlineState = STATES.RESCORED;
         setProof(rec, kind, nowAt);
+        delete rec.writebackRetry;
+        delete rec.writebackManualReview;
+        delete rec.writebackPending;
         changed = true;
         return done();
       }

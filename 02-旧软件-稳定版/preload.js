@@ -108,6 +108,7 @@ contextBridge.exposeInMainWorld('api', {
   sessionCorrect: (p) => ipcRenderer.invoke('session-correct', p),
   sessionReviewScore: (p) => ipcRenderer.invoke('session-review-score', p),
   sessionOfflineScore: (p) => ipcRenderer.invoke('session-offline-score', p),
+  sessionWritebackManualRequeue: (p) => ipcRenderer.invoke('session-writeback-manual-requeue', p),
   sessionHardOpinion: (p) => ipcRenderer.invoke('session-hard-opinion', p),
   sessionDropRecord: (p) => ipcRenderer.invoke('session-drop-record', p),
   sessionReviewUndo: (p) => ipcRenderer.invoke('session-review-undo', p),

@@ -1481,7 +1481,13 @@ function applyLiveStats(st) {
       const todoN = Math.max(0, Number(cv.todo) || 0);
       const jobs = [];
       if (Number(cv.queued) > 0) jobs.push(`待AI判 ${Number(cv.queued)}`);
-      if (Number(cv.awaitingRescore) > 0) jobs.push(`待回写 ${Number(cv.awaitingRescore)}`);
+      const awaitingNow = Number(cv.awaitingRescore) || 0;
+      const retryingNow = Math.min(awaitingNow, Number(cv.autoRetry) || 0);
+      const manualNow = Math.min(Math.max(0, awaitingNow - retryingNow), Number(cv.manualReview) || 0);
+      const plainAwaiting = Math.max(0, awaitingNow - retryingNow - manualNow);
+      if (retryingNow > 0) jobs.push(`自动重试 ${retryingNow}`);
+      if (manualNow > 0) jobs.push(`待核对回写 ${manualNow}`);
+      if (plainAwaiting > 0) jobs.push(`待回写 ${plainAwaiting}`);
       if (hardNow > 0) jobs.push(`难卷 ${hardNow}`);
       if (tailNow > 0) jobs.push(`尾卷 ${tailNow}`);
       const rest = Math.max(0, todoN - Number(cv.queued || 0) - Number(cv.awaitingRescore || 0) - hardNow - tailNow);
@@ -2668,7 +2674,7 @@ async function waitReviewScoreAfterSubmit(rowId, wantScore, timeoutMs) {
     error: '回评后分值未确认'
   };
 }
-async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint) {
+async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint, autoRescore = false) {
   let silentOn = false;
   try {
     // 静默模式：整个回评链路都在后台受控窗口执行，老师桌面上不出现网站窗口
@@ -2687,7 +2693,7 @@ async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint) {
           return { ok: false, code: 'identity-api-missing', error: '回写身份核对接口未加载，已禁止按旧行号猜着改分；请更新并重启软件' };
         }
         // 目标学生由主进程从记录的交卷时绑定身份决定；已阅数/本地序号不再参与。
-        const zx = await window.api.siteZhixueReview({ no, score });
+        const zx = await window.api.siteZhixueReview({ no, score, autoRescore: !!autoRescore });
         if (zx && zx.handled) return zx;
         return { ok: false, code: 'identity-review-unhandled', error: '智学网回评未通过身份核对入口处理，已停止，未改动分数' };
       }
@@ -5733,6 +5739,7 @@ function renderSession() {
   // gateBanner 本身保留，仍用于真闸门（试阅/抽检/难卷/尾卷）提示。
   renderGateTable(v);
   renderPendingReviews();
+  renderWritebackManualReviews();
   renderRecords();
   // 老师 2026-12-03 22:36：「辅助批阅模式」按钮用渐变色显示两个进度——
   // 红框进度 + 判分进度，基准 = 已过卷数（= 辅助批阅全部记录数，不是 total）。
@@ -6972,6 +6979,53 @@ function renderPendingReviews(force) {
     const k = String(el.dataset.no) + '|' + el.className;
     if (saved[k] != null) el.value = saved[k];
   });
+}
+
+// 自动回写有限重试的终点：不是删记录、不是假装成功，而是把同一份答卷摆到老师面前。
+// 列表直接读主进程已经落盘的 writebackManualReview；点“已核对”才清标记给新的三次预算。
+function renderWritebackManualReviews() {
+  const panel = $('writebackManualPanel');
+  const body = $('writebackManualBody');
+  if (!panel || !body) return;
+  const rows = ((currentSession && currentSession.records) || []).filter(r =>
+    r && r.offlineState === 'graded' && r.writebackManualReview);
+  panel.hidden = rows.length === 0;
+  if (!rows.length) {
+    body.innerHTML = '<tr><td colspan="5" class="empty">暂无待核对的回写</td></tr>';
+    return;
+  }
+  body.innerHTML = rows.map(r => {
+    const m = r.writebackManualReview || {};
+    const tried = Number(m.attempts) || 0;
+    const how = m.reason === 'requires-teacher'
+      ? `需你核对（停在第 ${tried} 次）`
+      : `已自动尝试 ${tried}/${Number(window.WritebackRetryPolicy && window.WritebackRetryPolicy.MAX_AUTO_ATTEMPTS) || 3} 次`;
+    return `<tr data-manual-no="${esc(r.no)}">`
+      + `<td><b>${esc(r.no)}</b><div class="pending-reason">本地分数和原卷保留，网站实际分数待核对</div></td>`
+      + `<td><b>${esc(r.offlineScore)}</b> 分</td>`
+      + `<td>${esc(how)}</td>`
+      + `<td><div class="pending-reason" title="${esc(m.error || '')}">${esc(String(m.error || '未确认成功').slice(0, 180))}</div></td>`
+      + `<td><button class="btn tiny" type="button" data-act="manual-requeue" data-no="${esc(r.no)}">已核对，重试回写</button></td>`
+      + '</tr>';
+  }).join('');
+  body.onclick = async (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-act="manual-requeue"]') : null;
+    if (!btn || btn.disabled) return;
+    const no = btn.getAttribute('data-no') || '';
+    btn.disabled = true;
+    btn.textContent = '正在重新排队…';
+    try {
+      const rr = await window.api.sessionWritebackManualRequeue({ no });
+      if (!rr || !rr.ok) {
+        toast((rr && rr.error) || '重新排队失败', true);
+      } else {
+        toast('已重新排队：下一次先只读核对网站实际分数，已一致会直接结账，不会重复提交');
+      }
+    } catch (err) {
+      toast('重新排队失败：' + ((err && err.message) || err), true);
+    }
+    await refreshSession();
+  };
 }
 
 // 老师 2026-12-02 12:15：难卷列表/核对答卷都分页，5 份一页；换页跳回表头（同历史记录）。
@@ -9540,7 +9594,7 @@ async function offlineRescoreBatchImpl(limit) {
       // 单份回评最长 150 秒：正常一份是「开面板 1.2s + 认行 0.5s + 填分提交 1s」不到 5 秒；
       // 超过 150 秒一定是某一步的网页 promise 没回来（定位逐张比对也会在这里被截断），
       // 与其为了这一份把整轮挂死，不如记成失败、继续下一份。
-      const rr = await withTimeout(siteReviewRescore(it.no, it.score, rec, true), 150000, '回评' + String(it.no).slice(0, 8));
+      const rr = await withTimeout(siteReviewRescore(it.no, it.score, rec, true, undefined, true), 150000, '回评' + String(it.no).slice(0, 8));
       r = rr && rr.__timeout
         ? { ok: false, code: 'review-call-timeout', localUncertain: true, error: '回评调用等待超时，主进程操作是否已提交尚不确定；已锁定写回，不能自动重试' }
         : rr;
@@ -9560,8 +9614,20 @@ async function offlineRescoreBatchImpl(limit) {
       st.stopped = String(r.error || '回写提交后的全表核对未通过，已锁定自动回写');
       break;
     }
+    if (r && !r.ok && r.manualReview) {
+      // 主进程已把“有限自动重试已耗尽/必须老师判断”的标记持久化在答卷上。
+      // 这里只如实报出这份，不能再调用 failNote 把它改记成可自动重来的普通失败，
+      // 也不能用空行规则删除记录。老师核对后可在面板里主动重新排队。
+      st.fail++;
+      st.manualCount = (st.manualCount || 0) + 1;
+      st.failItems = st.failItems || [];
+      if (st.failItems.length < 20) st.failItems.push({ no: it.no, secret: it.paperSecret,
+        attempts: r.attempts, manual: true, error: String(r.error || '需要老师核对网站实际分数').slice(0, 120) });
+      continue;
+    }
     if (r && !r.ok && /^(identity-|site-review-identity-|review-inventory)/.test(String(r.code || ''))) {
-      // 目标学生无法证明时绝不再猜行号，也不把这种保护性停下记成一份“失败回写”去递增代号。
+      // 非自动预算路径的身份错误仍立即停批，绝不猜行号；自动路径已经由主进程
+      // 记到具体答卷并返回 manualReview，必须优先归到上面那份待老师核对清单。
       st.identityBlocked = true;
       st.identityCode = r.code;
       st.stopped = String(r.error || '网站阅卷身份核对失败');
@@ -9588,31 +9654,22 @@ async function offlineRescoreBatchImpl(limit) {
     } else {
       st.fail++;
       const msg = String((r && r.error) || '');
-      // 第一次「网站没收录」先留着：0 分行可能晚几十秒才出现（实测 414609268）。
-      // 第二次仍然找不到，就按老师的要求把这条记录移除：0 分没固定住，网站不会再把它分给老师，
-      // 留在会话里只会让进度永远差一份。移除前 session-drop-record 还会再校验一次结论。
-      const isNoRow = /不在批阅记录里|没有提交成功|网站没有它可改/.test(msg);
-      const hadNoRow = /不在批阅记录里|没有提交成功|网站没有它可改/.test(String(rec.reviewNote || ''));
-      if (isNoRow && hadNoRow) {
-        let d = null;
-        try { d = await window.api.sessionDropRecord({ no: it.no }); } catch (e) { d = null; }
-        if (d && d.ok) {
-          st.fail--;
-          st.dropped++;
-          st.consecutiveFail = 0;
-          continue;
-        }
-      }
+      if (r && r.retryScheduled) st.retryCount = (st.retryCount || 0) + 1;
+      // 不再按“第二次找不到行就删除答卷”处理：有限重试预算由主进程管理，
+      // 到点后自动尝试；耗尽后仍保留答卷和分数交老师，不丢进度、不伪造成功。
       // 把失败原因写进这条记录：老师点开这一份就能看到「为什么没写进去、该手工做什么」，
       // 不然只剩一条 count 级的 toast，回头根本对不上是哪几份。
       try { await window.api.sessionOfflineScore({ no: it.no, failNote: msg, generation: it.generation }); } catch (e) {}
       // 只有「回评面板本身进不去」才整批停下（后面每份都会一样失败）。
       // 「这一份在批阅记录里找不到密号 / 不在列表里 / 点开不是这一份」都是个体的卷的问题，
       // 不该拖累同批其它卷 —— 记成失败继续往下写，最后如实报给老师手工处理。
-      if (/打不开回评|定位回评记录失败/.test(msg)) { st.stopped = msg; break; }
+      if (!(r && r.retryScheduled) && /打不开回评|定位回评记录失败/.test(msg)) { st.stopped = msg; break; }
       st.failItems = st.failItems || [];
-      if (st.failItems.length < 20) st.failItems.push({ no: it.no, secret: it.paperSecret, error: msg.slice(0, 80) });
+      if (st.failItems.length < 20) st.failItems.push({ no: it.no, secret: it.paperSecret,
+        attempts: r && r.attempts, maxAutoAttempts: r && r.maxAutoAttempts,
+        retryScheduled: !!(r && r.retryScheduled), nextRetryAt: r && r.nextRetryAt, error: msg.slice(0, 80) });
       // 连续失败太多说明整条链坏了，别再空跑
+      if (r && r.retryScheduled) continue;
       st.consecutiveFail = (st.consecutiveFail || 0) + 1;
       if (st.consecutiveFail >= 3) { st.stopped = '连续 3 份回评失败，先停下：' + msg.slice(0, 60); break; }
       continue;
@@ -10590,14 +10647,22 @@ async function offlineStep(paper) {
       await sleep(1200);
       return 'continue';
     }
-    if (st.done) toast(`离线录分：已写回 ${st.done} 份` + (st.fail ? `，${st.fail} 份没写进去` : ''));
+    const manualCount = Number(st.manualCount) || 0;
+    const retryCount = Number(st.retryCount) || 0;
+    if (st.done || retryCount || manualCount) toast(`离线录分：已写回 ${st.done || 0} 份`
+      + (retryCount ? `，${retryCount} 份稍后自动重试` : '')
+      + (manualCount ? `，${manualCount} 份待你核对回写` : ''));
     if (st.dropped) toast(`${st.dropped} 份网站没有收录（0 分没固定住），已从本轮记录移除`, true);
-    // 失败的那几份要报「叫什么、为什么」，只报个数字老师没法处理：
-    // 绝大多数是当初 0 分没交上、网站上压根不在回评列表里，只能老师手工补提交。
     if (st.fail && (st.failItems || []).length) {
-      const first = st.failItems[0];
-      toast(`${st.fail} 份没写进去：卷号 ${first.secret || first.no} ${String(first.error || '').slice(0, 40)}`
-        + '；这类多半是当初 0 分没交上，需要老师在网站上手工提交', true);
+      const firstManual = st.failItems.find(x => x.manual);
+      const firstRetry = st.failItems.find(x => x.retryScheduled);
+      if (firstManual) toast(`回写需你核对：卷号 ${firstManual.secret || firstManual.no} 已自动尝试 ${firstManual.attempts || 0} 次仍未确认；`
+        + String(firstManual.error || '').slice(0, 70) + '。本地分数保留了，请核对后在工作台点「已核对，重试回写」', true, 16000);
+      else if (firstRetry) toast(`回写暂时未确认成功：卷号 ${firstRetry.secret || firstRetry.no} 第 ${firstRetry.attempts || 1}/${firstRetry.maxAutoAttempts || 3} 次，稍后会自动重试`, true);
+      else {
+        const first = st.failItems[0];
+        toast(`回写未完成：卷号 ${first.secret || first.no} ${String(first.error || '').slice(0, 70)}`, true);
+      }
     }
     if (st.stopped) toast('离线补分中断：' + st.stopped + '；剩下的下次继续', true);
     await restoreMarkingView();

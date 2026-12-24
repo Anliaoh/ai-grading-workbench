@@ -293,6 +293,22 @@
         </div>
       </div>
 
+      <div class="panel" id="writebackManualPanel" hidden>
+        <div class="panel-head">
+          <h2>回写待你核对</h2>
+          <div class="toolbar"><span class="hint-inline">自动重试用完仍未确认写入的答卷，分数和原卷都保留着。请先在网站核对实际分数，再决定是否重新尝试；软件不会反复提交。</span></div>
+        </div>
+        <div class="table-wrap">
+          <table class="grid" id="writebackManualTable">
+            <thead><tr>
+              <th style="width:28%">答卷</th><th style="width:90px">本地分数</th>
+              <th style="width:120px">自动尝试</th><th>未确认原因</th><th style="width:175px">操作</th>
+            </tr></thead>
+            <tbody id="writebackManualBody"><tr><td colspan="5" class="empty">暂无待核对的回写</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
       <div class="panel">
         <div class="panel-head">
           <h2>待核对答卷</h2>
