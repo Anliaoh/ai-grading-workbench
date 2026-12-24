@@ -41,6 +41,9 @@ test('Shangjin count and score adapters match the real page format without shari
   assert.match(op, /已阅\\s\*量\?\\s\*\[:：\]/);
   assert.match(op, /planned/);
   assert.match(op, /question-mismatch/);
+  // 阅卷页的“计划量”不是分发量/总份数，绝不能把它塞进 totalPapers。
+  assert.doesNotMatch(op, /if\s*\(!total\s*&&\s*isView\(\)\)\s*total\s*=\s*planned/);
+  assert.match(op, /totalPapers:\s*total,\s*planned/);
   const generic = require('../02-旧软件-稳定版/src/grading/collect-count.js');
   assert.deepEqual(generic.classifyReadCount(3, 4), { ok: true, accepted: true, readCount: 4 });
   assert.deepEqual(generic.classifyReadCount(3, 5), {

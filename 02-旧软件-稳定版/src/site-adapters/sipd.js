@@ -88,13 +88,12 @@
       let planned = 0;
       const row = onList ? t.match(/(\d+)\s+(\d+)\s*[（(]分发(?:中|结束)[）)]\s*(\d+)/) : null;
       if (row) { planned = Number(row[1]); total = Number(row[2]); read = Number(row[3]); }
-      // 阅卷页只显示“计划量: 990”，不显示分发量；通用已阅量收据需要 0<总数 的边界，
-      // 这里保留计划量作为额度上界，不把它改名叫分发量或任务份数。实际任务份数仍取任务表/配置。
+      // 阅卷页只显示“计划量: 990”，不显示分发量。计划量只是额度上界，绝不能冒充
+      // 任务份数：totalPapers 只在任务列表读到“分发阅卷量”时返回，阅卷页保持 0。
       if (!planned) {
         const pm = t.match(/计划量\s*[:：]?\s*(\d+)/);
         if (pm) planned = Number(pm[1]);
       }
-      if (!total && isView()) total = planned;
       if (!total) {
         const m = t.match(/分发阅卷量\s*[:：]?\s*(\d+)/);
         if (m) total = Number(m[1]);

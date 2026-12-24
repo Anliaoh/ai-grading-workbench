@@ -1010,7 +1010,9 @@ async function readSiteAssignment(reuseOpenWindow = false) {
   // 锁住会让 task-info 的461永远同步不进 config（老师 23:08 实测「还是487」的根因）。
   const isTaskListRead = !!found.taskList;
   const freshTotal = Number(found.totalPapers) || 0;
-  const perQuestionTotal = !!currentSiteAdapter() && !isTaskListRead && freshTotal > 0;
+  // 只有智学网的单题阅卷页给出本题任务量。上进阅卷页的 totalPapers=0，
+  // “计划量”只存在 planned，不可进入总份数；上进总份数只认任务表分发量。
+  const perQuestionTotal = currentSiteAdapter()?.id === 'zhixue' && !isTaskListRead && freshTotal > 0;
   // 任务列表页的分发量最权威，直接写；阅卷页的计划量只在没有任何值时兜底
   // 智学网单题：任务列表是整场合计（如 445），阅卷页顶栏才是当前单题任务量（如 89），
   // 进答题卡后必须用阅卷页的单题份数覆盖列表合计，否则留尾点/收集上限全错。
@@ -10007,20 +10009,24 @@ async function syncSiteTaskList(force) {
   try {
     const d = await window.api.siteNoteDistributed(Number(r.totalPapers));
     if (!stillSameSession()) return;
-    if (d && d.changed) {
-      // F263（老师 23:36「分发量实时同步会改变」+「自动跟着变」）：分发量变了，总份数自动跟着变。
-      // 总份数口径=分发量（老师拍板），不再"只提示不改、要老师去第2步重读"。
-      cfg.totalPapers = d.to;
+    // F263：分发量是总份数的唯一权威；它变了要跟着改。若任务表已经是新分发量、
+    // 但本地被别的路径（例如阅卷页计划量）写偏，也必须按任务表校正回来。
+    const authoritativeTotal = Number(r.totalPapers) > 0 ? Number(r.totalPapers) : 0;
+    const drifted = authoritativeTotal > 0 && Number(cfg.totalPapers) !== authoritativeTotal;
+    if (drifted || (d && d.changed)) {
+      cfg.totalPapers = authoritativeTotal || (d && d.to) || cfg.totalPapers;
       try { await window.api.writeConfig(cfg); } catch (e) {}
       await refreshStats(true);
       // F291：本任务已 done 后分发量又变大 = 网站追加了新卷，还有阅卷任务没完成。
       // 不自动改 phase、不自动续跑（老师拍板「提示确认再续」）——记下待续份数，
       // 主按钮变「网站新增N份·点此继续」，老师点它、确认后才跳新建任务向导。
-      if (currentView && currentView.phase === 'done' && d.to > d.from) {
+      if (d && d.changed && currentView && currentView.phase === 'done' && d.to > d.from) {
         resumeExtraPapers = Math.max(resumeExtraPapers || 0, d.to - d.from);
         toast(`网站新增了 ${d.to - d.from} 份待判卷！点主按钮「继续批改」接着判（旧任务成绩已保留）`, false, 9000);
-      } else {
+      } else if (d && d.changed) {
         toast(`网站分发阅卷量从 ${d.from} 变为 ${d.to} 份，总份数已自动更新`, false, 6000);
+      } else {
+        toast(`已按任务表现行分发量校正总份数为 ${cfg.totalPapers} 份（阅卷页计划量不计入）`, false, 6000);
       }
       try { updateStartButton(); } catch (e) {}
     }
@@ -10365,7 +10371,9 @@ async function readCollectCountStatus(waitMs) {
       else if (st.loginPage || st.stage === 'login') return { ok: false, error: '阅卷网站需要重新登录' };
       else {
         const read = Number(st.readCount);
-        const total = Number(st.totalPapers);
+        // 上进阅卷页只有计划量（仅作为已阅数合法性的上界）；任务份数仍由任务表分发量负责，
+        // 这里的 total 只供收据校验，不回写 cfg.totalPapers。
+        const total = Number(st.totalPapers) > 0 ? Number(st.totalPapers) : Number(st.planned);
         const valid = st.ready === true && st.hasPaper === true && Number.isInteger(read) && read >= 0
           && Number.isInteger(total) && total > 0 && read <= total;
         if (!valid) { candidate = null; last = { ok: false, error: '阅卷页还在加载，暂时读不到有效的已阅数' }; }
