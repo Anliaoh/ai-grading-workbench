@@ -10478,8 +10478,17 @@ function mergeAbandonedSameQuestionSessions(s) {
     if (!s || !s.config || !fs.existsSync(SESSIONS_DIR)) return 0;
     const q = String(s.config.selectedTaskNo || '').trim();
     const examId = String(s.config.examTaskId || '').trim();
-    if (!q || !examId) return 0;
+    if (!q) return 0;
     const wantTitle = '第' + q + '题';
+    // 上进 adapter 的 paperTitle 是页头「第20（3-4）」，不带末尾「题」；
+    // 智学仍用「第N题」。两个都是同一道题，不能因为后缀不同漏接或误接。
+    const acceptedTitles = new Set([wantTitle, '第' + q]);
+    const siteHostOf = u => { try { return new URL(String(u || '')).hostname.toLowerCase().replace(/^www\./, ''); } catch (e) { return ''; } };
+    const sameSiteAndSubject = (o, cur) => {
+      const a = siteHostOf(cur.siteUrl), b = siteHostOf(o.config && o.config.siteUrl);
+      return !!a && a === b
+        && String(cur.subject || '').trim() === String((o.config && o.config.subject) || '').trim();
+    };
     const currentFile = safeName(s.id) + '.json';
     const candidates = [];
     for (const fn of fs.readdirSync(SESSIONS_DIR)) {
@@ -10487,20 +10496,31 @@ function mergeAbandonedSameQuestionSessions(s) {
       const o = readJson(path.join(SESSIONS_DIR, fn), null);
       if (!o || !Array.isArray(o.records) || !o.records.length) continue;
       const oc = o.config || {};
-      if (String(oc.examTaskId || '').trim() !== examId) continue;
-      if (o.archived || o.phase === 'done') continue;
+      // 默认只接同场考试的遗留会话。上进真实过卷产生的零分占位，若明确标了
+      // carryoverPending，可跨会话接进同站、同科、同题的新任务；该标记只能由
+      // 运维/测试在确认这些占位确实计入网站已阅量后写入，普通归档任务绝不参与。
+      const explicitCarry = o.carryoverPending === true && !o.carryoverConsumedAt;
+      if (explicitCarry) {
+        if (!sameSiteAndSubject(o, s.config)) continue;
+      } else {
+        if (!examId || String(oc.examTaskId || '').trim() !== examId) continue;
+        if (o.archived || o.phase === 'done') continue;
+      }
       // 旧会话的 selectedTaskNo 可能被全局配置后来改写过，不能单独信它；
       // 以各卷保存的题目标题判断它究竟属于哪一题（第18题不能补进第19题）。
       const titles = new Set(o.records.map(r => String((r && r.paperTitle) || '').trim()).filter(Boolean));
-      if (!titles.has(wantTitle) || [...titles].some(t => t !== wantTitle)) continue;
-      candidates.push({ o, fn });
+      if (!titles.size || [...titles].some(t => !acceptedTitles.has(t))) continue;
+      candidates.push({ o, fn, explicitCarry });
     }
     candidates.sort((a, b) => String(a.o.createdAt || '').localeCompare(String(b.o.createdAt || '')));
     let added = 0;
     const have = new Set((s.records || []).map(r => String((r && r.no) || '')).filter(Boolean));
     const dstImgDir = sessionImagesDirFor(s.id);
-    for (const { o, fn } of candidates) {
-      const add = o.records.filter(r => r && r.no && !have.has(String(r.no)));
+    for (const { o, fn, explicitCarry } of candidates) {
+      const eligible = explicitCarry
+        ? o.records.filter(r => r && r.no && r.siteSubmitState === 'submitted' && r.offlineState === 'wait' && Number(r.score) === 0)
+        : o.records.filter(r => r && r.no);
+      const add = eligible.filter(r => !have.has(String(r.no)));
       if (!add.length) continue;
       const srcImgDir = sessionImagesDirFor(o.id);
       try { fs.mkdirSync(dstImgDir, { recursive: true }); } catch (e) {}
@@ -10523,6 +10543,7 @@ function mergeAbandonedSameQuestionSessions(s) {
         o.archived = true;
         o.mergedInto = s.id;
         o.mergedAt = new Date().toISOString();
+        if (explicitCarry) { o.carryoverPending = false; o.carryoverConsumedAt = o.mergedAt; }
         writeJson(path.join(SESSIONS_DIR, fn), sessionForDisk(o));
       } catch (e) {}
     }

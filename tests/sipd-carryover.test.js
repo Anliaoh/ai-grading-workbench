@@ -1,0 +1,106 @@
+// 晚安测试必须接回正式任务：28 份上进真实零分占位是已发生过卷，
+// 不是可丢弃的本地缓存。用真实 main.js 提取出的合并函数验证接线规则。
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const ROOT = path.join(__dirname, '..', '02-旧软件-稳定版');
+const MAIN = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
+const start = MAIN.indexOf('function mergeAbandonedSameQuestionSessions(s) {');
+const end = MAIN.indexOf("\nipcMain.handle('session-new'", start);
+assert.ok(start > 0 && end > start, '必须能从真实主进程源找到合并函数');
+// 主函数最外层用 catch 返回0保护正式运行；测试时把该兜底改成直接抛出，
+// 否则一次桩遗漏只会伪装成“没有可合并的旧任务”。
+const source = MAIN.slice(start, end).replace('} catch (e) { return 0; }', '} catch (e) { throw e; }');
+
+function harness() {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'sipd-carry-'));
+  const sessions = path.join(base, 'sessions');
+  fs.mkdirSync(sessions);
+  const images = id => path.join(base, 'images', id);
+  const safeName = s => String(s).replace(/[^\w\u4e00-\u9fff-]+/g, '_');
+  const readJson = (p, fallback) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch (e) { return fallback; } };
+  const writeJson = (p, o) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, JSON.stringify(o)); return o; };
+  const ctx = vm.createContext({
+    fs, path, SESSIONS_DIR: sessions, URL, safeName, readJson, writeJson,
+    sessionImagesDirFor: images, sessionForDisk: o => o,
+  });
+  const merge = vm.runInContext('(' + source + ')', ctx);
+  const put = o => writeJson(path.join(sessions, safeName(o.id) + '.json'), o);
+  return { base, merge, put, images, cleanup: () => fs.rmSync(base, { recursive: true, force: true }) };
+}
+const sipdCfg = { siteUrl: 'https://www.sipd.cn/', subject: '生物', teacher: '王宇航', selectedTaskNo: '20（3-4）', siteReadCount: 28 };
+const rec = (i, extra = {}) => ({ no: '42' + String(1000000 + i), paperTitle: '第20（3-4）', siteSubmitState: 'submitted', offlineState: 'wait', score: 0, imageFile: `p${i}.png`, ...extra });
+const fresh = (id, cfg = sipdCfg) => ({ id, phase: 'trial', config: { ...cfg }, records: [] });
+
+test('上进真实过卷的28份零分占位接进同站同科同题的新任务，并保留原记录与原卷', () => {
+  const h = harness();
+  try {
+    const old = { id: 'tonight-sipd', phase: 'archived', archived: true, carryoverPending: true,
+      config: { ...sipdCfg }, records: Array.from({ length: 28 }, (_, i) => rec(i)) };
+    h.put(old);
+    fs.mkdirSync(h.images(old.id), { recursive: true });
+    for (let i = 0; i < 28; i++) fs.writeFileSync(path.join(h.images(old.id), `p${i}.png`), 'page-' + i);
+    const next = fresh('tomorrow-new');
+    assert.equal(h.merge(next), 28);
+    assert.equal(next.records.length, 28);
+    assert.deepEqual(next.records.map(r => r.no), old.records.map(r => r.no));
+    assert.ok(next.records.every(r => r.siteSubmitState === 'submitted' && r.offlineState === 'wait' && r.score === 0));
+    assert.equal(next.config.siteReadCount, 28);
+    const oldDisk = JSON.parse(fs.readFileSync(path.join(h.base, 'sessions', 'tonight-sipd.json'), 'utf8'));
+    assert.equal(oldDisk.carryoverPending, false);
+    assert.ok(oldDisk.carryoverConsumedAt);
+    assert.equal(oldDisk.mergedInto, 'tomorrow-new');
+    assert.equal(fs.readFileSync(path.join(h.images('tomorrow-new'), 'p27.png'), 'utf8'), 'page-27');
+  } finally { h.cleanup(); }
+});
+
+test('明确交接只搬真实submitted/wait零分占位；待定、已判真分、unknown不混入', () => {
+  const h = harness();
+  try {
+    const old = { id: 'tonight', archived: true, carryoverPending: true, config: { ...sipdCfg }, records: [
+      rec(1), rec(2),
+      rec(3, { offlineState: 'rescored', score: 5 }),
+      rec(4, { offlineState: 'undecided', siteSubmitState: 'unknown', score: null }),
+    ] };
+    h.put(old);
+    const next = fresh('new');
+    assert.equal(h.merge(next), 2);
+    assert.deepEqual(next.records.map(r => r.no), [rec(1).no, rec(2).no]);
+  } finally { h.cleanup(); }
+});
+
+test('普通归档、异站、异科、异题都不偷搬；一次性交接不会重复灌入下一场', () => {
+  const h = harness();
+  try {
+    h.put({ id: 'ordinary-archived', archived: true, config: { ...sipdCfg }, records: [rec(1)] });
+    h.put({ id: 'other-site', archived: true, carryoverPending: true, config: { ...sipdCfg, siteUrl: 'https://www.zhixue.com/' }, records: [rec(2)] });
+    h.put({ id: 'other-subject', archived: true, carryoverPending: true, config: { ...sipdCfg, subject: '化学' }, records: [rec(3)] });
+    h.put({ id: 'other-q', archived: true, carryoverPending: true, config: { ...sipdCfg, selectedTaskNo: '19' }, records: [rec(4, { paperTitle: '第19题' })] });
+    const one = fresh('one');
+    assert.equal(h.merge(one), 0);
+    const right = { id: 'right', archived: true, carryoverPending: true, config: { ...sipdCfg }, records: [rec(9)] };
+    h.put(right);
+    const two = fresh('two');
+    assert.equal(h.merge(two), 1);
+    const three = fresh('three');
+    assert.equal(h.merge(three), 0);
+    assert.equal(three.records.length, 0);
+  } finally { h.cleanup(); }
+});
+
+test('原有智学同场未完成会话的补回语义保留', () => {
+  const h = harness();
+  try {
+    const old = { id: 'old-zx', phase: 'trial', config: { siteUrl: 'https://www.zhixue.com/', subject: '生物', selectedTaskNo: '18', examTaskId: 'exam-1' },
+      records: [{ no: 'a', paperTitle: '第18题', siteSubmitState: 'submitted', offlineState: 'rescored', score: 5 }] };
+    h.put(old);
+    const next = fresh('next-zx', { siteUrl: 'https://www.zhixue.com/', subject: '生物', selectedTaskNo: '18', examTaskId: 'exam-1' });
+    assert.equal(h.merge(next), 1);
+    assert.equal(next.records[0].score, 5);
+    assert.equal(old.carryoverPending, undefined);
+  } finally { h.cleanup(); }
+});
