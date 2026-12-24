@@ -14298,6 +14298,18 @@ function bindAll() {
     // 但**前端全局 cfg 内存还是旧的826**——开跑时 collectConfig() 从 cfg.siteReadCount 读回826、
     // writeConfig 会话同步又覆盖回新 session → 假完成复发。用后端返回的清零 config 刷新全局并落盘。
     cfg = r.session.config;
+    // 真实新建任务先清空配置再 session-new；后端若接回了明确交接的旧任务上下文，
+    // 这里必须把接回的科/题/份数/网址写回向导，不能还停在已清空的旧内存显示。
+    try {
+      if (r.session.autoMergedRecords) {
+        materials = normalizeMaterials(cfg.materials);
+        assignment = Array.isArray(cfg.assignment) ? cfg.assignment.map(a => ({ no: a.no || '', title: a.title || '', fullScore: a.fullScore == null ? null : a.fullScore })) : [];
+        if ($('assignmentConfirm')) $('assignmentConfirm').checked = !!cfg.assignmentConfirmed;
+        if (typeof wsRenderAssignment === 'function') wsRenderAssignment();
+      }
+      fillWorkspaceForm();
+      renderWorkspace();
+    } catch (e) {}
     try { await window.api.writeConfig(cfg); } catch (e) {}
     currentSession = r.session;
     currentView = r.view;

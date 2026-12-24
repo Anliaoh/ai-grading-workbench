@@ -104,3 +104,30 @@ test('原有智学同场未完成会话的补回语义保留', () => {
     assert.equal(old.carryoverPending, undefined);
   } finally { h.cleanup(); }
 });
+
+test('真实新建任务向导传入空配置时仍接回28份，并恢复正式任务的份数/题号/科目标与收集期', () => {
+  const h = harness();
+  try {
+    const oldCfg = { ...sipdCfg, totalPapers: 937, assignment: [{ no: '20（3-4）', title: '', fullScore: 6 }],
+      assignmentConfirmed: true, offline: { enabled: true, lanes: 8, batchSize: 30, keepTail: 3, collectFirst: true } };
+    const old = { id: 'tonight-meta', phase: 'archived', archived: true, carryoverPending: true,
+      carryoverSite: 'sipd', carryoverQuestion: '20（3-4）', carryoverCount: 28,
+      offlinePhase: 'collect', config: oldCfg, records: Array.from({ length: 28 }, (_, i) => rec(i)) };
+    h.put(old);
+    fs.mkdirSync(h.images(old.id), { recursive: true });
+    for (let i = 0; i < 28; i++) fs.writeFileSync(path.join(h.images(old.id), `p${i}.png`), 'page-' + i);
+    const next = { id: 'wizard-new', phase: 'trial', offlinePhase: '', config: { siteUrl: '', subject: '', teacher: '', selectedTaskNo: '', totalPapers: 0, siteReadCount: 0, offline: {} }, records: [] };
+    assert.equal(h.merge(next), 28);
+    assert.equal(next.records.length, 28);
+    assert.equal(next.config.siteUrl, 'https://www.sipd.cn/');
+    assert.equal(next.config.subject, '生物');
+    assert.equal(next.config.teacher, '王宇航');
+    assert.equal(next.config.selectedTaskNo, '20（3-4）');
+    assert.equal(next.config.totalPapers, 937);
+    assert.equal(next.config.siteReadCount, 28);
+    assert.equal(next.offlinePhase, 'collect');
+    assert.equal(next.config.offline.collectFirst, true);
+    assert.equal(next.config.assignment[0].fullScore, 6);
+    assert.equal(h.merge({ id: 'later-different', config: { siteUrl: 'https://www.sipd.cn/', subject: '化学', selectedTaskNo: '20（3-4）' }, records: [] }), 0);
+  } finally { h.cleanup(); }
+});
