@@ -168,17 +168,33 @@
       for (const ev of ['input', 'change', 'blur']) { try { el.dispatchEvent(new own.Event(ev, { bubbles: true })); } catch (e) {} }
     };
     // 真站的 #btn_0_ok 每点一次都会直接调用 Mark.setMark 提交，没有防重复回执。
-    // 零分提交前优先取消勾选 0分确认；只有取消未生效、确认框真的出现时才点一次。
+    // 上进用 iCheck 包裹隐藏的 checkbox，直接 input.click() 不会改变 checked/界面状态；
+    // 过卷/写入前通过它自己的 iCheck('uncheck') 关掉“0分确认”（键盘/步骤两套都处理），
+    // 避免每份零分都被确认框卡住。只有取消未生效、确认框真的出现时才兜底点一次。
     const clearZeroCheck = async () => {
-      const chk = q('#lbl0OK') || q('input.zeroCheck');
-      if (!chk) return false;
-      try { if (chk.checked || chk.getAttribute('checked') != null) chk.click(); } catch (e) {}
-      const deadline = Date.now() + 500;
+      const boxes = qa('input.zeroCheck, #lbl0OK, #lbl0OKStep');
+      for (const chk of boxes) {
+        if (!chk || !chk.checked) continue;
+        try {
+          const jq = window.jQuery;
+          if (jq && jq.fn && jq.fn.iCheck) jq(chk).iCheck('uncheck');
+        } catch (e) {}
+        if (chk.checked) {
+          try {
+            const label = chk.closest('label') || q('label[for="' + chk.id + '"]');
+            const helper = label && label.querySelector('ins.iCheck-helper');
+            if (helper) helper.click();
+          } catch (e) {}
+        }
+        if (chk.checked) { try { chk.click(); } catch (e) {} }
+      }
+      const deadline = Date.now() + 700;
       while (Date.now() < deadline) {
-        try { if (!chk.checked) return true; } catch (e) { return true; }
+        const left = boxes.filter(chk => chk && chk.checked);
+        if (!left.length) return true;
         await sleep(40);
       }
-      return false;
+      return boxes.every(chk => !chk || !chk.checked);
     };
     const closeZeroModalOnce = async () => {
       let clicked = false;
@@ -337,7 +353,7 @@
       const btn = q('#submitMark') || qa('button,input[type=button],a').find(b => clean(b.innerText || b.value || '') === '提交分数' && vis(b));
       if (!btn || btn.disabled) return { ok: false, error: '未找到可用的上进网提交分数按钮', effect: 'none' };
       let zeroCheckCleared = false;
-      if (!review && v === 0) zeroCheckCleared = await clearZeroCheck();
+      if (!review) zeroCheckCleared = await clearZeroCheck();
       try { btn.click(); } catch (e) { return { ok: false, error: '点击提交分数失败：' + (e && e.message), effect: 'none' }; }
       let zeroConfirm = null;
       if (!review) {

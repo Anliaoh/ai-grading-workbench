@@ -74,4 +74,8 @@ test('Shangjin zero-submit does not press the confirmed native submit twice', ()
   assert.match(op, /clearZeroCheck/);
   assert.match(op, /closeZeroModalOnce/);
   assert.match(op, /零分确认框未关闭，无法确认是否已提交/);
+  // 真站用 iCheck 包隐藏的 checkbox；直接 input.click() 不生效。零分占位/正式录入前
+  // 都必须用 iCheck API 关闭“0分确认”，而不是等确认框出现再靠点击兜底。
+  assert.match(op, /jq\(chk\)\.iCheck\('uncheck'\)/);
+  assert.match(op, /if \(!review\) zeroCheckCleared = await clearZeroCheck\(\)/);
 });
