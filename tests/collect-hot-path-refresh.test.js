@@ -22,6 +22,16 @@ test('collection hot path uses returned record/view instead of reloading full se
   assert.doesNotMatch(collect, /collectedImagePrefetch/);
 });
 
+test('collection loop does not fetch the growing full session again on every paper', () => {
+  const start = app.indexOf('function runGradingLoop(opts = {})');
+  const end = app.indexOf('\nfunction ', start + 20);
+  assert.ok(start >= 0 && end > start, 'missing runGradingLoop slice');
+  const loop = app.slice(start, end);
+  const at = loop.indexOf('(!collectFirstOn() || !lastFullRefreshAt)');
+  assert.ok(at > 0, 'collecting loop must skip per-paper full refresh');
+  assert.match(loop.slice(Math.max(0, at - 220), at + 180), /refreshSession\s*\(/);
+});
+
 test('collection does not render again merely for prepare baseline', () => {
   const collect = slice('async function offlineCollectOnlyStep', 'async function offlineStep');
   assert.match(collect, /rememberCollectRecord\(prepared\.record, false\)/);

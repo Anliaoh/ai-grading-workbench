@@ -11227,7 +11227,10 @@ async function runGradingLoop(opts = {}) {
 
       // 回评批次结束时 offlineRescoreBatchImpl 已做过完整刷新；紧接着的主循环
       // 不再马上重复拉一次整包会话。距上次完整渲染超过 1 秒才在这里补刷新。
-      if (!lastFullRefreshAt || Date.now() - lastFullRefreshAt >= 1000) await refreshSession();
+      // 收集期每份结果已经由局部 record/view 合并，不在这里每份再拉整包会话：
+      // 会话随原图增长，这份开销也会越来越慢。阶段切换时会单独完整刷新。
+      if ((!collectFirstOn() || !lastFullRefreshAt)
+          && (!lastFullRefreshAt || Date.now() - lastFullRefreshAt >= 1000)) await refreshSession();
       const quarantineInLoop = writebackQuarantineOf(currentView);
       if (quarantineInLoop) {
         running = false;
