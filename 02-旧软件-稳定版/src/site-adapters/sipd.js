@@ -223,7 +223,16 @@
       return !shown();
     };
     if (op === 'status') {
-      const s = state(), info = readInfo();
+      let s = state();
+      // 「阅卷小提示」可能在进入阅卷页之后才弹出，也可能在自动换到下一份时再次弹出。
+      // 只读状态会每 120ms 被收卷确认轮询调用：若当前确实在阅卷页，就只点 × 收掉提示，
+      // 再重新取一次状态。绝不点「不再提示」，那是在修改老师在网站上的持久偏好。
+      // 这一步只关遮挡层，不设置分数、不点提交、不换卷。
+      if (isView() && vis(q('#tipsModal'))) {
+        await dismissTips();
+        s = state();
+      }
+      const info = readInfo();
       const qno = s.p.questionNo || questionDigits(questionTitle());
       return { ok: true, hasPaper: s.hasPaper, hasEditor: s.hasEditor, hasAssignment: s.hasEditor,
         // 同一次页面状态读取里带出当前原卷身份和图片就绪情况；提交后用它原子核对「已阅量 +1 且已换新卷」。
@@ -332,6 +341,9 @@
       return { ok: true, value: el.value, questionNo: state().p.questionNo };
     }
     if (op === 'submitScore') {
+      // 提示框可能盖住阅卷区并让下一份原卷迟迟不就绪；正式提交前先安全关掉它。
+      // 必须在读取页面基线/beforePaper 之前完成，避免关闭动画改变当前卷身份。
+      if (!(await dismissTips())) return { ok: false, code: 'tips-modal-open', error: '上进网「阅卷小提示」未能关闭，未提交', effect: 'none' };
       const wantQ = questionDigits(d.expectedQuestionNo);
       const curQ = state().p.questionNo;
       if (wantQ && curQ && wantQ !== String(curQ)) return { ok: false, code: 'question-mismatch', error: '上进网当前第' + curQ + '题，任务要求第' + wantQ + '题；未提交', effect: 'none' };
@@ -388,6 +400,7 @@
       }
       let listedSince = 0, doneSince = 0;
       while (Date.now() - t0 < limit) {
+        if (isView() && vis(q('#tipsModal'))) await dismissTips();
         const s = state(), now = identity(s.p);
         if (s.hasPaper) {
           listedSince = 0; doneSince = 0;

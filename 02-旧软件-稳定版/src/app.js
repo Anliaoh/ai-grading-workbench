@@ -12832,29 +12832,65 @@ async function workspaceOpenSiteCore(mode = 'continue') {
   const loginAdapter = currentSiteAdapter();
   if (loginAdapter) {
     (async () => {
+      // 上进等可自动化站点：提交登录只发一次。成功后继续每秒调用自动填表，
+      // 会在界面已经跳到任务列表/阅卷页时再次命中旧首页入口，造成登录后被踢回首页。
+      // 智学仍有滑块验证，沿用上面的 advisor 分支，不在这里自动提交。
+      let submitted = false;
+      let submittedAt = 0;
       for (let i = 0; i < 15; i++) {
         await new Promise(r => setTimeout(r, 1000));
         if (openAttempt !== wsOpenAttempt) return;
         try {
-          const a = await window.api.siteAutofillLogin();
-          if (openAttempt !== wsOpenAttempt) return;
-          if (a && a.ok && a.phase === 'teacher-verify') {
-            try {
-              await siteEmbedShowInFlow({
-                reason: 'verify',
-                title: '请完成验证后点击「阅卷」',
-                subtitle: '账号和密码已自动填好。请在这个页面完成滑块或验证码验证，进入任务列表后点击「阅卷」。',
-                badge: '等待完成验证'
-              });
-            } catch (e) {}
+          let a = null;
+          if (!submitted) {
+            a = await window.api.siteAutofillLogin();
             if (openAttempt !== wsOpenAttempt) return;
-            if ($('wsLoginHint')) $('wsLoginHint').textContent = '已填好账号密码，请在阅卷网站（内嵌页面或右下角查看）完成验证后继续';
-            toast('请在阅卷网站页面完成验证码');
-            return;
+            if (a && a.ok && a.phase === 'teacher-verify') {
+              try {
+                await siteEmbedShowInFlow({
+                  reason: 'verify',
+                  title: '请完成验证后点击「阅卷」',
+                  subtitle: '账号和密码已自动填好。请在这个页面完成滑块或验证码验证，进入任务列表后点击「阅卷」。',
+                  badge: '等待完成验证'
+                });
+              } catch (e) {}
+              if (openAttempt !== wsOpenAttempt) return;
+              if ($('wsLoginHint')) $('wsLoginHint').textContent = '已填好账号密码，请在阅卷网站（内嵌页面或右下角查看）完成验证后继续';
+              toast('请在阅卷网站页面完成验证码');
+              return;
+            }
+            if (a && a.ok && (a.submitted || a.phase === 'filled')) {
+              submitted = true;
+              submittedAt = Date.now();
+              toast(newTask ? '登录信息已提交，正在等待任务列表就绪' : '登录信息已提交，正在后台接管任务');
+            }
           }
           const st = await siteStatusLite();
           if (openAttempt !== wsOpenAttempt) return;
-          if (st && st.ok && (st.taskList || st.ready)) return;
+          if (st && st.ok && (st.taskList || st.ready)) {
+            // 只有登录成功后连续两次读到同一个已登录页，才认作真正就绪。
+            // 首次提交后的第一帧可能还是旧首页/跳转中的中间页，不再对它补填或点击。
+            await new Promise(r => setTimeout(r, 350));
+            if (openAttempt !== wsOpenAttempt) return;
+            const confirmed = await siteStatusLite();
+            if (openAttempt !== wsOpenAttempt) return;
+            if (confirmed && confirmed.ok && (confirmed.taskList || confirmed.ready)) {
+              if (submitted) toast(newTask ? '已自动登录并进入任务列表，等你点「开始过卷」' : '已自动登录并恢复任务');
+              return;
+            }
+          }
+          if (submitted && Date.now() - submittedAt >= 8000 && i >= 8) {
+            toast('登录信息已提交，但还未进入任务列表；请点「查看网站」确认登录状态', true, 12000);
+          }
+        } catch (e) {}
+      }
+      if (openAttempt === wsOpenAttempt && submitted && !wsLoggedIn) {
+        try {
+          await siteEmbedShowInFlow({
+            reason: 'verify', title: '请检查阅卷网站登录状态',
+            subtitle: '登录信息已提交，但没有识别到任务列表。请在页面确认是否还需要验证或重新登录；登录完成后软件会自动继续。',
+            badge: '等待登录确认'
+          });
         } catch (e) {}
       }
     })();
