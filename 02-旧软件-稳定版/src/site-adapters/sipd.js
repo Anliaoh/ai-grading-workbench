@@ -461,17 +461,13 @@
       return reviewPanelOpen() || reviewRows().length > 0;
     };
     const selectRow = async secret => {
-      // 老师确认：上进回评表已经加载全部记录，同一录入批次不反复重绘 DataTable。
-      // 只有当前表确实找不到目标密号时才拉长/兜底翻页；找到就直接点行。
-      let found = reviewRows().some(x => rowSecret(x) === secret);
       try {
         const jq = window.jQuery || window.$;
-        if (!found && jq && reviewTable()) {
+        if (jq && reviewTable()) {
           const dt = jq('#reviewTab').DataTable && jq('#reviewTab').DataTable();
           if (dt && dt.page) {
             dt.page.len(-1).draw(false);
-            await sleep(80);
-            found = reviewRows().some(tr => rowSecret(tr) === secret);
+            let found = reviewRows().some(tr => rowSecret(tr) === secret);
             if (!found) {
               const info = dt.page.info && dt.page.info();
               const pages = info ? info.pages : 0;

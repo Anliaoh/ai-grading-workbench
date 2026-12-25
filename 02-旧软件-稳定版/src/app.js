@@ -2676,52 +2676,7 @@ async function waitReviewScoreAfterSubmit(rowId, wantScore, timeoutMs) {
     error: '回评后分值未确认'
   };
 }
-// 上进自动录入（仅此路径）：回评表打开一次，批内逐份按密号定位、提交并回读同一行。
-// 智学仍走 siteZhixueReview；其他旧站仍走下方通用回评。评分、过卷、尾卷完全不经过这里。
-let sipdRescoreFastActive = false;
-async function siteSipdReviewRescore(adapter, no, score, rec) {
-  const secret = String((rec && (rec.paperSecret || rec.secret)) || '').trim();
-  const wantScore = Number(score);
-  if (!secret) return { ok: false, code: 'sipd-review-secret-missing', error: '上进回评缺少答卷密号，未写入' };
-  if (!Number.isFinite(wantScore)) return { ok: false, code: 'sipd-review-score-invalid', error: '上进回评分数无效，未写入' };
-  const expectedQuestionNo = String((currentSession && currentSession.config && currentSession.config.selectedTaskNo)
-    || (cfg && cfg.selectedTaskNo) || '').trim();
-  const evalOp = async (op, d) => {
-    try {
-      const r = await window.api.siteEval(adapter.code(op, d));
-      return r && r.ok ? (r.value || { ok: false, error: r.error || '上进回评无返回值' }) : { ok: false, error: (r && r.error) || '上进回评执行失败' };
-    } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
-  };
-  // reviewSelect 只在尚未打开时进入回评；后续份命中原表密号，不再反复打开/重绘。
-  const picked = await evalOp('reviewSelect', { row: { secret }, expectedQuestionNo, requireImage: false });
-  if (!picked || picked.ok !== true) {
-    return { ok: false, code: (picked && picked.code) || 'sipd-review-select-failed', error: '上进回评定位失败：' + ((picked && picked.error) || '未知错误') };
-  }
-  const confirmed = await evalOp('reviewConfirm', { score: wantScore, identity: { secret }, expectedQuestionNo, timeoutMs: 12000 });
-  if (confirmed && confirmed.ok === true && confirmed.confirmed === true) {
-    sipdRescoreFastActive = true;
-    return { ok: true, reviewed: true, verifiedScore: Number(confirmed.score), reusedPanel: true };
-  }
-  const uncertain = !!(confirmed && (confirmed.effect === 'unknown' || !confirmed.confirmed));
-  return {
-    ok: false,
-    code: (confirmed && confirmed.code) || (uncertain ? 'sipd-review-unconfirmed' : 'sipd-review-failed'),
-    error: (confirmed && confirmed.error) || '上进回评提交后未确认到账',
-    ...(uncertain ? { localUncertain: true } : {})
-  };
-}
-
 async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint, autoRescore = false) {
-  if (autoRescore) {
-    try {
-      const sipd = currentSiteAdapter();
-      if (sipd && sipd.id === 'sipd' && rec && (rec.paperSecret || rec.secret)) {
-        return await withTimeout(siteSipdReviewRescore(sipd, no, score, rec), 35000, '上进回评' + String(no).slice(0, 12));
-      }
-    } catch (e) {
-      return { ok: false, code: 'sipd-review-exception', localUncertain: true, error: '上进回评调用异常，结果未知：' + String((e && e.message) || e) };
-    }
-  }
   let silentOn = false;
   try {
     // 静默模式：整个回评链路都在后台受控窗口执行，老师桌面上不出现网站窗口
@@ -9671,9 +9626,7 @@ async function offlineRescoreBatchImpl(limit) {
   // 仍是「够一路一轮就录」，不会为了凑批推迟第一次回评。过完卷/全掉线时照旧全录。
   const baseCap = Math.max(1, Number(limit) || Number(plan.rollSize) || offlineBatchN());
   const burstCap = Math.max(baseCap, offlineLanesN() * 2);
-  // 上进回评表一次打开后可连续录入：同一批把当前已判好的全部回写完毕，只退出一次回评。
-  const sipdOnePanel = !!(currentSiteAdapter() && currentSiteAdapter().id === 'sipd');
-  const cap = sipdOnePanel ? Math.max(1, plan.items.length) : Math.max(1, Math.min(burstCap, plan.items.length));
+  const cap = Math.max(1, Math.min(burstCap, plan.items.length));
   const items = plan.items.slice(0, cap);
   st.total = items.length;
   if (!items.length) return st;
@@ -9685,9 +9638,6 @@ async function offlineRescoreBatchImpl(limit) {
   const maxRescored = baseRescored + st.total;
   const opened = await ensureSiteOpen();
   if (!opened.ok) { st.stopped = opened.error || '阅卷窗口打不开'; return st; }
-  const autoReviewAdapter = currentSiteAdapter();
-  const sipdBatch = !!(autoReviewAdapter && autoReviewAdapter.id === 'sipd');
-  if (sipdBatch) { try { await window.api.siteSetSilent(true); } catch (e) {} }
   for (const it of items) {
     // 有些考试/学校不显示密号（如王鼎秋 Q17）。没有密号时，siteReviewRescore
     // 会改用提交时间、分数以及原卷指纹在批阅记录里定位，不能再在这里直接跳过。
@@ -9786,12 +9736,6 @@ async function offlineRescoreBatchImpl(limit) {
       const txt = $('progressTxt');
       if (txt) txt.textContent = `正在回写真分 ${p} 份 · 本批已写 ${st.done}/${st.total}`;
     } catch (e) {}
-  }
-  // 上进批次结束只退出一次回评；其余站点仍由各自单份流程负责开关。
-  if (sipdBatch && sipdRescoreFastActive) {
-    try { await window.api.siteEval(autoReviewAdapter.code('reviewClose')); } catch (e) {}
-    try { await window.api.siteHideWindow(); } catch (e) {}
-    sipdRescoreFastActive = false;
   }
   // 录入全部结束后只做一次完整核对；中途只写进度文字，不刷新大列表/统计。
   // 回评可能分成多批（每批窗口有上限），因此要确认待回写池真的为空才刷新；
