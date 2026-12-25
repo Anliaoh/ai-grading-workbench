@@ -1964,7 +1964,8 @@ const STUCK_FILE = path.join(WBPROXY_DIR, 'stuck.json');
 const GRADE_RESUME_FILE = path.join(WBPROXY_DIR, 'grade-resume.flag');
 
 const DEFAULT_CONFIG = {
-  aiMode: 'wbproxy',
+  // 默认使用软件自己的 OpenAI 兼容接口；WorkBuddy 仅是旧版可选接入，不再自动启动/排布。
+  aiMode: 'own',
   endpoint: '',
   apiKey: '',
   model: '',
@@ -2283,6 +2284,9 @@ function readFormalProgress() {
 
 function normalizeConfig(raw) {
   const cfg = { ...DEFAULT_CONFIG, ...(raw || {}) };
+  // 旧版把 WorkBuddy 代理写成默认值。新版本不再强制外部 WorkBuddy：
+  // 老配置自动迁到独立引擎（保留原有 endpoint/apiKey/model，由老师补自己的密钥）。
+  if (cfg.aiMode === 'wbproxy' || cfg.aiMode === 'workbuddy') cfg.aiMode = 'own';
   // offline 是嵌套对象：老配置里没有或被写残（只有 enabled）时补齐，别让 lanes/batchSize 变 undefined
   cfg.offline = { ...DEFAULT_CONFIG.offline, ...((raw && raw.offline) || {}) };
   return cfg;
@@ -2778,6 +2782,10 @@ function wakeDiag(step, detail) {
 }
 async function wakeWorkbuddy() {
   wakeDiag('enter', {});
+  // 旧版兼容入口已停用：不打开/唤醒 WorkBuddy、不复制指令、不修改任何窗口位置。
+  // 判分和复核统一走设置页配置的独立 AI；保留 IPC 名称只是避免旧前端调用时报异常。
+  return { ok: false, copied: false, launched: false, legacyDisabled: true, error: 'WorkBuddy 自动接入已停用；请配置独立 AI 的接口、密钥和模型' };
+  /* legacy WorkBuddy implementation intentionally unreachable
   const cfg = readConfig();
   let text = '';
   try {
@@ -2850,6 +2858,7 @@ async function wakeWorkbuddy() {
   const layout = await arrangeWorkbuddyLayout();
   wakeDiag('layout', { layout });
   return { ok: true, copied: true, launched: true, path: exe, alreadyRunning, layout };
+  */
 }
 
 function ensureDesktopShortcut() {
@@ -6968,6 +6977,7 @@ function rejectNonContractScore(r, x, verdict, max, stage) {
 // 仅靠卷号无法防止子代理把相邻学生的结论错抄给目标学生（见 422394432 / 422404955）。
 const _offlineImageDigestCache = new Map();
 const _offlineBindingRejected = new Set();
+const _offlineLegacyAbstentionAudited = new Set();
 function offlineImageDigest(file) {
   if (_offlineImageDigestCache.has(file)) return _offlineImageDigestCache.get(file);
   let digest = '';
@@ -6985,6 +6995,18 @@ function resultImageBindingError(x) {
   const expectedDigest = String(item.imageSha256 || '').toLowerCase()
     || offlineImageDigest(path.join(offlinePartDir(lane), String(item.image)));
   const gotDigest = String(x && (x.imageSha256 || x.inputDigest) || '').toLowerCase();
+  // 兼容升级前写下的旧版「弃权」行：旧子代理解析到判不了时只写
+  // {decidable:false, score:null, doubt}，没有 image/imageSha256。严格校验会把它们当成
+  // 绑定错配，既不入账也不能转难卷，界面便一直挂着「待AI判」。
+  // 仅放行完全没有身份字段、明确弃权且不带分的旧行；任何带分或带错图/错哈希的行仍严格拒绝。
+  if (!x.image && !gotDigest && x.decidable === false && x.score == null && (!x.kind || x.kind === 'score')) {
+    const key = lane + '|' + String(x && x.no) + '|legacy-abstention';
+    if (!_offlineLegacyAbstentionAudited.has(key)) {
+      _offlineLegacyAbstentionAudited.add(key);
+      try { appendJsonl(path.join(OFFLINE_ROOT, 'result-binding-legacy-abstention.jsonl'), { at: new Date().toISOString(), lane, no: String(x && x.no || ''), why: String(x.doubt || x.why || '').slice(0, 200) }); } catch (e) {}
+    }
+    return '';
+  }
   if (String(x && x.image || '') !== String(item.image) || !expectedDigest || gotDigest !== expectedDigest) {
     const key = lane + '|' + String(x && x.no) + '|' + String(x && x.kind || 'score') + '|' + String(x && x.image || '') + '|' + gotDigest;
     if (!_offlineBindingRejected.has(key)) {
