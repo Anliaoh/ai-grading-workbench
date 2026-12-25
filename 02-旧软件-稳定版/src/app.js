@@ -95,7 +95,7 @@ let collectNoSpeedSince = 0;
 const COLLECT_STALL_MS = 2 * 60 * 1000;
 // F132 API 判分模块（v408 集成，老师 2026-12-07 23:40 定「两个独立按钮」）：
 // apiAutoMode 只用来启用内置判分 worker 和暂停/结束按钮，不短路任何引擎/闸门判断。
-// WB 主按钮仍走 WorkBuddy 子代理；第4步「用 API 开始批改」走内置 8 路 AI。
+// 评分与复核统一走软件内置的独立 AI；旧 WorkBuddy 入口不再启用。
 let apiAutoMode = false;
 let apiAutoPaused = false;
 let apiAutoStop = false;
@@ -104,7 +104,7 @@ let apiAutoStop = false;
 const DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/chat/completions';
 const DEEPSEEK_MODEL = 'deepseek-flash';
 const isKeyedMode = (m) => m === 'own' || m === 'deepseek';   // 两种都要填密钥的模式
-const apiModeNow = () => !!(cfg && cfg.aiMode && cfg.aiMode !== 'wbproxy');   // F143：当前是否 API 模式（全程不需 WB）
+const apiModeNow = () => !!(cfg && cfg.aiMode && cfg.aiMode !== 'wbproxy' && cfg.aiMode !== 'workbuddy');
 // 同步回评进行中：同一批不能在走的时候被再点一次，否则同一份会被反复改到网站
 let syncing = false;
 let toastTimer = null;
@@ -645,7 +645,7 @@ function switchAiMode() {
   const mode = $('aiMode').value;
   $('ownFields').hidden = !isKeyedMode(mode);
   $('wbFields').hidden = mode !== 'workbuddy';
-  $('wbProxyFields').hidden = mode !== 'wbproxy';
+  if ($('wbProxyFields')) $('wbProxyFields').hidden = mode !== 'wbproxy';
   // F135：选 DeepSeek 自动预填端点/模型（密钥仍老师填）
   if (mode === 'deepseek') {
     if ($('aiEndpoint')) $('aiEndpoint').value = DEEPSEEK_ENDPOINT;
@@ -1501,8 +1501,10 @@ function applyLiveStats(st) {
   if ($('dashSub')) {
     const secondReady = !!(currentView.secondRecheck && currentView.phase !== 'done');
     $('dashSub').textContent = secondReady
-      ? '【二评已就绪】请重开一个 WorkBuddy 会话 → 点主按钮复制复核指令 → 粘贴派新代理复核（不连 WB 也能点主按钮看提示）'
-      : [sessionTaskLabel(currentSession), cv.statusLabel || currentView.phaseLabel, sessionCountText(currentView)].filter(Boolean).join(' · ');
+      ? (apiModeNow()
+        ? ((cfg && cfg.apiKey) ? '【二评已就绪】独立 AI 已配置：点主按钮开始二评，结果会自动收回来' : '【二评已就绪】请先配置独立 AI 的接口、密钥和模型，再点主按钮开始二评')
+        : '【二评已就绪】请重开一个 WorkBuddy 会话 → 点主按钮复制复核指令 → 粘贴派新代理复核（不连 WB 也能点主按钮看提示）')
+      : [sessionTaskLabel(currentSession), (apiModeNow() && !apiAutoMode && /判分中/.test(cv.statusLabel || '')) ? '独立 AI 待启动' : (cv.statusLabel || currentView.phaseLabel), sessionCountText(currentView)].filter(Boolean).join(' · ');
   }
   // 进度口径只在共享状态模块定义一次；轻量刷新和整包刷新不得各算一套分母。
   const liveProgress = window.GradingState.progressFraction(cv, currentView.phase);
@@ -5539,7 +5541,9 @@ function renderEta(status) {
   const sp = info.speed || writeSpeedStats(activeWriteMetrics());
   let txt = '';
   if (Number(info.rescoring) <= 0 && Number(info.judging) > 0) {
-    txt = `AI 判分中 · 待AI判 ${info.judging} 份 · 暂无待回写真分，不估算判分时间`;
+    txt = (apiModeNow() && !apiAutoMode)
+      ? `独立 AI 待启动 · 待AI判 ${info.judging} 份 · ${cfg && cfg.apiKey ? '点主按钮开始' : '请先配置接口、密钥和模型'}`
+      : `AI 判分中 · 待AI判 ${info.judging} 份 · 暂无待回写真分，不估算判分时间`;
     if (sp.ok) txt += ` · 最后写入 ${fmtWallClock(sp.lastAtMs)}`;
   } else if (!info.confident) {
     const bits = [`正在录入真分 ${info.rescoring} 份`];
@@ -5792,8 +5796,10 @@ function renderSession() {
   // F182：二评就绪必须主动提醒老师——直判模式不连 WB，靠 wake-main.flag 叫不醒任何人。
   const secondReady = !!(v.secondRecheck && !v.archived && v.phase !== 'done');
   $('dashSub').textContent = secondReady
-    ? '【二评已就绪】请重开一个 WorkBuddy 会话 → 点主按钮复制复核指令 → 粘贴派新代理复核（不连 WB 也能点主按钮看提示）'
-    : [sessionTaskLabel(currentSession), cv.statusLabel || v.phaseLabel, progressText].filter(Boolean).join(' · ');
+    ? (apiModeNow()
+      ? ((cfg && cfg.apiKey) ? '【二评已就绪】独立 AI 已配置：点主按钮开始二评，结果会自动收回来' : '【二评已就绪】请先配置独立 AI 的接口、密钥和模型，再点主按钮开始二评')
+      : '【二评已就绪】请重开一个 WorkBuddy 会话 → 点主按钮复制复核指令 → 粘贴派新代理复核（不连 WB 也能点主按钮看提示）')
+    : [sessionTaskLabel(currentSession), (apiModeNow() && !apiAutoMode && /判分中/.test(cv.statusLabel || '')) ? '独立 AI 待启动' : (cv.statusLabel || v.phaseLabel), progressText].filter(Boolean).join(' · ');
   // 归档横幅：明确告诉老师成绩只读、网站已断开、待办已清空
   if ($('archiveBanner')) {
     $('archiveBanner').hidden = !v.archived;
@@ -6062,11 +6068,24 @@ async function recheckRecordsViaAi(nos, opts = {}) {
   const list = (nos || []).filter(Boolean);
   const stat = { total: list.length, same: 0, changed: 0, undecided: 0, teacher: 0, failed: 0, skipped: 0, lastError: '', aborted: '', viaAi: true };
   const t0 = Date.now();
-  if (!list.length) return stat;
-  const start = await window.api.recheckBatchStart({
-    nos: list, cases: buildTeacherCaseNotes(), rubric: cfg.rubric || '',
-    seedNo: opts.seedNo || '', includeZero: !!opts.includeZero, second: !!opts.second
-  });
+  if (!list.length && !opts.existingBatch) return stat;
+  // 二评批次已经由 secondBuildForm 建好。这里直接接管该批次，不能再建一次，
+  // 也不能把“收结果”交给只等待 WorkBuddy 写入子代理结果的旧监听。
+  let start = null;
+  if (opts.existingBatch) {
+    const pend = await window.api.recheckBatchPoll().catch(() => null);
+    if (!pend || !pend.ok || !(Number(pend.total) > 0)) {
+      stat.aborted = (pend && pend.error) || '没有可接管的二评批次，请重新点主按钮';
+      return stat;
+    }
+    start = { ok: true, count: Number(pend.total), skipped: 0, createdAt: pend.createdAt };
+    stat.total = Number(pend.total);
+  } else {
+    start = await window.api.recheckBatchStart({
+      nos: list, cases: buildTeacherCaseNotes(), rubric: cfg.rubric || '',
+      seedNo: opts.seedNo || '', includeZero: !!opts.includeZero, second: !!opts.second
+    });
+  }
   if (!start || !start.ok) {
     stat.aborted = (start && start.error) || '复核批次没建起来';
     stat.sec = Math.round((Date.now() - t0) / 1000);
@@ -6199,6 +6218,16 @@ async function recheckRecordsViaAi(nos, opts = {}) {
   await refreshStats(true);
   if (!stat.aborted) {
     try { await window.api.gradeResumeMark(); } catch (e) {}
+    if (opts.second) {
+      if (!start || appliedDone.size < Number(start.count || 0)) {
+        stat.aborted = `独立 AI 二评只处理了 ${appliedDone.size}/${Number((start && start.count) || 0)} 份，结果还不完整；请检查接口/密钥后重新点主按钮`;
+        return stat;
+      }
+      // 与 WorkBuddy 分支的收工口径一致：三评/待定卷留在后端待办里，全部维持原判则正常收工。
+      try { await window.api.sessionFinish({}); window.__secondComplete = true; } catch (e) {}
+      await refreshSession();
+      await refreshStats(true);
+    }
     // 内置 AI 模式不 wakeWb——wakeGradeAgentIfNeeded 本身有 aiMode!==wbproxy 护卫。
   }
   return stat;
@@ -7862,6 +7891,7 @@ function mainButtonText(act) {
     case 'reconcile':
     case 'second-enter': {
       if (window.__secondComplete) return secondPendingLabel();   // F280 统一文案
+      if (apiModeNow()) return (cfg && cfg.apiKey) ? '进入独立 AI 二评' : '配置独立 AI 后进入二评（缺密钥）';
       return act.kind === 'reconcile' ? '核对回评表并进入二评' : '唤醒 WB 进入二评';
     }
     case 'recheck': return `复核 ${act.n} 份同类卷`;
@@ -7873,9 +7903,11 @@ function mainButtonText(act) {
       : (act.idle
         ? (Number(act.done) > 0 ? `继续过卷（已收 ${act.done} 份）` : '开始过卷（只下载原卷，不判分）')
         : `收集中 ${act.done}/${act.n}`);   // F312
-    case 'collect-running': return act.waitingStart
-      ? '等待 WorkBuddy 开始（点此重发指令）'
-      : (act.interrupted ? '8路判分中断（点此继续）' : `8路判分中 ${act.done}/${act.n}`);   // F284
+    case 'collect-running':
+      if (apiModeNow() && !apiAutoMode) return (cfg && cfg.apiKey) ? '启动独立 AI 判分（8路）' : '配置独立 AI 后开始判分（缺密钥）';
+      return act.waitingStart
+        ? '等待评分服务开始（点此重试）'
+        : (act.interrupted ? '8路判分中断（点此继续）' : `8路判分中 ${act.done}/${act.n}`);   // F284
     case 'collect-ready': return act.noCollect ? '题量已全部留尾（点此进入尾卷）' : `8路已判满 ${act.n} 份（点此切尾卷）`;   // F284
     case 'resume-task': return `网站新增 ${act.n} 份 · 点此继续`;   // F291
     case 'continue-exam': return '继续下一题（同一场考试）';
@@ -8213,6 +8245,14 @@ async function mainAction() {
     if (collectActionBusy) return;
     collectActionBusy = true;
     try {
+      if (apiModeNow() && !apiAutoMode) {
+        if (!cfg || !cfg.apiKey) {
+          toast('当前是独立 AI 模式，但还没填 API 密钥。请点右上角「新建 / 更换阅卷任务」，在第 5 步填写自己的接口、密钥和模型；保存后才能开始。', true, 14000);
+          return;
+        }
+        await apiStartGrading();
+        return;
+      }
       let started = collectStartFlagOn;
       try {
         const sf = await window.api.startFlagState();
@@ -9925,6 +9965,39 @@ function reconDiag(step, detail) {
 
 // F244：复制二评复核指令 + 打开 WB（reconcile 主按钮比对完后自动接上；second-enter 也复用）。
 async function launchSecondRecheck() {
+  // 独立 AI 同样接管二评：表单创建时后端已经建好批次，这里直接读批、逐路请求模型并应用结果。
+  // 不能再复制“打开 WorkBuddy 粘贴”的指令——默认配置早已没有 WorkBuddy，复制了也没人执行。
+  if (apiModeNow()) {
+    if (!cfg || !cfg.apiKey) {
+      toast('还没有配置独立 AI 的密钥：请到「新建/更换阅卷任务」第 5 步填写接口、密钥和模型，再点主按钮开始二评', true, 12000);
+      return;
+    }
+    if (recheckRunning) { toast('独立 AI 二评正在运行，不用重复点', false, 4000); return; }
+    recheckRunning = true;
+    recheckStop = false;
+    updateStartButton();
+    setSimRecheckTip('独立 AI 正在接管二评批次，逐份复核并自动收结果…');
+    try {
+      const stat = await recheckRecordsViaAi([], {
+        existingBatch: true, second: true, force: true,
+        onTick: (i, n, no) => {
+          const t = `独立 AI 二评 ${i}/${n} · ${simShortNo(no)}`;
+          if ($('progressTxt')) $('progressTxt').textContent = t;
+          setSimRecheckTip(t);
+        }
+      });
+      await refreshSession();
+      if (stat.aborted) toast('独立 AI 二评没有完成：' + stat.aborted, true, 12000);
+      else toast(recheckStatText(stat) + '（独立 AI 二评）');
+    } catch (e) {
+      toast('独立 AI 二评失败：' + (e && e.message || e), true, 12000);
+    } finally {
+      recheckRunning = false;
+      await refreshSession().catch(() => {});
+      updateStartButton();
+    }
+    return;
+  }
   try {
     const w = await window.api.recheckInstruction();
     if (w && w.copied) {
@@ -9999,6 +10072,7 @@ async function reconcileThenSecond() {
   // 绝不再建表单、不走 forceSecond 重建批次，否则会把在途子代理的结果全部作废。
   if (currentView && currentView.secondRecheck) {
     if (!window.__secondComplete) {
+      if (apiModeNow()) { await launchSecondRecheck(); return; }
       toast('二评批次已经在判：这里只重新复制复核指令，不会重建批次', false, 6000);
       await launchSecondRecheck();
     } else {
@@ -13590,7 +13664,7 @@ function bindAll() {
   function wsApiFillForm() {
     if ($('wsApiPort')) $('wsApiPort').value = Number((cfg && cfg.apiPort) || 8901);
     if ($('wsApiToken')) $('wsApiToken').value = String((cfg && cfg.apiToken) || '');
-    if ($('wsAiMode')) $('wsAiMode').value = (cfg && cfg.aiMode) || 'wbproxy';
+    if ($('wsAiMode')) $('wsAiMode').value = (cfg && cfg.aiMode) || 'own';
     // F135：DeepSeek 模式优先用预设（端点/模型），避免回填成残留的旧值
     const dsmode = ($('wsAiMode') && $('wsAiMode').value) === 'deepseek';
     if ($('wsAiEndpoint')) $('wsAiEndpoint').value = dsmode ? DEEPSEEK_ENDPOINT : String((cfg && cfg.endpoint) || '');
@@ -13843,7 +13917,7 @@ function bindAll() {
     // 这里清掉定时器并立即存一次，确保 worker 起来时 cfg 里是最新密钥。
     if (wsApiSaveTimer) { clearTimeout(wsApiSaveTimer); wsApiSaveTimer = null; }
     await wsApiAutoSave();
-    const mode = (cfg && cfg.aiMode) || 'wbproxy';
+    const mode = (cfg && cfg.aiMode) || 'own';
     if (mode === 'wbproxy') {
       if ($('wsApiStartHint')) $('wsApiStartHint').textContent = '当前是 WorkBuddy 代理模式，请先把「AI 模式」切到「自带密钥」或「DeepSeek」并保存，再用 API 开始。';
       toast('自带密钥/DeepSeek 模式才能不依赖 WorkBuddy 全自动批改，请先切换 AI 模式', true);
@@ -14558,7 +14632,7 @@ function bindAll() {
   $('btnLoadRubric').onclick = loadRubric;
   $('btnSaveRubric').onclick = saveRubric;
   $('btnOpenSite').onclick = openSite;
-  $('btnWakeWb').onclick = wakeWb;
+  if ($('btnWakeWb')) $('btnWakeWb').onclick = wakeWb;
   // 主按钮：一个按钮走完全流程（核对 / 判 / 复核 / 同步 / 继续批改），文案由 updateStartButton 决定
   $('btnStart').onclick = mainAction;
   if ($('btnSwitchQuestion')) $('btnSwitchQuestion').onclick = chooseQuestionToSwitch;
@@ -15392,6 +15466,13 @@ async function resumeRecheckIfPending() {
       // 否则重启后结果会躺着不进记录/不收工。
       const age = Date.now() - Number(r.createdAt || 0);
       if (!Number.isFinite(age) || age > 30 * 60 * 1000) return;
+    }
+    // 独立 AI 的二评批次没有 WorkBuddy 子代理来写结果，必须由软件自己接手请求模型。
+    if (apiModeNow()) {
+      if (currentView && currentView.secondRecheck && !recheckRunning && cfg && cfg.apiKey) {
+        setTimeout(() => { launchSecondRecheck().catch(() => {}); }, 0);
+      }
+      return;
     }
     watchRecheckResults(`这批 ${r.total} 份还在判（已出 ${done} 条），软件会一直等并自动收结果`);
   } catch (e) {}

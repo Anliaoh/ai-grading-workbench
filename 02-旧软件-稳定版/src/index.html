@@ -62,7 +62,7 @@
               <div class="row"><label>老师（选填）</label><input id="wsTeacher" placeholder="不填也可以"></div>
               <div class="row"><label>总份数</label><input id="wsTotal" type="number" value="0" placeholder="打开网站后自动识别"></div>
             </div>
-            <div class="ws-info-line" id="wsInfoLine">题目：未读取　·　AI：WorkBuddy 代理（免密钥）</div>
+            <div class="ws-info-line" id="wsInfoLine">题目：未读取　·　AI：独立引擎（自带密钥）</div>
             <div class="ws-assign-head"><b>网站分配的题目</b><button class="btn tiny" id="btnWsAddAssign">手动添加题目</button></div>
             <div class="ws-assign-headrow"><span>题号</span><span>满分</span><span></span></div>
             <div class="ws-assign" id="wsAssignBox"><div class="ws-assign-empty">点上方按钮读取题目，或手动添加</div></div>
@@ -109,24 +109,22 @@
         </div>
 
         <div class="ws-card ws-step-card" id="wsCard4" hidden>
-          <div class="ws-head"><span class="ws-no">4</span><div><b>开始过卷</b><p>点「开始过卷」后软件自动取卷 downloaded（只下载不判分）；过完卷主按钮变「收集完成·待派8路」，再点它复制指令唤醒 WorkBuddy 判分</p></div><span class="ws-status" id="wsReadyState">待完成前面步骤</span></div>
+        <div class="ws-head"><span class="ws-no">4</span><div><b>开始过卷</b><p>点「开始过卷」后软件自动登录并取卷（只下载原卷，不判分）；收集完成后由软件内置的独立 AI 判分与复核。</p></div><span class="ws-status" id="wsReadyState">待完成前面步骤</span></div>
           <div class="ws-body">
             <div class="ws-ready" id="wsReadyList"></div>
             <div class="ws-actions"><button class="btn" id="btnWsBack3">上一步</button><button class="btn" id="btnWsApi">使用 API 接入</button><button class="btn primary big" id="btnWsStart">开始过卷</button></div>
             <div class="ws-api-panel" id="wsApiPanel" hidden>
-              <p><b>通用 API 入口</b>：给能接入 API 的老师用，任何支持 HTTP 调用的执行体都能驱动；和 WorkBuddy 主路径并行，不影响现有流程。</p>
+              <p><b>独立 AI 引擎</b>：软件用自己的 OpenAI 兼容接口并发判分，一评、复核都走同一引擎，不启动外部 WorkBuddy，也不移动任何窗口。</p>
               <p>地址：<code id="wsApiBase">http://127.0.0.1:8901</code>（端口由下方「API 端口」决定；<code>apiToken</code> 配了要在 header 带 <code>x-api-token</code>）</p>
               <p>端点：<code>GET /api/status</code> · <code>GET /api/batch</code> · <code>GET /api/queue/:lane</code> · <code>POST /api/resume</code> · <code>POST /api/config/batch</code> · <code>GET /api/tasks</code> · <code>POST /api/submit</code> · <code>POST /api/start</code> · <code>POST /api/approve</code></p>
-              <p>说明：<b>API 只管判分</b>——和 WorkBuddy 的 8 路子代理是同一个岗位。配好自带密钥点「用 API 开始批改」，软件内置的 8 路并发 AI 顶替子代理判分；过卷、派活、波次接力、缓冲、抽检不暂停、难卷退避、尾卷一卷一阅、分批、断点恢复、回评录入全部照常跑，抽检闸门/难卷定分/尾卷确认等人工把关也全部保留。</p>
+              <p>说明：配好自己的密钥后，软件内置的执行体负责一评和复核；过卷、波次接力、缓冲、抽检不暂停、难卷退避、尾卷一卷一阅、分批、断点恢复、回评录入照常运行，人工把关也保留。</p>
               <div class="ws-api-config">
                 <p class="ws-api-config-title"><b>直接配置（输入后自动保存，下次打开自动填回；改端口需重启软件生效）</b></p>
                 <div class="row"><label>API 端口</label><input id="wsApiPort" type="number" min="1" max="65535" placeholder="8901"></div>
                 <div class="row"><label>API 令牌</label><input id="wsApiToken" type="text" placeholder="可选，留空则不校验 x-api-token"></div>
                 <div class="row"><label>AI 模式</label><select id="wsAiMode">
-                  <option value="wbproxy">WorkBuddy 代理（免密钥）</option>
                   <option value="own">自带密钥（OpenAI 兼容）</option>
                   <option value="deepseek">DeepSeek（自带密钥·已预填，支持原卷图）</option>
-                  <option value="workbuddy">复用 WorkBuddy 已配置模型</option>
                 </select></div>
                 <div id="wsOwnKeyFields" hidden>
                   <div class="row"><label>接口地址</label><input id="wsAiEndpoint" type="text" placeholder="https://api.example.com/v1/chat/completions"></div>
@@ -137,7 +135,7 @@
                 <p class="ws-api-hint" id="wsApiTestResult"></p>
               </div>
               <div class="ws-actions"><button class="btn primary big" id="btnWsApiStart">用 API 开始批改</button><button class="btn" id="btnWsApiCopy">复制 API 说明</button><button class="btn" id="btnWsApiClose">收起</button></div>
-              <p class="ws-api-hint" id="wsApiStartHint">点击后直接启动：8 路引擎照常过卷派活，软件用你配置的密钥并发判分、写回真分；不打开 WorkBuddy，也不需要外部执行体。也可由外部执行体通过 /api/tasks + /api/submit 驱动。</p>
+              <p class="ws-api-hint" id="wsApiStartHint">点击后由软件独立运行：用你配置的密钥并发判分并复核，不打开或控制其他程序，也不需要外部执行体。</p>
             </div>
             <div class="ws-api-panel" id="wsApiRunPanel" hidden>
               <p><b>8 路并发 AI 批改运行中</b>：软件内置的 8 路判分执行体顶替 WorkBuddy 子代理，用你配置的密钥并发判分；引擎照常负责波次接力、缓冲 32、回评录入、断点恢复。抽检核对、难卷定分、尾卷一卷一阅仍由你确认（质量把关保留）。</p>
@@ -158,7 +156,6 @@
             <summary class="btn ghost" title="其它操作">⋯</summary>
             <div class="more-list">
               <button class="btn ghost" id="btnAuditLevel">调整抽检强度</button>
-              <button class="btn ghost" id="btnWakeWb">复制指令给 WorkBuddy</button>
               <button class="btn ghost" id="btnReviewAll">辅助批阅模式（全部记录）</button>
               <button class="btn ghost" id="btnOpenSite">后台连接阅卷网站</button>
               <button class="btn ghost" id="btnSiteExceptions">查看网站异常记录</button>
@@ -433,14 +430,9 @@
           <div class="panel-head"><h2>AI 评分服务</h2></div>
           <div class="form">
             <div class="row"><label>模式</label><select id="aiMode">
-              <option value="wbproxy">WorkBuddy 代理（推荐，免密钥）</option>
               <option value="own">自带密钥（OpenAI 兼容）</option>
               <option value="deepseek">DeepSeek（自带密钥·已预填，支持原卷图）</option>
-              <option value="workbuddy">复用 WorkBuddy 已配置模型</option>
             </select></div>
-            <div id="wbProxyFields">
-              <p class="hint">由 WorkBuddy 直接看原卷评分，老师不用配置任何密钥。准备好后回到 WorkBuddy 回复「开始」即可；软件会自动把每份原卷交给它。</p>
-            </div>
             <div id="ownFields" hidden>
               <div class="row"><label>接口地址</label><input id="aiEndpoint" placeholder="https://api.example.com/v1/chat/completions"></div>
               <div class="row"><label>API 密钥</label><input id="aiKey" type="text" placeholder="sk-..." autocomplete="off"></div>
