@@ -123,6 +123,8 @@ contextBridge.exposeInMainWorld('api', {
   rulesRollbackPreview: () => ipcRenderer.invoke('rules-rollback-preview'),
   classifyRecheckPoll: () => ipcRenderer.invoke('classify-recheck-poll'),
   classifyRecheckDone: (p) => ipcRenderer.invoke('classify-recheck-done', p),
+  bindingRecheckTask: () => ipcRenderer.invoke('binding-recheck-task'),
+  bindingRecheckSubmit: (p) => ipcRenderer.invoke('binding-recheck-submit', p),
   thirdReviewPlan: () => ipcRenderer.invoke('third-review-plan'),
   thirdReviewApply: (p) => ipcRenderer.invoke('third-review-apply', p),
   sessionRejectChange: (p) => ipcRenderer.invoke('session-reject-change', p),

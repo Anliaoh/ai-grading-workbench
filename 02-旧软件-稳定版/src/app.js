@@ -14102,12 +14102,59 @@ function bindAll() {
   }, 5000);
   // F149：API 模式内置 AI 分类 worker——岗位保留（同类卷照常产出），WB 分类子代理去掉。
   // 每 8 秒一批（20 份），看图按得分点/写法分组，写 classify/result.jsonl（消费链原样）。
+  // 图片绑定失败（错配邻卷）的结果已被主进程拒绝，不入账、不重派主控。
+  // 用同一名 AI 分类 worker 临时承担“同类卷复核”：只看被拒的原卷与标准，
+  // 独立重判后交回主进程按原评分契约、原图哈希校验并正常入账。
+  async function recoverBindingRecheck(b) {
+    const ai = getAiParams();
+    if (!b || !b.image || !(ai.mode === 'wbproxy' || (ai.endpoint && ai.apiKey && ai.model))) return;
+    const refs = buildReferenceMaterials();
+    const prompt = [
+      '你是同类卷复核助手。有一份评分结论被图片绑定校验拒绝：它引用了相邻学生的理由，不能作为这份卷的分数。',
+      '请只依据下面这一张原卷图和评分标准，独立逐点重新判分；不要猜测旧结论，也不要把其他卷的答案或分数带进来。',
+      '必须逐空对位：每个得分点只认写在对应空位中的答案，别处出现相同词句不得挪分；每点写学生实际写了什么及得分/不得分依据。',
+      '看不清或无法唯一确定时 hard=true、score=null，不要猜；合法时 points 每项须给 id、max、got、why，got合计必须等于score。',
+      'annotations按老师标准绘制非零得分点红框，给point和label；无把握可空数组。',
+      buildPrompt({ title: '错配结果被拒，同类卷复核重新独立判分' }, refs.text),
+      '只返回 buildPrompt 要求的严格 JSON 对象，不要 Markdown。'
+    ].join('\n');
+    let parsed = null;
+    try {
+      const ans = await window.api.aiScore({ images: [b.image, ...refs.images], prompt, ai });
+      if (ans && ans.ok) parsed = parseAiAnswer(ans.answer);
+    } catch (e) {}
+    const r = await window.api.bindingRecheckSubmit({
+      id: b.id, no: b.no, score: parsed && !parsed.hard ? parsed.score : null, reason: parsed ? parsed.reason : '',
+      points: parsed ? parsed.points : [], annotations: parsed ? parsed.annotations : [], hard: !!(parsed && parsed.hard)
+    });
+    if (r && r.ok && r.accepted) {
+      await refreshStats(true);
+      // 后台刷新后更新界面结论；不是教师操作，不给老师弹新任务。
+    } else if (r && Number(r.attempts) >= 3) {
+      await refreshStats(true);
+    }
+  }
   let classifyBusy = false;
   setInterval(async () => {
-    if (!apiAutoMode || !running || document.hidden || apiAutoPaused || classifyBusy) return;
+    if (classifyBusy) return;
+    // WorkBuddy 代理模式不需要软件自己跑常规分类，但被拒的错配卷必须也能
+    // 自动重新判：只轮询错配复核队列，不启动普通分类/判分，也不碰其他任务。
+    if (!apiAutoMode && !(cfg && cfg.aiMode === 'wbproxy')) return;
     classifyBusy = true;
     try {
+      if (!apiAutoMode) {
+        const rb = await window.api.bindingRecheckTask();
+        if (rb && rb.ok && rb.binding) await recoverBindingRecheck(rb.binding);
+        return;
+      }
       const task = await window.api.classifyAiTask({ cap: 20 });
+      if (task && task.ok && task.binding) {
+        try { await recoverBindingRecheck(task.binding); } catch (e) {}
+      }
+      // 错配复核不依赖主批改还在运行、也不依赖窗口可见：即使最后一批才被拒、
+      // 主批已完成或窗口最小化，也让同一个 worker 把错卷重判完再停。
+      // 普通分类/判分仍必须等老师开始并保持运行；暂停时也不接新分类活。
+      if (!running || document.hidden || apiAutoPaused) return;
       if (!task || !task.ok || !task.items || !task.items.length) {
         // 没有待分卷也要刷心跳（节点判据要用到）
         if (task && task.ok) await window.api.classifyAiHeartbeat();

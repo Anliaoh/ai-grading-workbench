@@ -349,7 +349,7 @@ const ARCHIVE_BLOCKED_CHANNELS = new Set([
   'session-review-undo', 'session-feedback-mark', 'session-feedback-undo',
   'session-feedback-edit', 'session-feedback-preview', 'session-recheck-apply',
   'rules-rollback-preview',
-  'classify-recheck-poll', 'classify-recheck-done',
+  'classify-recheck-poll', 'classify-recheck-done', 'binding-recheck-task', 'binding-recheck-submit',
   'session-reject-change', 'session-reject-undo', 'session-audit-level',
   'session-mark-submitted', 'session-approve', 'session-finish',
   'recheck-batch-start', 'recheck-batch-poll', 'recheck-batch-cancel',
@@ -1564,7 +1564,7 @@ function writeLaneQueue(k, s, cfg) {
     const rules = readJson(OFFLINE_RULES_FILE, null);
     const cards = (rules && rules.cards) || [];
     const indexRows = readJsonl(OFFLINE_INDEX);
-    const tasks = (s.records || []).filter(r => r && r.offlineState === OFFLINE_SENT
+  const tasks = (s.records || []).filter(r => r && !r.bindingRecheckHeld && r.offlineState === OFFLINE_SENT
       && Number(r.offlineLane) === Number(k)).map(r => {
       const row = indexRows.find(x => String(x && x.no) === String(r.no));
       const card = cards.find(c => (c.nos || []).map(String).includes(String(r.no)))
@@ -6715,7 +6715,7 @@ function runOfflineDispatch() {
   // 记录会停在 siteSubmitState='unknown'：这种卷网站上根本没有，判完也回评不进去
   // （实测报「密号 xxx 不在批阅记录里」，只能 drop 掉，还顺手把份数减 1）。
   // 所以先把它们挂起（zeroPending），交给 offlineStep 补交或交回老师，别浪费一路子代理去看图。
-  const allWaiting = offlineRecs(s).filter(r => r.offlineState === OFFLINE_WAIT);
+  const allWaiting = offlineRecs(s).filter(r => r.offlineState === OFFLINE_WAIT && !r.bindingRecheckHeld);
   const waiting = allWaiting.filter(r => r.siteSubmitState === 'submitted' || r.siteSubmitted === true);
   const pendingZero = allWaiting.filter(r => !(r.siteSubmitState === 'submitted' || r.siteSubmitted === true));
   if (pendingZero.length) {
@@ -6752,7 +6752,7 @@ function runOfflineDispatch() {
   // 总缓冲仍由界面的 bufferTarget 控制，不会多喂 0 分占位给网站。
   const sentByLane = new Map();
   for (const r of offlineRecs(s)) {
-    if (r.offlineState !== OFFLINE_SENT) continue;
+    if (r.offlineState !== OFFLINE_SENT || r.bindingRecheckHeld) continue;
     const k = Math.max(1, Math.min(lanes, Number(r.offlineLane) || 1));
     sentByLane.set(k, (sentByLane.get(k) || 0) + 1);
   }
@@ -6950,10 +6950,183 @@ function resultImageBindingError(x) {
     if (!_offlineBindingRejected.has(key)) {
       _offlineBindingRejected.add(key);
       try { appendJsonl(path.join(OFFLINE_ROOT, 'result-binding-rejected.jsonl'), { at: new Date().toISOString(), lane, no: String(x && x.no || ''), kind: String(x && x.kind || 'score'), expectedImage: String(item.image), gotImage: String(x && x.image || ''), expectedDigest, gotDigest }); } catch (e) {}
+      // 错配的评分结论不入账；直接交给现成的同类卷复核路重看原卷、重新判分。
+      // 不派新评分路，也不让主控重新发任务。结果由 binding-recheck-results.jsonl
+      // 回到原评分路，仍走 applyOfflineResult 的图片哈希复核和正常入账/回写。
+      if ((!x.kind || x.kind === 'score') && r && (r.offlineState === OFFLINE_WAIT || r.offlineState === OFFLINE_SENT)) {
+        enqueueBindingRecheck(lane, String(x.no), String(item.image), expectedDigest);
+      }
     }
     return 'result-image-binding-mismatch';
   }
   return '';
+}
+// —— 图片绑定失败的同类卷复核队列（异步落盘、原地重判，不重走主控派单）——
+const BINDING_RECHECK_FILE = path.join(OFFLINE_CLASSIFY_DIR, 'binding-recheck-requests.json');
+const BINDING_RECHECK_RESULTS_FILE = path.join(OFFLINE_CLASSIFY_DIR, 'binding-recheck-results.jsonl');
+function readBindingRecheckQueue() {
+  const q = readJson(BINDING_RECHECK_FILE, null);
+  return { pending: Array.isArray(q && q.pending) ? q.pending : [], done: Array.isArray(q && q.done) ? q.done : [] };
+}
+function writeBindingRecheckQueue(q) {
+  writeJson(BINDING_RECHECK_FILE, { updatedAt: new Date().toISOString(), pending: q.pending.slice(0, 200), done: q.done.slice(-400) });
+}
+function enqueueBindingRecheck(lane, no, image, digest) {
+  try {
+    const q = readBindingRecheckQueue();
+    const id = [no, image, digest].join('|');
+    if (q.done.some(x => String(x && x.id) === id) || q.pending.some(x => String(x && x.id) === id)) return false;
+    const s = currentSession();
+    const rec = s && Array.isArray(s.records) ? s.records.find(r => r && String(r.no) === String(no)) : null;
+    const raw = (rec && (rec.offlineRawPoints || rec.points)) || [];
+    q.pending.push({ id, no: String(no), lane: Number(lane), image: String(image), imageSha256: String(digest), imagePath: path.join(offlinePartDir(lane), String(image)), at: new Date().toISOString(), attempts: 0,
+      rubric: String((s && s.config && s.config.rubric) || '').slice(0, 12000), maxScore: Number(s && s.config && s.config.maxScore) || 0,
+      scoreStep: Number(s && s.config && s.config.scoreStep) || 0.5, points: (Array.isArray(raw) ? raw : []).map(p => ({ id: String(p.id || ''), max: p.max, got: p.got })) });
+    writeBindingRecheckQueue(q);
+    // 原记录交给原地复核期间不再接受常规派单/超时救援，避免又落到原来的评分路重判。
+    if (rec) { rec.bindingRecheckHeld = true; rec.bindingRecheckAt = new Date().toISOString(); saveSession(s); }
+    return true;
+  } catch (e) { return false; }
+}
+function bindingRecheckTaskFor(s) {
+  if (!s || !Array.isArray(s.records)) return null;
+  const q = readBindingRecheckQueue();
+  const req = q.pending.find(x => x && x.no && s.records.some(r => r && String(r.no) === String(x.no)
+    && (r.offlineState === OFFLINE_WAIT || r.offlineState === OFFLINE_SENT)));
+  if (!req) return null;
+  let image = '';
+  try {
+    const fp = path.join(offlinePartDir(req.lane), String(req.image));
+    const buf = fs.readFileSync(fp);
+    const ext = /\.png$/i.test(req.image) ? 'png' : (/\.gif$/i.test(req.image) ? 'gif' : 'jpeg');
+    image = 'data:image/' + ext + ';base64,' + buf.toString('base64');
+  } catch (e) { return null; }
+  const rec = s.records.find(r => r && String(r.no) === String(req.no));
+  const raw = (rec && (rec.offlineRawPoints || rec.points)) || [];
+  return { id: req.id, no: req.no, image, imageSha256: req.imageSha256, reason: '上次评分结论与这张原卷的图片绑定不一致，已拒绝入账；请作为同类卷复核，独立重看原卷重新判分。',
+    rubric: String((s.config && s.config.rubric) || '').slice(0, 12000), maxScore: Number(s.config && s.config.maxScore) || 0,
+    scoreStep: Number(s.config && s.config.scoreStep) || 0.5, points: Array.isArray(raw) ? raw.map(p => ({ id: String(p.id || ''), max: p.max, got: p.got })) : [] };
+}
+ipcMain.handle('binding-recheck-task', () => {
+  const s = currentSession();
+  if (!s || s.archived) return { ok: true, binding: null };
+  return { ok: true, binding: bindingRecheckTaskFor(s) };
+});
+function failBindingRecheckAttempt(s, q, req, error, rowSig) {
+  if (rowSig) {
+    req.invalidResultSigs = Array.isArray(req.invalidResultSigs) ? req.invalidResultSigs : [];
+    if (req.invalidResultSigs.includes(rowSig)) return false;
+    req.invalidResultSigs = req.invalidResultSigs.concat(rowSig).slice(-10);
+  }
+  req.attempts = (Number(req.attempts) || 0) + 1;
+  req.lastError = String(error || '同类卷复核未返回可入账的有效分数');
+  if (req.attempts >= 3) {
+    q.pending = q.pending.filter(x => x !== req);
+    q.done.push({ ...req, stoppedAt: new Date().toISOString() });
+    const rec = (s.records || []).find(r => r && String(r.no) === String(req.no));
+    if (rec) {
+      delete rec.bindingRecheckHeld; delete rec.bindingRecheckAt;
+      const at = new Date().toISOString();
+      try { GradingMachine.apply(rec, { type: 'ai-undecidable', state: OFFLINE_UNDECIDED, at }); } catch (e) {}
+      rec.offlineDoubt = '错配结果已拒绝；同类卷复核 3 次未给出有效分数，请老师核对原卷';
+      rec.offlineRawPoints = [];
+      rec.offlinePlaceholder = true;
+      rec.hard = true; rec.pendingReview = true; rec.recheckState = 'undecided';
+      rec.recheckWhy = rec.offlineDoubt; rec.needsRecheck = false; rec.allReviewed = false;
+      rec.source = '待教师批改'; rec.score = null; rec.offlineScore = null;
+    }
+    writeBindingRecheckQueue(q);
+    saveSession(s);
+    return true;
+  }
+  writeBindingRecheckQueue(q);
+  return false;
+}
+ipcMain.handle('binding-recheck-submit', (e, p) => {
+  const s = currentSession();
+  if (!s || s.archived) return { ok: false, error: '没有进行中的会话' };
+  const q = readBindingRecheckQueue();
+  const req = q.pending.find(x => x && String(x.id) === String(p && p.id));
+  if (!req) return { ok: false, error: '这份错配复核已处理或不存在' };
+  const rec = s.records.find(r => r && String(r.no) === String(req.no));
+  if (!rec) return { ok: false, error: '找不到原卷记录' };
+  if (rec.offlineState !== OFFLINE_WAIT && rec.offlineState !== OFFLINE_SENT) {
+    q.pending = q.pending.filter(x => x !== req); q.done.push(req); writeBindingRecheckQueue(q);
+    return { ok: true, skipped: true, reason: '该卷已被其他有效结果处理' };
+  }
+  const score = Number(p && p.score);
+  const points = normPoints(p && p.points);
+  const sum = points.reduce((a, b) => a + Number(b.got || 0), 0);
+  const max = Number(s.config && s.config.maxScore) || 0;
+  const step = Number(s.config && s.config.scoreStep) || 0.5;
+  if (!Number.isFinite(score) || score < 0 || (max > 0 && score > max) || Math.abs(sum - score) > 1e-6
+      || !points.length || (step > 0 && Math.abs(Math.round(score / step) * step - score) > 1e-6)) {
+    failBindingRecheckAttempt(s, q, req, '同类卷复核未给出与得分点合计一致的有效总分', '');
+    return { ok: false, error: req.lastError, attempts: req.attempts };
+  }
+  const boxes = sanitizeBoxes(p && p.annotations);
+  const recoveryWhy = String((p && (p.reason || p.why)) || '同类卷复核重判').slice(0, 300);
+  const x = { no: req.no, kind: 'score', __lane: Number(req.lane), image: req.image, imageSha256: req.imageSha256,
+    score, reason: recoveryWhy, why: recoveryWhy, points,
+    annotations: boxes, judgeMs: Number(p && p.judgeMs) || undefined };
+  const byNo = new Map(s.records.map(r => [String(r.no), r]));
+  _offlineBindingByNo = byNo;
+  let bindingError = '';
+  try { bindingError = resultImageBindingError(x); } finally { _offlineBindingByNo = null; }
+  if (bindingError) return { ok: false, error: bindingError };
+  applyOfflineResult(s, byNo, x, max);
+  const accepted = rec.offlineState === OFFLINE_GRADED && Number(rec.offlineScore) === score;
+  if (!accepted) {
+    req.attempts = (Number(req.attempts) || 0) + 1;
+    req.lastError = '同类卷复核结果未通过评分契约';
+    writeBindingRecheckQueue(q);
+    return { ok: false, error: req.lastError, attempts: req.attempts };
+  }
+  req.acceptedAt = new Date().toISOString();
+  q.pending = q.pending.filter(x => x !== req); q.done.push(req); writeBindingRecheckQueue(q);
+  delete rec.bindingRecheckHeld; delete rec.bindingRecheckAt;
+  rec.bindingRecheckRecovered = { at: req.acceptedAt, by: '同类卷复核', no: req.no, score, replacedBindingError: 'result-image-binding-mismatch' };
+  saveSession(s);
+  return { ok: true, accepted: true, no: req.no, score };
+});
+function consumeBindingRecheckResults(s) {
+  if (!s || s.archived) return 0;
+  const rows = readJsonl(BINDING_RECHECK_RESULTS_FILE);
+  if (!rows.length) return 0;
+  const q = readBindingRecheckQueue();
+  let applied = 0;
+  for (const p of rows) {
+    const req = q.pending.find(x => x && String(x.id) === String(p && (p.requestId || p.id)));
+    if (!req) continue;
+    // 磁盘结果没有可信的 requestId 时绝不猜归属；只接受明确带 id 的复核答复。
+    const rec = s.records.find(r => r && String(r.no) === String(req.no));
+    if (!rec || (rec.offlineState !== OFFLINE_WAIT && rec.offlineState !== OFFLINE_SENT)) continue;
+    const score = Number(p.score), points = normPoints(p.points);
+    const sum = points.reduce((a, b) => a + Number(b.got || 0), 0);
+    const max = Number(s.config && s.config.maxScore) || 0;
+    if (!Number.isFinite(score) || score < 0 || (max > 0 && score > max) || !points.length || Math.abs(sum - score) > 1e-6) {
+      failBindingRecheckAttempt(s, q, req, '同类卷复核未给出与得分点合计一致的有效总分', JSON.stringify(p));
+      continue;
+    }
+    const recoveryWhy = String(p.reason || p.why || '同类卷复核重判').slice(0, 300);
+    const x = { no: req.no, kind: 'score', __lane: Number(req.lane), image: req.image, imageSha256: req.imageSha256,
+      score, reason: recoveryWhy, why: recoveryWhy, points,
+      annotations: sanitizeBoxes(p.annotations), judgeMs: Number(p.judgeMs) || undefined };
+    const byNo = new Map(s.records.map(r => [String(r.no), r]));
+    _offlineBindingByNo = byNo;
+    let bindingError = ''; try { bindingError = resultImageBindingError(x); } finally { _offlineBindingByNo = null; }
+    if (bindingError) continue;
+    applyOfflineResult(s, byNo, x, max);
+    if (rec.offlineState === OFFLINE_GRADED && Number(rec.offlineScore) === score) {
+      req.acceptedAt = new Date().toISOString();
+      q.pending = q.pending.filter(v => v !== req); q.done.push(req);
+      delete rec.bindingRecheckHeld; delete rec.bindingRecheckAt;
+      rec.bindingRecheckRecovered = { at: req.acceptedAt, by: '同类卷复核', no: req.no, score, replacedBindingError: 'result-image-binding-mismatch' };
+      applied++;
+    }
+  }
+  if (applied) { writeBindingRecheckQueue(q); saveSession(s); }
+  return applied;
 }
 let _offlineBindingByNo = null;
 function byNo_get(x) { return _offlineBindingByNo && _offlineBindingByNo.get(String(x && x.no || '')) || null; }
@@ -7825,7 +7998,7 @@ function rescueDeadLaneWork(s) {
     const nowMs = Date.now();
     let requeued = 0;
     for (const r of offlineRecs(s)) {
-      if (r.offlineState !== OFFLINE_SENT) continue;
+      if (r.offlineState !== OFFLINE_SENT || r.bindingRecheckHeld) continue;
       const sentAt = r.offlineSentAt ? Date.parse(r.offlineSentAt) : NaN;
       if (Number.isFinite(sentAt) && nowMs - sentAt < 4 * 60 * 1000) continue;  // 4分钟内可能还在判
       GradingMachine.apply(r, { type: 'requeue', at: new Date().toISOString() });
@@ -7840,7 +8013,7 @@ function rescueDeadLaneWork(s) {
   const rows = readJsonl(OFFLINE_INDEX);
   let rescued = 0;
   for (const r of offlineRecs(s)) {
-    if (r.offlineState !== OFFLINE_SENT) continue;
+    if (r.offlineState !== OFFLINE_SENT || r.bindingRecheckHeld) continue;
     const lane = Math.max(1, Math.min(lanes, Number(r.offlineLane) || 1));
     let stopped = false;
     try { stopped = fs.existsSync(offlineStopFile(lane)); } catch (e) {}
@@ -8042,6 +8215,10 @@ function drainPendingAnnotations(s) {
 function runOfflinePoll() {
   const s = currentSession();
   if (!s) return { ok: false, error: '没有进行中的会话' };
+  // 被图片绑定校验拒绝的错配结果不入账；同类卷复核给出的新结论在这里
+  // 仍按原评分路契约、原图哈希验真后直接落库，不经过主控，也不需要再次派卷。
+  let bindingRecovered = 0;
+  try { bindingRecovered = consumeBindingRecheckResults(s); } catch (e) {}
   // 游标只属于当前会话。换到下一题/新会话时不能沿用旧游标，
   // 否则新 result.jsonl 的早期行会被旧值当成“已经应用”而永久跳过。
   const laneSid = String(s.id || '');
@@ -8084,7 +8261,7 @@ function runOfflinePoll() {
   // 这样即使游标曾经被异常推进/跨会话沿用，已写入 result.jsonl 的结论也能被应用。
   // 已 graded/rescored 的卷不参与，避免每轮重放历史行。
   const unresolvedNos = new Set((s.records || [])
-    .filter(r => r && (r.offlineState === OFFLINE_WAIT || r.offlineState === OFFLINE_SENT))
+    .filter(r => r && !r.bindingRecheckHeld && (r.offlineState === OFFLINE_WAIT || r.offlineState === OFFLINE_SENT))
     .map(r => String(r.no || ''))
     .filter(Boolean));
   for (let k = 1; k <= lanes; k++) {
@@ -8154,9 +8331,9 @@ function runOfflinePoll() {
   // 说明这份永远等不到结论，退回队列重新派，别让回评一直等它。
   const indexed = new Set(readJsonl(OFFLINE_INDEX).map(x => String((x && x.no) || '')));
   let recovered = 0;
-  for (const r of offlineRecs(s)) {
-    if (r.offlineState !== OFFLINE_SENT) continue;
-    if (indexed.has(String(r.no))) continue;
+for (const r of offlineRecs(s)) {
+  if (r.offlineState !== OFFLINE_SENT || r.bindingRecheckHeld) continue;
+  if (indexed.has(String(r.no))) continue;
     GradingMachine.apply(r, { type: 'requeue', at: new Date().toISOString() });
     r.offlineLane = null;
     r.offlineSentAt = null;
@@ -8168,7 +8345,7 @@ function runOfflinePoll() {
   // 不存在或不含这些卷号，就重写一次（幂等、便宜）。
   let queuesFixed = 0;
   for (let k = 1; k <= lanes; k++) {
-    const sentForLane = (s.records || []).filter(r => r && r.offlineState === OFFLINE_SENT && Number(r.offlineLane) === Number(k));
+    const sentForLane = (s.records || []).filter(r => r && !r.bindingRecheckHeld && r.offlineState === OFFLINE_SENT && Number(r.offlineLane) === Number(k));
     if (!sentForLane.length) continue;
     const qf = offlineLaneQueueFile(k);
     let q = null;
@@ -8183,7 +8360,7 @@ function runOfflinePoll() {
   }
   const relayRequests = writeRelayRequests(s);
   if (lanesTouched.length || annotationApplied || rescued || recovered || queuesFixed || redrawFlagsCleared) saveSession(s);
-  return { ok: true, applied, annotationApplied, tailQueued, redrawQueued, redrawFlagsCleared, rescued, recovered, queuesFixed, relayRequests, lanes: lanesTouched, counts: offlineCounts(s) };
+  return { ok: true, applied, bindingRecovered, annotationApplied, tailQueued, redrawQueued, redrawFlagsCleared, rescued, recovered, queuesFixed, relayRequests, lanes: lanesTouched, counts: offlineCounts(s) };
 }
 ipcMain.handle('offline-poll', () => runOfflinePoll());
 
@@ -8197,8 +8374,8 @@ ipcMain.handle('api-judge-pending', () => {
   const cfg = s.config || {};
   const lanes = activeLanes(s, cfg);
   const items = [];
-  for (const r of (s.records || [])) {
-    if (!r || r.offlineState !== OFFLINE_SENT) continue;
+for (const r of (s.records || [])) {
+  if (!r || r.offlineState !== OFFLINE_SENT || r.bindingRecheckHeld) continue;
     items.push({
       no: String(r.no),
       lane: Math.max(1, Math.min(lanes, Number(r.offlineLane) || 1)),
@@ -8293,7 +8470,8 @@ ipcMain.handle('classify-ai-task', (e, p) => {
   const s = currentSession();
   if (!s) return { ok: false, error: '没有进行中的会话' };
   const tasks = readJson(offlineClassifyTasksFile(), null);
-  if (!tasks || !Array.isArray(tasks.items) || !tasks.items.length) return { ok: true, items: [], at: '', done: 0 };
+  const binding = bindingRecheckTaskFor(s);
+  if (!tasks || !Array.isArray(tasks.items) || !tasks.items.length) return { ok: true, items: [], at: '', done: 0, binding };
   const tasksAt = String(tasks.at || '');
   // 已分组卷号（result.jsonl 各组 nos 去重）——分过的不再分
   const covered = new Set();
@@ -8338,7 +8516,7 @@ ipcMain.handle('classify-ai-task', (e, p) => {
       points: Array.isArray(x.points) ? x.points.slice(0, 8) : []
     };
   });
-  return { ok: true, at: tasksAt, items, cases, total: tasks.items.length, covered: covered.size, remaining: pending.length - batch.length };
+  return { ok: true, at: tasksAt, items, cases, binding, total: tasks.items.length, covered: covered.size, remaining: pending.length - batch.length };
 });
 ipcMain.handle('classify-ai-result', (e, p) => {
   const s = currentSession();
@@ -9346,6 +9524,11 @@ function buildClassifyInstruction(cfg) {
     `  ${dir}/rules.jsonl  AI 暂定口径：每组同写法同分且非老师判例时写一张，评分路会马上复用；老师后面可覆盖`,
     `  ${dir}/heartbeat.json 每轮写 {\"at\":\"当前 ISO 时间\",\"groups\":累计组数}`,
     `  ${dir}/stop.txt 出现就写最后一次心跳、回一句「同类卷分类收工」并结束；其他情况永远常驻轮询。`,
+    `  ${dir}/binding-recheck-requests.json  软件写：pending[] 是图片绑定校验拒绝的错配卷，需要你按同类卷复核重新独立判分。`,
+    `  ${dir}/binding-recheck-results.jsonl  你只在复核完 pending 中一份后追加一行（同 id 不要重复写）：`,
+    '  {"requestId":"原样抄 pending[].id","no":"pending[].no","score":整卷总分,"reason":"逐点给分理由","points":[{"id":"按原卷得分点","max":分值,"got":得分,"why":"依据"}],"annotations":[{"x":0,"y":0,"w":0,"h":0,"score":分值,"point":"得分点1","label":"得分点1·1分"}]}',
+    '  points 的 got 相加必须等于 score，并遵守评分标准、步长和满分；annotations 可空但不可猜框。看不清/无法唯一给分就明确写 score:null 或不要写结果；软件有限次数后交老师，不会把上次错配结论入账。',
+    '  这是最高优先的队列，先处理 pending；只通过这个结果文件提交复核，不写 p*/result.jsonl，不碰网站。',
     '',
     // 老师 2026-12-06 定：分类路常驻不换班——节点制下靠每 50 份节点叫醒做一次集中校验（F110），
     // 旧的"满一批收工换班"条款作废（会和常驻口径打架、白白多派子代理）。
@@ -9362,6 +9545,7 @@ function buildClassifyInstruction(cfg) {
     '',
     '【任务】',
     '- 每 5 秒一轮：刷新心跳 → 看 stop.txt → 先读 tasks.diff.jsonl 最后几行；只有需要全量重判时才读 tasks.json。',
+    '- 再看 binding-recheck-requests.json：pending[] 若有条目，逐条打开 imagePath 原卷图，按 rubric 独立重新给分并写 binding-recheck-results.jsonl，然后继续常规分类。不要照抄旧结论。',
     '- 先真正打开 imagePath 指向的原卷图看，不要只按 reason/opinion 的文字相似度分组。',
     '- 判「同类」的标准是**同一个根因 / 同一个得分点上的同类失误**，不是分数相同、不是措辞相似。',
     '- 空白卷、图像打不开的卷、没有结构化得分点的卷不要分组。',
