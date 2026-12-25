@@ -1303,7 +1303,7 @@ function writeOfflineRules(s) {
     });
     // 口径回滚预览：保留每次卡片快照（只存 key/got/why/source/nos，便于预览影响范围）。
     try {
-      appendJsonl(OFFLINE_RULES_HISTORY, {
+      appendRotatingJsonl(OFFLINE_RULES_HISTORY, {
         at: rulesAt, sessionId: String(s.id || ''),
         cards: cards.map(c => ({
           key: c.key, got: c.got, why: c.why, source: c.source,
@@ -1695,6 +1695,20 @@ function appendJsonl(file, obj) {
     fs.appendFileSync(file, JSON.stringify(obj) + '\n', 'utf-8');
     return true;
   } catch (e) { return false; }
+}
+
+// 纯诊断日志轮转：结果文件绝不走这里。超过上限时切一个 .1 备份，
+// 防止长跑一天后诊断/规则历史无限膨胀占满磁盘。
+function appendRotatingJsonl(file, obj, maxBytes = 2 * 1024 * 1024) {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (fs.existsSync(file) && fs.statSync(file).size >= maxBytes) {
+      const old = file + '.1';
+      try { fs.rmSync(old, { force: true }); } catch (e) {}
+      fs.renameSync(file, old);
+    }
+  } catch (e) {}
+  return appendJsonl(file, obj);
 }
 
 // 整体重写 jsonl（只用于「改已有行的字段」，比如掉线救援换路）。
@@ -6973,7 +6987,7 @@ function applyOfflineResult(s, byNo, x, max) {
     const r = byNo.get(no);
     // F159：诊断理由行为什么大量没落库（老师 10:14 发现 49 行只应用 15 行）
     try {
-      appendJsonl(path.join(OFFLINE_ROOT, 'reason-drop.jsonl'), {
+      appendRotatingJsonl(path.join(OFFLINE_ROOT, 'reason-drop.jsonl'), {
         at: new Date().toISOString(), no,
         hasRec: !!r,
         state: r ? String(r.offlineState || '') : '',
@@ -7883,8 +7897,13 @@ function applyOfflineAnnotationResult(s, byNo) {
   // 画框结果两个来源：① 专门的红框路 annotate/result.jsonl；
   // ② 老师 23:41 定的「尾卷评分路接红框」——评分路按 part==k 画，写 pK/annotate.jsonl。
   // 同一卷两个来源都有时，按文件顺序后写覆盖前写（评分路是后接手的，用它的）。
-  const rows = readJsonl(offlineAnnotateResultFile());
+  // 红框路 annotate/result.jsonl 是统一收件箱：重画结果带 redrawAt 会写在这里，
+  // 而各评分路的旧 annotate.jsonl 是首批画框快照。旧实现把 pK 追加在后面覆盖了
+  // 红框路的同号新结果，导致重画产物明明已落盘、界面却一直显示“红框作废/待重画”。
+  // 先铺旧分区，再让统一收件箱覆盖；同卷以最新一次重画为准。
+  const rows = [];
   for (let k = 1; k <= LANE_MAX; k++) rows.push(...readJsonl(offlineLaneAnnotateFile(k)));
+  rows.push(...readJsonl(offlineAnnotateResultFile()));
   if (!rows.length) return 0;
   const last = new Map();
   for (const x of rows) {
@@ -11317,7 +11336,14 @@ ipcMain.handle('session-record', (e, p) => {
 function tailDiag(step, detail) {
   try {
     const f = path.join(USER_DIR, '_tail_direct_diag.jsonl');
-    fs.appendFileSync(f, JSON.stringify({ at: new Date().toISOString(), step, detail }) + '\n', 'utf8');
+    // data:image 原卷可达数百 KB，诊断只保留长度/指纹摘要，绝不把答案图片写进日志。
+    const safe = (k, v) => {
+      if (typeof v !== 'string' || v.length <= 600) return v;
+      if (/^data:/i.test(v)) return `[data-url omitted ${v.length} chars]`;
+      return `${v.slice(0, 500)}…[truncated ${v.length} chars]`;
+    };
+    const compact = JSON.parse(JSON.stringify(detail || {}, safe));
+    appendRotatingJsonl(f, { at: new Date().toISOString(), step, detail: compact }, 4 * 1024 * 1024);
   } catch (e) {}
 }
 
@@ -14107,7 +14133,7 @@ ipcMain.handle('site-read-status', async () => {
       // 每次改卷单独存：有会话时诊断历史进该会话目录
       const sdir = sessionDataDir();
       const histFile = sdir ? path.join(sdir, 'site-diagnostic-history.jsonl') : SITE_DIAG_HISTORY;
-      fs.appendFileSync(histFile, JSON.stringify(snap) + '\n', 'utf-8');
+      appendRotatingJsonl(histFile, snap, 3 * 1024 * 1024);
     } catch (e) {}
     const status = { ok: true, ...r };
     return { ...status, stage: GradingState.classifySiteStatus(status) };
