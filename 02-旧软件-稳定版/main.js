@@ -10121,7 +10121,8 @@ function buildViewCore(s) {
   // 已由老师亲手定分的卷（含教师回评）立即移出，即使它曾经是 hard 或 recheckState=undecided。
   // 复核标记 undecided 只是“请老师看回评意见”，分数已经写回，不是未出分的难卷。
   const pendingJudgementRecs = s.records.filter(r => r && !isTeacherScored(r)
-    && (r.offlineState === OFFLINE_UNDECIDED || r.offlineState === 'hard-review'));
+    && (r.offlineState === OFFLINE_UNDECIDED || r.offlineState === 'hard-review'
+      || (r.offlineState === 'graded' && r.hard && r.score == null)));
   const pendingJudgement = pendingJudgementRecs.length;
   // 其中「离线并行批改判不了」的那部分：网站上已经交过 0 分、不会卡住换卷，
   // 所以卷子还没过完时不该抢主按钮、也不该停下批改；等过完卷再一起催老师定分。
@@ -10206,13 +10207,18 @@ function buildViewCore(s) {
   // 显示用的唯一口径：按“卷实际处在哪个阶段”分桶，不再把占位、难卷、尾卷或别处已阅混成“已批改”。
   // 旧 done/todo 继续留给动作阈值与兼容逻辑；界面/状态/速度只消费这里的 canonical。
   const canonicalQueued = offlineAny ? (offline.wait + offline.sent) : 0;
-  const canonicalAwaitingRescore = offlineAny ? offline.graded : 0;
+  // 离线复核判不了（hard 且尚无终分）的卷也会暂存为 offlineState='graded'，
+  // 但它已转交老师定分，由 hardTodo 统计，不能再算进“待回写”导致和难卷/尾卷重复扣账。
+  const canonicalHardGraded = offlineAny ? (s.records || []).filter(r => r
+    && r.offlineState === 'graded' && r.hard && r.score == null).length : 0;
+  const canonicalAwaitingRescore = offlineAny ? Math.max(0, offline.graded - canonicalHardGraded) : 0;
   const canonicalManualReview = offlineAny ? (offline.manualReview || 0) : 0;
   const canonicalAutoRetry = offlineAny ? (offline.autoRetry || 0) : 0;
   // 两类待办都要给老师看：静态难卷还没有分（计入待批改）；复核判不了的可能已有真分，
   // 但同样需要老师定夺。awaitingTeacher 是统一的可操作总数，unscoredTeacher 仅是前者。
   const canonicalUnscoredTeacher = s.archived ? 0 : hardTodo;
-  const canonicalAwaitingTeacher = s.archived ? 0 : pendingJudgement;
+  // 同一份难卷只归“老师定分”一个待办；不要一边算待回写、一边又不计入难卷格子。
+  const canonicalAwaitingTeacher = s.archived ? 0 : (offlineAny ? Math.max(pendingJudgement, hardTodo) : pendingJudgement);
   const canonicalLocalFinalDone = offlineAny ? localDone : done;
   const canonicalJudged = offlineAny ? Math.max(0, offline.total - offline.wait - offline.sent) : done;
   const canonicalLocalTodo = Math.max(0, total - canonicalLocalFinalDone);
