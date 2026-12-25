@@ -3153,7 +3153,7 @@ function startSessionAliveDaemon() {
           // F097:清回评游标——崩溃期间新 agent 写的结果被旧游标当「已应用」跳过（rescored 冻结、done 卡住）。
           // 清空后下轮 poll 从 result.jsonl 第 0 行重放；applyOfflineResult 对已 rescored 卷先到先得跳过、幂等。
           try {
-            _laneAppliedRows.clear();
+            reloadLaneApplyCursors();
             _resumeCursorClearedAt = Date.now();
             wakeDiag('resume-clear-applied-rows', { live, via: handshakeOk ? 'handshake' : 'crash-resume' });
           } catch (e) {}
@@ -3221,7 +3221,7 @@ function startApiServer() {
             // F103（2026-12-07 20:09）：API 版中断恢复也要清回评游标（同 F097）——
             // 崩溃期间 API 提交的结果会被旧游标当"已应用"跳过（rescored 冻结、done 不动）。
             // applyOfflineResult 对已 rescored 卷先到先得跳过，重放幂等。
-            try { _laneAppliedRows.clear(); wakeDiag('api-resume-clear-applied-rows', { seq }); } catch (e) {}
+            try { reloadLaneApplyCursors(); wakeDiag('api-resume-clear-applied-rows', { seq }); } catch (e) {}
             return send(res, 200, { ok: true, seq, hint: '主控读到新 seq 后重派子代理并写 ack.json' });
           }
           // POST /api/config/batch —— 配置批次大小（0=不分批）
@@ -6608,7 +6608,45 @@ const OFFLINE_RESCORED = 'rescored';
 // 同路分支又把 siteSyncPending 置 true 并写一条 same-lane-rescore —— 实测 5 分钟 1552 条 auto-fix、
 // 且「同步 N 份」永远清不掉。只增量应用新行才能根治（2026-12-03 10:26）。
 const _laneAppliedRows = new Map();
+// 迁移水位：持久化文件不存在时由旧代码首次接管，水位为0；一旦建立持久化
+// 游标，就只处理水位之后的新行。否则每次重启从第0行重放历史结论，会把
+// 已经到账的真分重新打成“两路冲突/难卷”，甚至覆盖教师确认的结果。
+const _laneAppliedFloor = new Map();
 let _laneAppliedSession = null;
+const LANE_APPLIED_CURSOR_FILE = path.join(OFFLINE_ROOT, 'lane-apply-cursors.json');
+function loadLaneApplyCursors(s) {
+  _laneAppliedRows.clear();
+  _laneAppliedFloor.clear();
+  _laneAppliedSession = String((s && s.id) || '');
+  try {
+    const saved = JSON.parse(fs.readFileSync(LANE_APPLIED_CURSOR_FILE, 'utf8'));
+    if (saved && saved.version === 1 && String(saved.sessionId || '') === _laneAppliedSession) {
+      for (const [k, n] of Object.entries(saved.rows || {})) {
+        if (Number.isFinite(Number(n)) && Number(n) >= 0) _laneAppliedRows.set(Number(k), Number(n));
+      }
+      for (const [k, n] of Object.entries(saved.floor || {})) {
+        if (Number.isFinite(Number(n)) && Number(n) >= 0) _laneAppliedFloor.set(Number(k), Number(n));
+      }
+    }
+  } catch (e) {}
+}
+function saveLaneApplyCursors(s) {
+  try {
+    if (!s || String(s.id || '') !== _laneAppliedSession) return;
+    const rows = {}, floor = {};
+    for (const [k, n] of _laneAppliedRows) rows[k] = n;
+    for (const [k, n] of _laneAppliedFloor) floor[k] = n;
+    const tmp = LANE_APPLIED_CURSOR_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, sessionId: _laneAppliedSession, rows, floor, at: new Date().toISOString() }), 'utf8');
+    fs.renameSync(tmp, LANE_APPLIED_CURSOR_FILE);
+  } catch (e) {}
+}
+function reloadLaneApplyCursors() {
+  // 不再清空后重放全部历史；崩溃期间新追加、尚未记账的行本来就在旧游标之后。
+  let s = null;
+  try { s = currentSession(); } catch (e) {}
+  loadLaneApplyCursors(s || { id: _laneAppliedSession });
+}
 let _resumeCursorClearedAt = 0;  // F097:崩溃恢复清回评游标去重(只清一次,防每轮重放)
 // 派活的跨轮游标（老师 2026-12-03 10:58 实测：8 路只用了 6 路，p7/p8 全程 0 份）。
 // 原来 laneCursor 是 dispatch 函数内的局部变量，每次调用都从 lanePool[0] 重来；
@@ -8227,10 +8265,7 @@ function runOfflinePoll() {
   // 游标只属于当前会话。换到下一题/新会话时不能沿用旧游标，
   // 否则新 result.jsonl 的早期行会被旧值当成“已经应用”而永久跳过。
   const laneSid = String(s.id || '');
-  if (_laneAppliedSession !== laneSid) {
-    _laneAppliedRows.clear();
-    _laneAppliedSession = laneSid;
-  }
+  if (_laneAppliedSession !== laneSid) loadLaneApplyCursors(s);
   // 统一派单（2026-12-06）：红框队列 inflight 超时回收——代理挂了/换班时把任务退回 pending。
   // 队列不存在（未进尾卷）时是 no-op。5 分钟没写入的 inflight 视为丢弃。
   if (fs.existsSync(offlineAnnotateDispatchFile())) { try { reclaimAnnotateDispatch(5 * 60 * 1000, s); } catch (e) {} }
@@ -8282,9 +8317,11 @@ function runOfflinePoll() {
     let startRow = _laneAppliedRows.get(k) || 0;
     if (startRow > rows.length) startRow = 0;
     let fresh = startRow > 0 ? rows.slice(startRow) : rows;
+    const retryFloor = Math.min(startRow, _laneAppliedFloor.get(k) || 0);
     if (unresolvedNos.size) {
       // 只回查游标之前的历史段；游标后的新行已经在 fresh 里，避免同一行重复应用/记录日志。
-      const retryRows = rows.slice(0, startRow).filter(x => {
+      // 持久化迁移水位前的结果是不可重放的历史；只允许水位后的新行重新核对。
+      const retryRows = rows.slice(retryFloor, startRow).filter(x => {
         const no = String((x && x.no) || '');
         return no && unresolvedNos.has(no);
       });
@@ -8318,6 +8355,7 @@ function runOfflinePoll() {
     }
     // 只有本路这一批真正处理完，才推进游标；异常时下次会重试，不会把未应用的行跳过去。
     _laneAppliedRows.set(k, rows.length);
+    saveLaneApplyCursors(s);
   }
   // 红框标注独立一路：只读 annotate/result.jsonl，只改 annotations，不碰分数。
   const annotationApplied = applyOfflineAnnotationResult(s, byNo);
