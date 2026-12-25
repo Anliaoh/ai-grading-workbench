@@ -14,7 +14,7 @@ const GradingMachine = require(path.join(root, 'src', 'grading', 'machine.js'));
 
 test('旧 graded 折算分经真实拒绝函数撤销待回写资格并留审计', () => {
   const start = main.indexOf('function rejectNonContractScore(r, x, verdict, max, stage) {');
-  const end = main.indexOf('\nfunction applyOfflineResult(', start);
+  const end = main.indexOf('\n// 结果归属硬绑定', start);
   assert.ok(start > 0 && end > start);
   const audits = [];
   const context = {

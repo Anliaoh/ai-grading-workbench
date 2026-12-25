@@ -55,3 +55,23 @@ test('同类卷代理已覆盖的卷不再混入本地粗分卡', () => {
   assert.match(body, /const local = uncoveredForLocal\.length \? \(classifySections\(uncoveredForLocal\)/);
   assert.doesNotMatch(body, /covered \* 2 >= nos\.length/);
 });
+
+test('同类卷覆盖统计使用完整成员，不把展示用120条截断当覆盖范围', () => {
+  const start = main.indexOf('function classifyAgentSections');
+  const end = main.indexOf('function offlineHandoffFile', start);
+  const body = main.slice(start, end);
+  assert.match(body, /_allNos: new Set\(\)/);
+  assert.match(body, /g\._allNos\.add\(String\(no\)\)/);
+  assert.match(body, /Object\.defineProperty\(card, '_allNos'/);
+  const merge = main.slice(main.indexOf('function mergedClassifySections'), main.indexOf('function sameAnswerNos'));
+  assert.match(merge, /g\._allNos \|\| g\.nos/);
+});
+
+test('评分与红框结果必须绑定同一图片内容，防止相邻卷结论错配', () => {
+  assert.match(main, /function resultImageBindingError\(x\)/);
+  assert.match(main, /return 'result-image-binding-mismatch'/);
+  assert.match(main, /if \(resultImageBindingError\(x\)\) return 0;/);
+  assert.match(main, /if \(boxBindingError\) continue;/);
+  assert.match(main, /imageSha256: String\(row\.image \|\| ''\) \? offlineImageDigest/);
+  assert.match(main, /软件会按图片内容 SHA-256 拒绝任何不匹配的结果/);
+});
