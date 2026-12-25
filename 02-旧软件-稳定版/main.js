@@ -4109,6 +4109,12 @@ ipcMain.handle('site-autofill-login', async () => {
     if (epoch !== gradingAuthEpoch || gradingWin !== win || win.isDestroyed()) return { ok: false, stale: true };
     // 记录每次自动登录尝试，便于失败时定位卡在哪一步
     try { const sd = sessionDataDir(); writeJson(sd ? path.join(sd, 'autofill-diag.json') : AUTOFILL_DIAG_FILE, { at: new Date().toISOString(), ...r }); } catch (e) {}
+    // 上进登录页提交账号密码后会弹出安全验证（滑块/点选），无法由软件代替老师完成。
+    // 复用“teacher-verify”交接：主界面把内嵌网站显示给老师，由老师完成验证；
+    // 登录态建立后 watchSiteLogin 会继续接管任务列表，不会重复提交。
+    if (siteAdapter && siteAdapter.id === 'sipd' && r && r.ok && (r.phase === 'filled' || r.submitted)) {
+      return { ok: true, ...r, phase: 'teacher-verify', filled: true, site: 'sipd' };
+    }
     return { ok: true, ...r };
   } catch (err) {
     try { const sd = sessionDataDir(); writeJson(sd ? path.join(sd, 'autofill-diag.json') : AUTOFILL_DIAG_FILE, { at: new Date().toISOString(), ok: false, error: err.message }); } catch (e) {}
