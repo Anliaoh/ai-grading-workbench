@@ -18,6 +18,7 @@ const CollectReceipt = require('./src/grading/collect-receipt.js');
 const WritebackRetryPolicy = require('./src/writeback-retry-policy.js');
 const GradeScoreContract = require('./src/grade-score-contract.js');
 const GradingRecheckPointRepair = require('./src/recheck-point-repair.js');
+const GradingPointVote = require('./src/grading/point-vote.js');
 const RecordsPackage = require('./src/records/package.js');
 const SiteAdapters = require('./src/site-adapters/index.js');
 const SiteOperationQueue = require('./src/site-operation-queue.js');
@@ -2528,6 +2529,8 @@ function buildRecheckInstruction(cfg, lane) {
   // 复核改分后要按新结果重画红框：红框任务/结果在离线目录的 annotate/ 下（老师 2026-12-02）
   const annotDir = path.join(OFFLINE_ROOT, 'annotate').replace(/\\/g, '/');
   const multi = laneCountOf(cfg, 'recheck') > 1;
+  const batchMeta = readJson(f.batch, null);
+  const secondMode = !!(batchMeta && batchMeta.second);
   return [
     `你是我的【复核子代理·第 ${k} 路】，专门做复核。你不登录、不打开、不操作阅卷网站，也不碰批改通道。`,
     '',
@@ -2538,18 +2541,30 @@ function buildRecheckInstruction(cfg, lane) {
     '【工作方式：读本地文件判，不碰网站】',
     `1. 读 ${dir}/batch.json。里面有：maxScore / scoreStep / rubric（评分标准）、cases（老师核定过的判例）、items（这一批要复核的卷，每份含 no、image 文件名、aiScore、score、reason 原判理由、opinion 老师的意见、pointTag 老师这条意见针对的得分点）。`,
     `2. 原卷图就在同目录，items[].image 是文件名，直接打开看。**不要去网站抓卷、不要登录**，只用本地这张图。`,
-    '3. 逐份判断，只看老师指出的那个得分点：这份卷在这个点上的写法，是不是和 opinion / cases 说的那种问题一样。',
-    '3.1 顺手把这个得分点的状态回填掉（历史卷没有记录，只靠你这一次看原卷补）：',
-    '   item 里如果已经有 points 就跳过；没有的话，按评分标准把这一份的给分点状态写进 point。',
-    '   {"id":"第1空","max":1,"got":0,"why":"整条横线空白"}  —— got 写你看原卷判出来的实际得分，max 写该点满分。',
-    '   只写老师意见涉及的那个得分点和同一小问的其它分点，拿不准的整个 point 省略，不要编。',
-    '4. 判完把结果写回同目录 result.json（老师 2026-12-06 定：只输出不同意见）：',
-    '   - **同判（你复核后认为原分对）**：只写一行极简的 {"no":"卷号","decidable":true,"score":原分,"why":"","doubt":""}——这行只是告诉软件"这份核过了、同判"。',
-    '   - **改分**：写 {"no":"卷号","decidable":true,"score":新总分,"why":"40字内","doubt":"","point":{"id":"原判points里的唯一id","max":该点原满分,"got":改后该点得分}}。只改意见针对的那一个点，其他点的 max/got 原样不动；新总分必须严格等于修改后全部点 got 的总和。不得把单点分当整卷总分；没有结构化点或改点后总分不等于逐点合计，软件会退回老师。',
-    '   - **判不了**：写 {"no":"卷号","decidable":false,"score":null,"why":"40字内","doubt":"卡点","point":{...可省略}}。',
-    '   - 每份卷都必须有一行（同判也要写极简行），否则软件会当成"没判"反复补派。createdAt 原样抄 batch.json 的。',
-    '5. 每判完几份就整体重写一次 result.json（已判的都要带上，不要漏）。软件会边读边应用，判多少显示多少。',
-    '全部判完后再写一次完整结果，然后在对话里回一句「复核完成：可判 N 份、判不了 M 份」。',
+    ...(secondMode ? [
+      '3. 【本轮是二评：整卷逐点独立重评，不是照着原判挑一个点】逐份重新看原卷与 rubric/cases，对全部得分点独立给 got。items[].points 是一评的逐点票，只用于写完后比较，不是标准答案；禁止因为一评给了某分就直接沿用，也禁止把一评的总分当某个点的分值。',
+      '3.1 逐点四件事：①这个点有没有得分依据；②对应学生原句是什么；③为什么给 got 这个分（扣分也要写清依据）；④把 got 与文字理由逐字对照。得正分必须写正分依据，不得写“未答/不得分/0分”；got=0 必须写零分依据，不得写“给1分/得2分”。理由与 got 任何矛盾都作废，不能输出骗过自己的票。',
+      '3.2 每题 points 必须完整：按一评 points 的 id、max、顺序逐点列全，不增不减、不改 id/max。每点格式 {"id":"得分点1","max":2,"got":1,"why":"只简述学生该点的实际答案，≤60字"}。why 只写学生答案简述，不写“得分点一”、不写得几分或不得分，由软件统一拼成“得分点一：……，得1分/不得分”；文字必须与 got 一致，got=0 只能描述缺失/错误，got>0 描述答出的依据。got 必须在 0..max；总分只能由你全部点 got 相加，禁止先定总分再反推点分、四舍五入或凑原总分。没有足够依据就 decidable=false，不要猜。',
+      '3.3 旧版“只报一个 point 的改分”已停用：二评不能输出旧式单点 {"point":{"id":...}} 代替完整票，也不得给裸总分。硬约束仍是新总分必须严格等于修改后全部点 got 的总和；现在更严：报告 score 必须等于完整 points 的 got 合计并通过契约（步长/范围/满点和）。',
+      '4. result.json 每份必须一行，createdAt 原样抄 batch.json：',
+      '   - 能判：{"no":"卷号","decidable":true,"score":各点got合计,"points":[{"id":"得分点1","max":2,"got":1,"why":"学生该点实际答案简述（不写得几分/不得分）"},...],"why":"整卷40字内","doubt":""}。',
+      '   - 判不了：{"no":"卷号","decidable":false,"score":null,"points":null,"why":"卡点40字内","doubt":"卡在哪"}。',
+      '   - 即使整卷结论与一评总分相同，也必须写完整 points/why，不能只报原分；软件会逐点比较，同向量各点已有两票则直接结案，仅分歧点要三评再投。',
+      '5. 每判完几份就整体重写一次完整 result.json（已判的都带上），软件边读边应用。全部判完回「复核完成：可判N份、判不了M份」。',
+    ] : [
+      '3. 逐份判断，只看老师指出的那个得分点：这份卷在这个点上的写法，是不是和 opinion / cases 说的那种问题一样。',
+      '3.1 顺手把这个得分点的状态回填掉（历史卷没有记录，只靠你这一次看原卷补）：',
+      '   item 里如果已经有 points 就跳过；没有的话，按评分标准把这一份的给分点状态写进 point。',
+      '   {"id":"第1空","max":1,"got":0,"why":"整条横线空白"}  —— got 写你看原卷判出来的实际得分，max 写该点满分。',
+      '   只写老师意见涉及的那个得分点和同一小问的其它分点，拿不准的整个 point 省略，不要编。',
+      '4. 判完把结果写回同目录 result.json（老师 2026-12-06 定：只输出不同意见）：',
+      '   - **同判（你复核后认为原分对）**：只写一行极简的 {"no":"卷号","decidable":true,"score":原分,"why":"","doubt":""}——这行只是告诉软件"这份核过了、同判"。',
+      '   - **改分**：写 {"no":"卷号","decidable":true,"score":新总分,"why":"40字内","doubt":"","point":{"id":"原判points里的唯一id","max":该点原满分,"got":改后该点得分}}。只改意见针对的那一个点，其他点的 max/got 原样不动；新总分必须严格等于修改后全部点 got 的总和。不得把单点分当整卷总分；没有结构化点或改点后总分不等于逐点合计，软件会退回老师。',
+      '   - **判不了**：写 {"no":"卷号","decidable":false,"score":null,"why":"40字内","doubt":"卡点","point":{...可省略}}。',
+      '   - 每份卷都必须有一行（同判也要写极简行），否则软件会当成"没判"反复补派。createdAt 原样抄 batch.json 的。',
+      '5. 每判完几份就整体重写一次 result.json（已判的都要带上，不要漏）。软件会边读边应用，判多少显示多少。',
+      '全部判完后再写一次完整结果，然后在对话里回一句「复核完成：可判 N 份、判不了 M 份」。',
+    ]),
     '',
     '【怎么算判不了（decidable=false）】',
     '- 字迹/涂改看不清，无法确认学生到底写了什么；',
@@ -2558,9 +2573,9 @@ function buildRecheckInstruction(cfg, lane) {
     '判不了就 score=null，并在 doubt 里写清卡在哪。宁可交回老师，也不要猜一个分。',
     '',
     '【硬约束】',
-    '- 只依据 batch.json 里的 rubric、cases、opinion，不自拟标准、不改分值和给分点。',
+    '- 只依据 batch.json 里的 rubric、cases 与卷面证据；二评对全卷全部点独立重评，日常复核按老师意见定位。不自拟标准、不改分值和给分点。',
     '- 分数必须是 scoreStep 的整数倍、不超过 maxScore。',
-    '- 改分必须先改点再汇总；禁止只报一个与原判 points 不一致的总分。给不出可核对的 point 就判不了。',
+    '- 给分必须先逐点定 got 再汇总；文字理由必须与 got 一致。所有逐点理由的最终显示格式统一为“得分点一：学生答案简述，得几分/不得分”；子代理只写学生答案简述，软件用 got 生成后半句，禁止自写不同格式或相反结论。二评/三评给不出完整、自洽逐点票就判不了；禁止只报与 points 不一致的裸总分。',
     '- 一份卷只看一次原图就给出结论，不要生成网格图/标尺图，不要为了坐标多跑工具。',
     '- 不要去改网站上的分数：改分由老师在软件里点「同步回评」完成。',
     '',
@@ -2573,7 +2588,9 @@ function buildRecheckInstruction(cfg, lane) {
     `3. 然后读 ${annotDir}/redraw.jsonl 和 ${annotDir}/tasks.json（若存在）：对你这批里分数被改过的卷画框，`,
     '   规则：一个得分点一个框、所有框 score 相加等于该卷新分数；标签只写「得分点N·X分」，不写学生原话；看不准写空数组。',
     `   结果 append 到 ${annotDir}/result.jsonl，每行带 redrawAt 或来源标记（说明是复核改分后重画）。`,
-    `4. 画完（或本来就没有要重画的）再做【异议卷再评】（老师 2026-12-06 定：三评不独立、在二评内完成）：你这份里凡是「改了分」或「判不了」的卷（和原判 aiScore 不一致的），再评一次——重新看原卷图、按 rubric 独立给一个分，作为第三意见。把再评意见写到 ${dir}/third.json（格式 {"createdAt":"batch.json的createdAt","items":[{"no":"卷号","score":数字,"why":"20字内","decidable":true}]}）：只写异议卷、同判的不写；软件会自动把一评分+二评分+你的再评分凑成 3 个意见取多数。判不了的写 {"no","score":null,"decidable":false} 交老师。`,
+    secondMode
+      ? `4. 画完（或本来没有要重画）再做【三评逐点独立票】：凡二评中任一得分点与一评不同的卷（或二评判不了的卷），重新看原卷和 rubric，作为第三评对全部得分点重新给 got/依据，不是给裸总分。注意：三票分别是一评、二评、这次再评；每点取三票中相同值的多数（至少2票），不是三个总分比大小。把再评写到 ${dir}/third.json：{"createdAt":"batch.json的createdAt","items":[{"no":"卷号","score":各点got合计,"points":[完整逐点票，每点id/max/got/why],"why":"20字内","decidable":true}]}。即使会维持一评或二评的结论，也必须完整投票；没有足够依据写 {"no","score":null,"points":null,"decidable":false,"why":"..."}。只写二评有分歧/判不了的卷，不写所有点已一致同判的卷。`
+      : `4. 画完（或本来就没有要重画的）再做【异议卷再评】（老师 2026-12-06 定：三评不独立、在二评内完成）：你这份里凡是「改了分」或「判不了」的卷（和原判 aiScore 不一致的），再评一次——重新看原卷图、按 rubric 独立给一个分，作为第三意见。把再评意见写到 ${dir}/third.json（格式 {"createdAt":"batch.json的createdAt","items":[{"no":"卷号","score":数字,"why":"20字内","decidable":true}]}）：只写异议卷、同判的不写；软件会自动把一评分+二评分+你的再评分凑成 3 个意见取多数。判不了的写 {"no","score":null,"decidable":false} 交老师。`,
     `5. 再评写完再回一句「复核+红框+再评收尾完成」并结束回合，不要轮询 batch.json 等下一批。`,
     '5. 不要自己去跑批改、不要读 task.json：后面怎么走由你所属的总控会话决定，不归你管。',
     '   收工信号：软件若写了 stop.txt/redraw 收工标记就停；不要因为「我判完了」 while 别的复核路还在干就提前退场。'
@@ -2624,9 +2641,9 @@ function buildRecheckWakeInstruction(cfg) {
     '- **不要自己读原卷判分、不要写任何 lane-<路号>/result.json**（那是子代理的活，抢着写会互相覆盖）。',
     '',
     '【三评：不独立，在二评内完成】（老师 2026-12-06 定稿，覆盖 12-02 的"挑3个子代理"版）',
-    `- 三评的 **3 个意见 = 一评分 + 二评分 + 再评一次的分数**，不是 3 个子代理各评一次、也不是 3 份 third.json。`,
-    `- **不需要你（主控）专门派三评子代理**——二评子代理在二评收尾时，已按指令对异议卷（改分/判不了）再评一次，写进 lane-<路号>/third.json。软件自动把一评分(aiScore)+二评分(recheckScore)+这个再评分凑成 3 个意见取多数、落库。`,
-    `- 3 个意见里 2 个以上一致 → 采纳该分；3 个都不同 → 交老师定。**老师给过分的卷，三评意见只作参考、交老师核对，不自动改老师的分**（软件标 teacher-confirm）；AI 卷按多数决由软件更正。`,
+    `- 三评的 **3 票 = 一评逐点向量 + 二评逐点向量 + 再评一次的逐点向量**，不是 3 个子代理各评整卷、也不是 3 份 third.json。`,
+    `- **不需要你（主控）专门派三评子代理**——二评子代理在二评收尾时，已按指令对逐点有分歧/判不了的卷再评一次，写出完整逐点 points 到 lane-<路号>/third.json。软件自动按每个得分点取三票多数（至少2票相同才采纳），再把各点的胜出值相加；不是对三个裸总分取多数。`,
+    `- 某点三票都不同/缺票 → 整卷交老师。**老师给过分的卷只作参考、保留老师原分，不自动改分**（软件标 teacher-confirm）；AI 卷只在逐点多数组装的总分或点位有变化时自动回评/更新。`,
     '- 收工判据不变：还有三评活的卷（third-pending/teacher-confirm/undecided）不算程序收工，不要因为二评回报「复核完成」就关会话。',
     '',
     '【判完就收，不要空转】',
@@ -5548,6 +5565,218 @@ function classifyRecheckNeedsTotalSalvage(s, row) {
     && Number.isFinite(Number(it.score))
     && canSalvageRejectedTotal((s.records || []).find(r => r && String(r.no) === String(it.no || '')))));
 }
+
+// 二评/三评按「逐点得分的多数票」裁决。原始 points 是第一票，不是答案。
+function pointVoteTeacherPaper(rec) {
+  return /^教师/.test(String(rec && rec.source || '')) || rec && rec.offlineResolvedBy === '教师';
+}
+function pointVoteReasonText(points, fallback) {
+  return GradingPointVote.formatPointReason(points) || String(fallback || '逐点复核');
+}
+function pointVoteChangedText(beforePoints, afterPoints) {
+  const before = Array.isArray(beforePoints) ? beforePoints : [];
+  const changed = [];
+  for (let i = 0; i < afterPoints.length; i++) {
+    const a = afterPoints[i], b = before[i];
+    if (!b || a.id !== b.id || Number(a.got) !== Number(b.got)) changed.push(`${a.id}:${b && b.got != null ? b.got : '?'}→${a.got}`);
+  }
+  return changed.join('、');
+}
+function markPointVoteTeacherConfirm(rec, review, why, at) {
+  review.resolution = 'teacher-confirm';
+  rec.pointReview = review;
+  rec.recheckAt = at;
+  rec.recheckBy = 'AI';
+  rec.recheckState = 'teacher-confirm';
+  rec.recheckWhy = why;
+  rec.recheckDoubt = '';
+  rec.needsRecheck = true;
+  rec.allReviewed = false;
+}
+function markPointVoteUndecided(rec, review, why, at) {
+  review.resolution = 'undecided';
+  rec.pointReview = review;
+  rec.recheckAt = at;
+  rec.recheckBy = 'AI';
+  rec.recheckState = 'undecided';
+  rec.recheckWhy = why;
+  rec.recheckDoubt = why;
+  rec.recheckScore = null;
+  rec.recheckPoint = null;
+  rec.needsRecheck = true;
+  rec.allReviewed = false;
+}
+function applyPointVoteOutcome(s, rec, outcome, source, at, overallWhy) {
+  const oldScore = Number(rec.score);
+  const oldReason = String(rec.reason || '');
+  const before = snapshotForUndo(rec);
+  const beforePoints = (rec.points || []).map(p => ({ id: p.id, got: Number(p.got), max: Number(p.max) }));
+  const vectorChanged = pointVoteChangedText(beforePoints, outcome.points);
+  const scoreChanged = !Number.isFinite(oldScore) || Math.abs(oldScore - outcome.score) > 1e-7;
+  const authoritativePoints = outcome.points.map(p => Object.assign({}, p));
+  rec.points = authoritativePoints;
+  // 回评计划、重启契约校验与红框必须读同一份逐点真值。只改 rec.points
+  // 会把新总分和旧 offlineRawPoints 拼在一起，被契约检查当成错账拒绝写回。
+  rec.offlineRawPoints = authoritativePoints.map(p => Object.assign({}, p));
+  const authoritativeReason = pointVoteReasonText(authoritativePoints, overallWhy);
+  rec.offlineWhy = authoritativeReason.slice(0, 3000);
+  rec.score = outcome.score;
+  rec.recheckAt = at;
+  rec.recheckBy = 'AI';
+  rec.recheckScore = outcome.score;
+  rec.recheckPoint = null;
+  rec.recheckDoubt = '';
+  rec.needsRecheck = false;
+  rec.allReviewed = true;
+  rec.feedbackResolvedAt = at;
+  rec.aiRereadAt = at;
+  rec.source = 'AI复核';
+  rec.reviewedAt = at;
+  rec.reviewFrom = before.fromScore;
+  const detail = authoritativeReason;
+  rec.reason = detail;
+  rec.recheckWhy = String(overallWhy || (source === 'second' ? '二评完整逐点复核' : '三评逐点多数复核')).slice(0, 500);
+  if (scoreChanged) {
+    rec.recheckState = source === 'second' ? 'changed' : 'third-applied';
+    rec.siteSyncPending = false;
+    rec.reasonBeforeThird = oldReason;
+    GradingMachine.apply(rec, { type: 'require-writeback', score: outcome.score, at });
+    rec.offlineAt = at;
+    rec.offlineQueuedAt = rec.offlineQueuedAt || at;
+    rec.offlineResolvedBy = source === 'second' ? '二评逐点复核' : '三评逐点多数决';
+    rec.judgmentNote = {
+      at, by: source === 'second' ? '二评逐点复核' : '三评逐点多数决',
+      from: before.fromScore, to: outcome.score, point: null,
+      why: detail, rev: Number(s.caseRev) || 0
+    };
+    rec.boxesNeedRedraw = true;
+    scheduleAnnotateRedraw(rec, source === 'second' ? '二评逐点复核改总分后重画红框' : '三评逐点多数改总分后重画红框');
+  } else if (vectorChanged) {
+    // 总分相同但分点归属变了：不回评网站，只纠正本地得分点与理由/红框。
+    rec.recheckState = 'third-applied';
+    rec.reviewFrom = before.fromScore;
+    rec.boxesNeedRedraw = true;
+    scheduleAnnotateRedraw(rec, '逐点多票调整得分点后重画红框');
+  } else {
+    rec.recheckState = 'same';
+  }
+  pushReviewLog(rec, {
+    ...before, act: 'point-vote', score: outcome.score,
+    comment: `${rec.recheckWhy}${vectorChanged ? `（${vectorChanged}）` : ''}`,
+    annotations: rec.annotations, siteSynced: !scoreChanged
+  });
+  return { scoreChanged, vectorChanged };
+}
+
+function applySecondPointVote(s, rec, p, state, at) {
+  const base = GradingPointVote.prepareBase(rec.points, s.config);
+  const batchAt = String((p && p.batchAt) || '');
+  if (!base.ok) {
+    const review = { schema: 1, at, batchAt, resolution: 'base-invalid', error: base.code };
+    markPointVoteUndecided(rec, review, `二评无法逐点多数：一评逐点向量不合法（${base.code}），交老师定分`, at);
+    saveSession(s);
+    return { ok: true, state: 'undecided', code: base.code, view: buildView(s) };
+  }
+  const second = GradingPointVote.readBallot({
+    decidable: state !== 'undecided' && p.decidable !== false,
+    score: p.score, points: p.points, why: p.why, doubt: p.doubt
+  }, base, s.config);
+  const review = {
+    schema: 1, at, batchAt,
+    base: { score: base.score, points: base.points.map(x => Object.assign({}, x)) },
+    second: second.ok ? {
+      score: second.score, points: second.points.map(x => Object.assign({}, x)),
+      why: second.why, doubt: second.doubt
+    } : null,
+    secondError: second.ok ? '' : String(second.code || 'invalid-second')
+  };
+  rec.pointReview = review;
+  if (!second.ok) {
+    rec.recheckAt = at;
+    rec.recheckBy = 'AI';
+    rec.recheckState = 'third-pending';
+    rec.recheckScore = null;
+    rec.recheckPoint = null;
+    rec.recheckWhy = String((p && p.why) || '').slice(0, 200);
+    rec.recheckDoubt = `二评票无效（${review.secondError}），待三评逐点独立复核`;
+    rec.needsRecheck = true;
+    rec.allReviewed = false;
+    saveSession(s);
+    return { ok: true, state: 'third-pending', code: review.secondError, view: buildView(s) };
+  }
+  const outcome = GradingPointVote.decide(base, second, null);
+  if (!outcome.ok) {
+    rec.recheckAt = at;
+    rec.recheckBy = 'AI';
+    rec.recheckState = 'third-pending';
+    rec.recheckScore = second.score;
+    rec.recheckPoint = null;
+    rec.recheckWhy = String(second.why || '二评逐点票与一评不同').slice(0, 200);
+    rec.recheckDoubt = `二评逐点与一评有分歧（${outcome.undecided.join('、')}），待三评逐点独立票`;
+    rec.needsRecheck = true;
+    rec.allReviewed = false;
+    saveSession(s);
+    return { ok: true, state: 'third-pending', differing: outcome.undecided, view: buildView(s) };
+  }
+  if (pointVoteTeacherPaper(rec)) {
+    if (Math.abs(Number(rec.score) - outcome.score) > 1e-7) {
+      review.resolution = 'teacher-confirm';
+      markPointVoteTeacherConfirm(rec, review, `二评逐点合计 ${outcome.score} 分，与老师定分 ${rec.score} 不同；保留老师分`, at);
+    } else {
+      review.resolution = 'same';
+      rec.pointReview = review;
+      rec.recheckAt = at; rec.recheckBy = 'AI'; rec.recheckState = 'same';
+      rec.recheckWhy = String(second.why || '二评逐点复核与老师定分一致');
+      rec.recheckDoubt = ''; rec.needsRecheck = false; rec.allReviewed = true; rec.feedbackResolvedAt = at;
+    }
+    saveSession(s);
+    return { ok: true, state: rec.recheckState, view: buildView(s) };
+  }
+  review.resolution = 'second-confirmed';
+  rec.pointReview = review;
+  const result = applyPointVoteOutcome(s, rec, outcome, 'second', at, second.why || '二评完整逐点复核与一评多数一致');
+  saveSession(s);
+  return { ok: true, state: rec.recheckState, score: outcome.score, ...result, view: buildView(s) };
+}
+
+// 返回 applied / undecided / teacher / same；无完整逐点第三票时绝不按裸数字改分。
+function applyPointVoteThird(s, rec, it, at) {
+  const review = rec.pointReview;
+  const base = Object.assign({ rules: review.base.rules || { maxScore: GradingRecheckPointRepair.rulesForRecord(rec, s.config).maxScore, scoreStep: GradingRecheckPointRepair.rulesForRecord(rec, s.config).scoreStep } }, review.base);
+  const rows = Array.isArray(it && it.opinions) ? it.opinions : [];
+  const valid = [];
+  let firstError = '';
+  for (const row of rows) {
+    const ballot = GradingPointVote.readBallot(row, base, base.rules);
+    if (ballot.ok) valid.push(ballot); else if (!firstError) firstError = String(ballot.code || 'invalid-third');
+  }
+  let third = null;
+  if (valid.length) {
+    if (!valid.every(b => GradingPointVote.sameVector(b.points, valid[0].points))) {
+      markPointVoteUndecided(rec, review, '三评多张逐点票彼此不一致，无法合成一票，交老师定分', at);
+      return 'undecided';
+    }
+    third = valid[0];
+  }
+  if (!third) {
+    markPointVoteUndecided(rec, review, `三评票无效（${firstError || 'missing-full-point-votes'}）：必须完整逐点投票，不能凭裸总分改分`, at);
+    return 'undecided';
+  }
+  review.third = { score: third.score, points: third.points.map(x => Object.assign({}, x)), why: third.why };
+  const outcome = GradingPointVote.decide(base, review.second, third);
+  if (!outcome.ok) {
+    markPointVoteUndecided(rec, review, `三评逐点无多数（${outcome.undecided.join('、')}），交老师定分`, at);
+    return 'undecided';
+  }
+  if (pointVoteTeacherPaper(rec)) {
+    markPointVoteTeacherConfirm(rec, review, `三评逐点多数合计 ${outcome.score} 分，老师原分 ${rec.score} 未动`, at);
+    return 'teacher';
+  }
+  review.resolution = 'third-majority';
+  const result = applyPointVoteOutcome(s, rec, outcome, 'third', at, third.why || '三评逐点多数决');
+  return result.vectorChanged ? 'applied' : 'same';
+}
+
 ipcMain.handle('session-recheck-apply', (e, p) => {
   const s = currentSession();
   if (!s) return { ok: false, error: '没有进行中的会话' };
@@ -5572,6 +5801,8 @@ ipcMain.handle('session-recheck-apply', (e, p) => {
   // 不能把 70 份同判卷全塞进三评队列（100 份 drill 踩过这个坑）。
   const scoreDiffers = state === 'changed' && Number.isFinite(Number(p && p.score))
     && Number(p.score) !== Number(rec.score);
+  // 新版二评：完整逐点复评 + 逐点三票多数。不能再用旧的单点修补/裸总分多数。
+  if (p && p.second) return applySecondPointVote(s, rec, p, state, new Date().toISOString());
   // 老师已经亲手定过分的，AI 不再改，避免把老师的结论覆盖掉。
   // 但这条也算核过了：老师自己就是最终口径，老挂着 needsRecheck 会让每一批复核都重复带上它。
   // boxOnly（只重画红框）要走到下面的专用分支：老师的分不动，但红框得补上
@@ -5873,6 +6104,15 @@ function applyThirdOpinions(s, p) {
     const no = String((it && it.no) || '');
     const rec = (s.records || []).find(r => String(r.no) === no);
     if (!rec || rec.recheckState !== 'third-pending') continue;
+    // 新版二评创建 pointReview 后，三评也是完整逐点独立票，逐点取多数。
+    // 旧 third.json 只有裸总分、没有 points，走下面的历史兼容分支。
+    if (rec.pointReview && rec.pointReview.schema === 1 && rec.pointReview.second) {
+      const outcome = applyPointVoteThird(s, rec, it, new Date().toISOString());
+      if (outcome === 'applied' || outcome === 'same') applied++;
+      else if (outcome === 'teacher') teacherKept++;
+      else undecided++;
+      continue;
+    }
     const ops = (it.opinions || []).filter(o => o && o.decidable !== false && Number.isFinite(Number(o.score)))
       .map(o => Number(o.score));
     if (ops.length < 2) {
@@ -5987,7 +6227,7 @@ function autoApplyThirdIfReady() {
       const ownerBatch = readJson(laneFiles('recheck', 1).batch, null);
       if (recheckBatchIsForeign(ownerBatch, s)) return;
     } catch (e) {}
-    // 先收齐所有 lane 的再评意见（按卷号；可能多个子代理都评了，都算意见）
+    // 先收齐所有 lane 的再评意见（按卷号；新版是整张逐点票，旧版是裸数字）
     const byNo = new Map();
     const files = fs.readdirSync(RECHECK_DIR).filter(n => /^lane-\d+$/.test(n))
       .map(n => path.join(RECHECK_DIR, n, 'third.json'));
@@ -5995,17 +6235,27 @@ function autoApplyThirdIfReady() {
       const d = readJson(f, null);
       for (const it of (d && Array.isArray(d.items) ? d.items : [])) {
         const no = String((it && it.no) || '');
-        if (!no || it.decidable === false || !Number.isFinite(Number(it.score))) continue;
+        if (!no) continue;
         if (!byNo.has(no)) byNo.set(no, []);
-        byNo.get(no).push(Number(it.score));
+        // 保留第三票的完整 points，不能在入口只取 score。
+        byNo.get(no).push(Object.assign({}, it));
       }
     }
     if (!byNo.size) return;
     // 给每个待三评卷补上一评 aiScore + 二评 recheckScore（软件现成），加再评意见凑 3 个
     const items = [];
-    for (const [no, reScores] of byNo) {
+    for (const [no, thirdRows] of byNo) {
       const rec = (s.records || []).find(r => String(r.no) === no);
       if (!rec || rec.recheckState !== 'third-pending') continue;
+      if (rec.pointReview && rec.pointReview.schema === 1 && rec.pointReview.second) {
+        // 三评票若写的是 decidable:false 也要交给 applyPointVoteThird，才能落成老师待定；
+        // 但声明判不了通常不带 points，这里仍保留原始行。
+        items.push({ no, opinions: thirdRows });
+        continue;
+      }
+      const reScores = thirdRows.filter(x => x && x.decidable !== false && Number.isFinite(Number(x.score)))
+        .map(x => Number(x.score));
+      if (!reScores.length) continue;
       const opinions = [];
       if (Number.isFinite(Number(rec.aiScore))) opinions.push({ score: Number(rec.aiScore), why: '一评', decidable: true });
       if (Number.isFinite(Number(rec.recheckScore))) opinions.push({ score: Number(rec.recheckScore), why: '二评', decidable: true });
@@ -6465,6 +6715,10 @@ ipcMain.handle('recheck-batch-poll', () => {
         score: x && x.score,
         why: String((x && x.why) || ''),
         doubt: String((x && x.doubt) || ''),
+        // 二评/三评完整逐点票：每个点必须带 id、max、got、why；main 端再校验绑定与多数。
+        points: Array.isArray(x && x.points) ? x.points.slice(0, 30).map(q => q && ({
+          id: String(q.id || ''), max: Number(q.max), got: Number(q.got), why: String(q.why || '').slice(0, 1000)
+        })) : null,
         // 复核时顺手回填的得分点状态（历史卷没有 points，只能靠这次看原卷补）
         point: x && x.point && typeof x.point === 'object' ? {
           id: String(x.point.id || ''), max: Number(x.point.max), got: Number(x.point.got), why: String(x.point.why || '')
@@ -6567,6 +6821,9 @@ ipcMain.handle('recheck-ai-result', (e, p) => {
     score: (x.decidable === false || x.score == null) ? null : Number(x.score),
     why: String(x.why || '').slice(0, 300),
     doubt: x.decidable === false ? String(x.doubt || x.why || 'AI 判不了') : '',
+    points: Array.isArray(x.points) ? x.points.slice(0, 30).map(q => q && ({
+      id: String(q.id || ''), max: Number(q.max), got: Number(q.got), why: String(q.why || '').slice(0, 1000)
+    })) : null,
     point: x.point && typeof x.point === 'object' ? {
       id: String(x.point.id || ''), name: String(x.point.name || ''),
       max: Number(x.point.max), got: Number(x.point.got), why: String(x.point.why || '')
@@ -6581,7 +6838,11 @@ ipcMain.handle('recheck-ai-result', (e, p) => {
       no: String(x.no),
       score: (x.score == null || x.decidable === false) ? null : Number(x.score),
       decidable: x.decidable !== false,
-      why: String(x.why || '').slice(0, 60)
+      why: String(x.why || '').slice(0, 200),
+      doubt: String(x.doubt || '').slice(0, 300),
+      points: Array.isArray(x.points) ? x.points.slice(0, 30).map(q => q && ({
+        id: String(q.id || ''), max: Number(q.max), got: Number(q.got), why: String(q.why || '').slice(0, 1000)
+      })) : null
     }));
     writeJson(path.join(laneDirOf('recheck', lane), 'third.json'), { createdAt, items: thirdRows });
   }
@@ -7293,7 +7554,10 @@ function applyOfflineResult(s, byNo, x, max) {
         // 不得用与已入账总分不一致的理由行覆盖可核对的点分；保留记录原值。
       }
     }
-    if (why && why !== String(r.offlineWhy || '')) { r.offlineWhy = why; changed++; }
+    const canonicalWhy = pts.length && pts.every(p => String(p.why || '').trim())
+      ? GradingPointVote.formatPointReason(pts) : '';
+    const shownWhy = canonicalWhy || why;
+    if (shownWhy && shownWhy !== String(r.offlineWhy || '')) { r.offlineWhy = shownWhy; changed++; }
     if (pts.length && JSON.stringify(pts) !== JSON.stringify(r.offlineRawPoints || [])) {
       r.offlineRawPoints = pts;
       r.offlinePoint = null;
@@ -7301,8 +7565,10 @@ function applyOfflineResult(s, byNo, x, max) {
     }
     // 已经回评完的卷：理由晚到也要落到核对页（分数不变）
     if (changed && r.offlineState === OFFLINE_RESCORED) {
-      r.reason = why || String(r.reason || '');
+      r.reason = shownWhy || String(r.reason || '');
       if (pts.length) r.points = pts;
+    } else if (canonicalWhy && !/^教师/.test(String(r.source || ''))) {
+      r.reason = canonicalWhy;
     }
     return changed;
   }
@@ -7512,6 +7778,12 @@ function applyOfflineResult(s, byNo, x, max) {
   // 本地已出分立即供辅助批阅显示；score 的 0 分占位和待回写状态保持不变。
   r.aiScore = score;
   r.offlineRawPoints = normPoints(x && x.points);
+  const canonicalFirstWhy = r.offlineRawPoints.length && r.offlineRawPoints.every(p => String(p.why || '').trim())
+    ? GradingPointVote.formatPointReason(r.offlineRawPoints) : '';
+  if (canonicalFirstWhy && !/^教师/.test(String(r.source || ''))) {
+    r.reason = canonicalFirstWhy;
+    r.offlineWhy = canonicalFirstWhy;
+  }
   // 记住这份用了哪张口径卡：老师后面改口径时只重判受影响的卷。
   r.ruleKey = String((x && (x.ruleKey || x.cardKey)) || '').slice(0, 200);
   r.ruleRev = String((x && x.ruleRev) || '').slice(0, 40);
@@ -9283,9 +9555,9 @@ function buildStaticGradeInstruction(cfg, lane) {
     '     {"no":"卷号","image":"本项 image 原值","imageSha256":"本项 imageSha256 原值","decidable":true,"score":12,"points":[{"id":"得分点1","max":2,"got":2},{"id":"得分点2","max":2,"got":1}],"judgeMs":28000}',
     '     **防止量纲折算（软件硬校验，做不到就不入账）**：points 必须写全每个得分点；每点 max 合计必须等于 batch.json 的 maxScore；score 必须等于每点 got 的原始分数之和。禁止先把总分归一化成 0～1 或百分制；禁止把 max/got 除以某个系数后再报。示例的 points 只是格式示意，实际必须列出全部得分点，不能只写两点。',
     '  ② 理由行——理由/得分点想清楚后再补一行（可以隔几份，但本轮结束前一定补齐）：',
-    '     {"no":"卷号","image":"本项 image 原值","imageSha256":"本项 imageSha256 原值","kind":"reason","why":"按得分点逐点写，每点一句：学生写了什么→得分/未得分（原因）","points":[{"id":"得分点1","max":2,"got":2,"why":"学生实际写出该点所需结论→得2分"},{"id":"得分点2","max":2,"got":0,"why":"学生实际写法缺少关键条件→未得分"}]}',
+    '     {"no":"卷号","image":"本项 image 原值","imageSha256":"本项 imageSha256 原值","kind":"reason","why":"得分点一：学生答出该点所需结论，得2分；得分点二：学生只写相关名称，缺少关键条件，不得分。","points":[{"id":"得分点1","max":2,"got":2,"why":"学生答出该点所需结论"},{"id":"得分点2","max":2,"got":0,"why":"学生只写相关名称，缺少关键条件"}]}',
     '     kind 必须是 reason；理由行**不带 score**，只补 why/逐点 why（如重发 points，其原始 max/got 与 score 也必须满足上面的同一套等式），不会改你的分数、也不会被当成第二次判分。',
-    '     **【理由为什么这么写·老师 2026-12-08 10:03 定】**理由的目的是让老师扫一眼就能判断你判得对不对：每个得分点都要写「学生实际写了什么（概括，不抄原文）→ 因为什么原因得/不得分」。几个点就写几句，字数放宽到 200 字内；points 里每点的 why 也写同样的内容（20~40字）。只写与该得分点直接相关的卷面内容，不复述评分标准原文、不写推理过程。',
+    '     **【理由唯一统一格式·老师 2026-12-26 01:47 定】**每个得分点固定写成「得分点一：简述学生实际答案，得几分/不得分。」多点用分号连接。中文序号由软件生成；points[].why 只写学生实际答案的简述（20~40字，不抄原文、不写开头“得分点一”、不自写得几分/不得分，软件用 got 统一拼出结果）；why 整句也必须是同一规范格式。只写与该得分点直接相关的卷面内容，不复述评分标准原文、不写推理过程。',
     '   judgeMs 是这一份从你看图到写结论的毫秒数（软件用它算真实判分速度）。',
     '   分数行同一份不要重复写（先到先得，改口才写第二行覆盖）；理由行补全即可，别担心覆盖分数。',
     `  ③ 标红框坐标（老师 2026-12-06 定，方案 B：红框路不用再读图）——**这是必须的，不是可选**：每写完一份的分数行，紧跟 append 一行坐标到 ${part}/annotate.jsonl（0分卷/判不了除外）。坐标行也必须原样带上本项的 image 与 imageSha256，软件会核对是否同一张图。格式：{"no":"卷号","image":"本项 image 原值","imageSha256":"本项 imageSha256 原值","annotations":[{"x":12.5,"y":30,"w":40,"h":6,"score":1,"point":"得分点1","label":"得分点1·1分"}],"annotateMs":0}。x/y/w/h 是相对原卷图的百分比，框住学生手写答案、不框印刷体/题号/空白横线；所有框 score 相加必须正好等于这一份的 score。只写自己 part 的卷、一份一行、不要重复写。`,
@@ -9439,9 +9711,9 @@ function buildOfflineInstruction(cfg, lane) {
     '  ① 分数行——一看完原卷、分数定了就立刻写，哪怕理由还没整理好：',
     '     {"no":"卷号","decidable":true,"score":8,"judgeMs":28000,"ruleKey":"命中口径卡的key（没命中省略）","ruleRev":"命中口径卡的rev（没命中省略）"}',
     '  ② 理由行——理由/得分点想清楚后再补一行（可以隔几份，但本轮结束前一定补齐）：',
-    '     {"no":"卷号","kind":"reason","why":"按得分点逐点写，每点一句：学生写了什么→得分/未得分（原因）","points":[{"id":"得分点1","max":1,"got":1,"why":"写了McG净光合速率高于WT→得1分"},{"id":"得分点2","max":1,"got":0,"why":"只写生长快，未提CO2补偿点→未得分"}]}',
+    '     {"no":"卷号","kind":"reason","why":"得分点一：写了McG净光合速率高于WT，得1分；得分点二：只写生长快，未提CO2补偿点，不得分。","points":[{"id":"得分点1","max":1,"got":1,"why":"写了McG净光合速率高于WT"},{"id":"得分点2","max":1,"got":0,"why":"只写生长快，未提CO2补偿点"}]}',
     '     kind 必须是 reason；理由行**不带 score**，只补 why/points，不会改你的分数、也不会被当成第二次判分。',
-    '     **【理由为什么这么写·老师 2026-12-08 10:03 定】**理由的目的是让老师扫一眼就能判断你判得对不对：每个得分点都要写「学生实际写了什么（概括，不抄原文）→ 因为什么原因得/不得分」。几个点就写几句，字数放宽到 200 字内；points 里每点的 why 也写同样的内容（20~40字）。只写与该得分点直接相关的卷面内容，不复述评分标准原文、不写推理过程。',
+    '     **【理由唯一统一格式·老师 2026-12-26 01:47 定】**每个得分点固定写成「得分点一：简述学生实际答案，得几分/不得分。」多点用分号连接。中文序号由软件生成；points[].why 只写学生实际答案的简述（20~40字，不抄原文、不写开头“得分点一”、不自写得几分/不得分，软件用 got 统一拼出结果）；why 整句也必须是同一规范格式。只写与该得分点直接相关的卷面内容，不复述评分标准原文、不写推理过程。',
     '   judgeMs 是这一份从你看图到写结论的毫秒数（软件用它算真实判分速度）。',
     '   分数行同一份不要重复写（先到先得，改口才写第二行覆盖）；理由行补全即可，别担心覆盖分数。',
     `  ③ 标红框坐标（老师 2026-12-06 定，方案 B：红框路不用再读图）——**这是必须的，不是可选**：每写完一份的分数行，紧跟 append 一行坐标到 ${part}/annotate.jsonl（0分卷/判不了除外）。本波结束前若 result.jsonl 有 N 个分数行、annotate.jsonl 却少于 N 行，**视为本波未完成、不许结束回合**，先把漏掉的坐标补齐。格式：{"no":"卷号","annotations":[{"x":12.5,"y":30,"w":40,"h":6,"score":1,"point":"得分点1","label":"得分点1·1分"}],"annotateMs":0}。x/y/w/h 是相对原卷图的百分比，框住学生手写答案、不框印刷体/题号/空白横线；所有框 score 相加必须正好等于这一份的 score。只写自己 part 的卷、一份一行、不要重复写。`,
