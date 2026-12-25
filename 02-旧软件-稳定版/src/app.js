@@ -2216,7 +2216,16 @@ async function samePaperImage(a, b) {
 
 // 网站首次进入阅卷页会弹「阅卷小提示」，自动点「不再提示」，不留给老师操作
 const SITE_DISMISS_TIP_CODE = `(() => {
-  const ns = Array.from(document.querySelectorAll('button,a,span,div'));
+  // 上进阅卷小提示是 Bootstrap modal；用网站自己的 hide 关闭，不点“不再提示”改老师偏好。
+  // 注意不能点到包着文字的 div：原实现 querySelectorAll('div') 先命中 modal-footer，程序化 click 无效。
+  const md = document.querySelector('#tipsModal');
+  if (md) {
+    const jq = window.jQuery || window.$;
+    if (jq && jq.fn && jq.fn.modal) { try { jq(md).modal('hide'); return { ok: true, text: 'hide-tips-modal' }; } catch (e) {} }
+    const cl = md.querySelector('button.close[data-dismiss="modal"],[data-dismiss="modal"]');
+    if (cl) { try { cl.click(); return { ok: true, text: 'close-tips-modal' }; } catch (e) {} }
+  }
+  const ns = Array.from(document.querySelectorAll('button,a,[role="button"]'));
   const b = ns.find(n => {
     const t = (n.innerText || n.value || '').replace(/\\s/g, '');
     return t === '不再提示' && n.offsetParent !== null;
@@ -9687,7 +9696,11 @@ async function offlineRescoreBatchImpl(limit) {
   if (!opened.ok) { st.stopped = opened.error || '阅卷窗口打不开'; return st; }
   const autoReviewAdapter = currentSiteAdapter();
   const sipdBatch = !!(autoReviewAdapter && autoReviewAdapter.id === 'sipd');
-  if (sipdBatch) { try { await window.api.siteSetSilent(true); } catch (e) {} }
+  if (sipdBatch) {
+    // 回评页也可能被“阅卷小提示”盖住；先关网站提示层再进入回评，否则点击会被遮罩吃掉。
+    try { await dismissSiteTips(); await sleep(650); } catch (e) {}
+    try { await window.api.siteSetSilent(true); } catch (e) {}
+  }
   for (const it of items) {
     // 有些考试/学校不显示密号（如王鼎秋 Q17）。没有密号时，siteReviewRescore
     // 会改用提交时间、分数以及原卷指纹在批阅记录里定位，不能再在这里直接跳过。
