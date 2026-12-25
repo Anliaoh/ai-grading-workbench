@@ -42,6 +42,16 @@ test('同类卷进度按任务清单与可用结果计数，不按刷新时间�
 });
 
 test('软件的红框辅助进度把明确返回的零分空结果算完成', () => {
-  assert.match(app, /Number\(r\.offlineScore\) === 0 && Array\.isArray\(r\.offlineAnnotations\)/);
+  assert.match(app, /Number\(r\.offlineScore\) === 0\s*&& String\(r\.offlineAnnotationSource \|\| ''\) === '标注子代理'/);
   assert.match(app, /offlineAnnotationSource \|\| ''\) === '标注子代理'/);
+});
+
+test('同类卷代理已覆盖的卷不再混入本地粗分卡', () => {
+  const start = main.indexOf('function mergedClassifySections');
+  const end = main.indexOf('function sameAnswerNos', start);
+  assert.ok(start > 0 && end > start);
+  const body = main.slice(start, end);
+  assert.match(body, /uncoveredForLocal = \(ungraded \|\| \[\]\)\.filter\(r => r && !agentNos\.has/);
+  assert.match(body, /const local = uncoveredForLocal\.length \? \(classifySections\(uncoveredForLocal\)/);
+  assert.doesNotMatch(body, /covered \* 2 >= nos\.length/);
 });
