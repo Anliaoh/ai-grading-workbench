@@ -13355,6 +13355,55 @@ class GradingSiteView {
     try {
       this.webContents.on('dialog', (event) => { try { event.preventDefault(); } catch (e) {} });
     } catch (e) {}
+    // 断网时 Chromium 会把当前页面替换成 chrome-error://chromewebdata/，网络恢复后
+    // 它不会自己重试；如果不拉回最近的 http(s) 地址，后台采集/录入会一直卡住，
+    // 老师点「查看网站」也只会看到白屏。仅重载原来的 URL，不清 cookies、不重放写分。
+    try {
+      let lastHttpUrl = '';
+      let retryTimer = null;
+      let retryDelay = 3000;
+      const clearNetRetry = () => {
+        if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+      };
+      const rememberHttpUrl = (url) => {
+        if (/^https?:\/\//i.test(String(url || ''))) lastHttpUrl = String(url);
+      };
+      const schedulePageRecovery = (code, reason, candidate) => {
+        if (code === -3) return; // 主动导航/重载被取代，不算网络失败
+        rememberHttpUrl(candidate);
+        const target = lastHttpUrl;
+        if (!target || this.isDestroyed()) return;
+        clearNetRetry();
+        const waitMs = retryDelay;
+        retryDelay = Math.min(30000, Math.ceil(retryDelay * 1.7));
+        try { tailDiag('site-page-recovery-scheduled', { code, reason: String(reason || ''), target, waitMs }); } catch (e) {}
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          if (this.isDestroyed() || gradingWin !== this) return;
+          let nowUrl = '';
+          try { nowUrl = this.webContents.getURL() || ''; } catch (e) {}
+          if (/^https?:\/\//i.test(nowUrl)) return; // 已经自行恢复，不打断新页面
+          try { this.webContents.loadURL(target).catch(() => {}); } catch (e) {}
+        }, waitMs);
+      };
+      this.webContents.on('did-start-navigation', (_e, url, _isInPlace, isMainFrame) => {
+        if (isMainFrame !== false) rememberHttpUrl(url);
+      });
+      this.webContents.on('did-finish-load', () => {
+        let nowUrl = '';
+        try { nowUrl = this.webContents.getURL() || ''; } catch (e) {}
+        if (/^https?:\/\//i.test(nowUrl)) { rememberHttpUrl(nowUrl); retryDelay = 3000; clearNetRetry(); }
+      });
+      this.webContents.on('did-fail-load', (_e, code, desc, validatedURL, isMainFrame) => {
+        if (isMainFrame === false) return;
+        schedulePageRecovery(code, desc, validatedURL);
+      });
+      this.webContents.on('render-process-gone', (_e, details) => {
+        if (details && details.reason === 'clean-exit') return;
+        schedulePageRecovery(-1, (details && details.reason) || 'render-process-gone', lastHttpUrl);
+      });
+      this.webContents.once('destroyed', clearNetRetry);
+    } catch (e) {}
     this.webContents.once('destroyed', () => {
       this._destroyed = true;
       this._visible = false;
