@@ -226,6 +226,8 @@
       const s = state(), info = readInfo();
       const qno = s.p.questionNo || questionDigits(questionTitle());
       return { ok: true, hasPaper: s.hasPaper, hasEditor: s.hasEditor, hasAssignment: s.hasEditor,
+        // 同一次页面状态读取里带出当前原卷身份和图片就绪情况；提交后用它原子核对「已阅量 +1 且已换新卷」。
+        currentPaperId: identity(s.p), currentPaperSecret: String(s.p.secret || ''), paperLoaded: !!(s.hasPaper && s.p.loaded), paperSrc: String(s.p.src || ''),
         loginPage: s.login, taskList: s.taskList, allDone: s.allDone, siteError: errorText(s.t),
         ready: s.hasPaper || s.hasEditor, adapter: 'sipd', questions: items(), currentQuestionNo: qno,
         examTitle: '', pathname: path(), url: String(location.href || ''), title: document.title || '',
