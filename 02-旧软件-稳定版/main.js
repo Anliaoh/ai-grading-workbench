@@ -1480,7 +1480,7 @@ function classifyAgentSections(s, ungraded) {
           key: groupKey, pointScore: scoreKey, label: why,
           source: x.stale ? 'classify-agent-stale' : 'classify-agent',
           count: 0, scores: {}, zero: 0, done: 0, recheck: 0, full: 0,
-          maxSeen: {}, nos: [], sampleNo: no, sampleText: String(pt.why || '').slice(0, 60)
+          maxSeen: {}, nos: [], _allNos: new Set(), sampleNo: no, sampleText: String(pt.why || '').slice(0, 60)
         });
         const g = S.groups.get(groupKey);
         g.count++;
@@ -1491,6 +1491,8 @@ function classifyAgentSections(s, ungraded) {
         if (rec.allReviewed) g.done++;
         if (rec.needsRecheck) g.recheck++;
         if (g.nos.length < 120) g.nos.push(no);
+        // nos 只是给卡片前端展示用的截断样本；覆盖率必须用完整成员集合。
+        g._allNos.add(String(no));
         if (!S.hint && pt.id) S.hint = String(pt.id);
       }
     }
@@ -1501,13 +1503,15 @@ function classifyAgentSections(s, ungraded) {
   [...secs.values()].sort((a, b) => secRank(a.k) - secRank(b.k)).forEach(sec => {
     const groups = [...sec.groups.values()].map(g => {
       const maxPoint = Object.entries(g.maxSeen).sort((a, b) => b[1] - a[1])[0];
-      return {
+      const card = {
         key: g.key, pointScore: g.pointScore, label: g.label, source: g.source,
         count: g.count, scores: g.scores, zero: g.zero, done: g.done, recheck: g.recheck,
         pointMax: maxPoint ? Number(maxPoint[0]) : null,
         inconsistent: false, minorityScore: null, minority: 0, minorityNos: [], blankScored: 0,
         sampleNo: g.sampleNo, sampleText: g.sampleText, nos: g.nos
       };
+      Object.defineProperty(card, '_allNos', { value: g._allNos, enumerable: false });
+      return card;
     }).sort((a, b) => (b.count - a.count) || (b.zero - a.zero));
     const total = groups.reduce((a, g) => a + g.count, 0);
     if (groups.length) out.push({ k: sec.k, name: sec.name, hint: sec.hint || '', total, groupCount: groups.length, groups });
@@ -6920,9 +6924,46 @@ function rejectNonContractScore(r, x, verdict, max, stage) {
   return 1;
 }
 
+// 结果归属硬绑定：每条结果必须同时回显当前批项的图片文件名与内容 SHA-256。
+// 仅靠卷号无法防止子代理把相邻学生的结论错抄给目标学生（见 422394432 / 422404955）。
+const _offlineImageDigestCache = new Map();
+const _offlineBindingRejected = new Set();
+function offlineImageDigest(file) {
+  if (_offlineImageDigestCache.has(file)) return _offlineImageDigestCache.get(file);
+  let digest = '';
+  try { digest = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'); } catch (e) {}
+  _offlineImageDigestCache.set(file, digest);
+  return digest;
+}
+function resultImageBindingError(x) {
+  const r = byNo_get(x);
+  const lane = Math.floor(Number(x && x.__lane) || 0);
+  if (!lane) return ''; // 非静态评分路（如动态难卷）不走此绑定。
+  const batch = readJson(path.join(offlinePartDir(lane), 'batch.json'), null);
+  const item = batch && Array.isArray(batch.items) ? batch.items.find(it => String(it && it.no) === String(x && x.no)) : null;
+  if (!item || !item.image) return '';
+  const expectedDigest = String(item.imageSha256 || '').toLowerCase()
+    || offlineImageDigest(path.join(offlinePartDir(lane), String(item.image)));
+  const gotDigest = String(x && (x.imageSha256 || x.inputDigest) || '').toLowerCase();
+  if (String(x && x.image || '') !== String(item.image) || !expectedDigest || gotDigest !== expectedDigest) {
+    const key = lane + '|' + String(x && x.no) + '|' + String(x && x.kind || 'score') + '|' + String(x && x.image || '') + '|' + gotDigest;
+    if (!_offlineBindingRejected.has(key)) {
+      _offlineBindingRejected.add(key);
+      try { appendJsonl(path.join(OFFLINE_ROOT, 'result-binding-rejected.jsonl'), { at: new Date().toISOString(), lane, no: String(x && x.no || ''), kind: String(x && x.kind || 'score'), expectedImage: String(item.image), gotImage: String(x && x.image || ''), expectedDigest, gotDigest }); } catch (e) {}
+    }
+    return 'result-image-binding-mismatch';
+  }
+  return '';
+}
+let _offlineBindingByNo = null;
+function byNo_get(x) { return _offlineBindingByNo && _offlineBindingByNo.get(String(x && x.no || '')) || null; }
 function applyOfflineResult(s, byNo, x, max) {
   const no = String((x && x.no) || '');
   if (!no) return 0;
+  _offlineBindingByNo = byNo;
+  try {
+    if (resultImageBindingError(x)) return 0;
+  } finally { _offlineBindingByNo = null; }
   // 老师 2026-11-30 23:50「评分可以先给软件用于回评，不一定和理由一起攒着写」：
   // 子代理判出分数就先写一行 score 让软件立刻回评，理由/得分点稍后用 kind:'reason' 行补。
   // 理由行只补 offlineWhy/offlineRawPoints，绝不重判、不算冲突、不改分、不进难卷。
@@ -7908,7 +7949,7 @@ function applyOfflineAnnotationResult(s, byNo) {
   // 红框路的同号新结果，导致重画产物明明已落盘、界面却一直显示“红框作废/待重画”。
   // 先铺旧分区，再让统一收件箱覆盖；同卷以最新一次重画为准。
   const rows = [];
-  for (let k = 1; k <= LANE_MAX; k++) rows.push(...readJsonl(offlineLaneAnnotateFile(k)));
+  for (let k = 1; k <= LANE_MAX; k++) rows.push(...readJsonl(offlineLaneAnnotateFile(k)).map(x => ({ ...x, __lane: k })));
   rows.push(...readJsonl(offlineAnnotateResultFile()));
   if (!rows.length) return 0;
   const last = new Map();
@@ -7920,6 +7961,10 @@ function applyOfflineAnnotationResult(s, byNo) {
   for (const [no, x] of last) {
     const r = byNo.get(no);
     if (!r || r.offlineResolvedBy === '教师') continue;
+    _offlineBindingByNo = byNo;
+    let boxBindingError = '';
+    try { boxBindingError = resultImageBindingError(x); } finally { _offlineBindingByNo = null; }
+    if (boxBindingError) continue;
     // 标注子代理只认已经判出分的卷；判不了 / 还在等判的卷不画框。
     // 尾卷没有 offlineScore，走的是普通 score，但它们同样要有红框（老师 14:04）。
     const isTail = !!(r.tailPred || r.tailConfirm) && Number.isFinite(Number(r.score));
@@ -8925,6 +8970,7 @@ function buildStaticGradeBatches(s) {
     groups[k - 1].push({
       no: String(row.no),
       image: String(row.image || ''),
+      imageSha256: String(row.image || '') ? offlineImageDigest(path.join(offlinePartDir(k), String(row.image || ''))) : '',
       // 图在各路目录里就是 row.image（img-xxx.jpg）；记录里有 imageFile 兜底
       points: pts.map(p => ({ id: String(p.id || ''), max: p.max, got: p.got })),
       maxScore: cfg.maxScore == null ? null : cfg.maxScore
@@ -8971,7 +9017,7 @@ function buildStaticGradeInstruction(cfg, lane) {
     '',
     '【最高优先·评分标准的唯一来源】本题标准答案与评分要点由 AI 主控直接核对原始答案后写入。只依据 batch.json 的 rubric、以及 rubricImages 中从原答案裁出的图片判分；text 与图片表达不一致时以 AI 主控核对版具体文字为准，图片用于看图中的答案文字/曲线等。',
     '- 本轮 rules=null：软件旧 OCR、旧规则、规则文件、本地粗分卡全部停用，不要读取或采用 rules.json。不要寻找或引用任何“口径卡/规则卡”。',
-    `【第一步·读清单】读 ${part}/batch.json：rubric（AI主控核对版标准答案与评分要点）、rubricImages（仅答案里需要画图的图形原答案裁片，可为空）、items[]（本路全部卷，每项含 no/image/points）。`,
+    `【第一步·读清单】读 ${part}/batch.json：rubric（AI主控核对版标准答案与评分要点）、rubricImages、items[]（每项含 no/image/imageSha256/points）。写任何结果前，必须逐项核对 no、打开本项的 image，并从本项原样复制 image 与 imageSha256；三者必须属于同一个 item，绝不能用相邻行的结论或图片。软件会按图片内容 SHA-256 拒绝任何不匹配的结果。`,
     `【第二步·读已判】读 ${part}/result.jsonl（可能不存在）得到已判卷号集合；items 里已在集合中的卷跳过，绝不重判。`,
     `【心跳·让软件看到你在线】开始判之前先写一次 ${part}/heartbeat.json（{"at":"当前UTC ISO结尾Z","judged":已判份数}）；之后每判 5 份刷一次（at 用 new Date().toISOString()，必须结尾 Z，别写 +08:00）。软件靠它显示"几路在线"、判活、防误报掉线——不刷会被当成掉线，界面显示 0/8 路在线（老师 17:08 截图踩到）。`,
     `【第三步·逐份判】对 items 里每份还没判的卷：打开 ${part}/<image> 看原卷，只按 AI 主控核对版 rubric（含 rubricImages 图形答案）判分。`,
@@ -8985,15 +9031,15 @@ function buildStaticGradeInstruction(cfg, lane) {
     '  **判完一份立刻 append 一行，绝对不要攒批、不要把几份一起写**：软件看到分数行就马上回评。',
     '  分两步写（都要 append，不要整体重写）：',
     '  ① 分数行——一看完原卷、每个点的原始 got/max 定下就立刻写；分数行必须自带完整 points，不能只写一个总分：',
-    '     {"no":"卷号","decidable":true,"score":12,"points":[{"id":"得分点1","max":2,"got":2},{"id":"得分点2","max":2,"got":1}],"judgeMs":28000}',
+    '     {"no":"卷号","image":"本项 image 原值","imageSha256":"本项 imageSha256 原值","decidable":true,"score":12,"points":[{"id":"得分点1","max":2,"got":2},{"id":"得分点2","max":2,"got":1}],"judgeMs":28000}',
     '     **防止量纲折算（软件硬校验，做不到就不入账）**：points 必须写全每个得分点；每点 max 合计必须等于 batch.json 的 maxScore；score 必须等于每点 got 的原始分数之和。禁止先把总分归一化成 0～1 或百分制；禁止把 max/got 除以某个系数后再报。示例的 points 只是格式示意，实际必须列出全部得分点，不能只写两点。',
     '  ② 理由行——理由/得分点想清楚后再补一行（可以隔几份，但本轮结束前一定补齐）：',
-    '     {"no":"卷号","kind":"reason","why":"按得分点逐点写，每点一句：学生写了什么→得分/未得分（原因）","points":[{"id":"得分点1","max":2,"got":2,"why":"学生实际写出该点所需结论→得2分"},{"id":"得分点2","max":2,"got":0,"why":"学生实际写法缺少关键条件→未得分"}]}',
+    '     {"no":"卷号","image":"本项 image 原值","imageSha256":"本项 imageSha256 原值","kind":"reason","why":"按得分点逐点写，每点一句：学生写了什么→得分/未得分（原因）","points":[{"id":"得分点1","max":2,"got":2,"why":"学生实际写出该点所需结论→得2分"},{"id":"得分点2","max":2,"got":0,"why":"学生实际写法缺少关键条件→未得分"}]}',
     '     kind 必须是 reason；理由行**不带 score**，只补 why/逐点 why（如重发 points，其原始 max/got 与 score 也必须满足上面的同一套等式），不会改你的分数、也不会被当成第二次判分。',
     '     **【理由为什么这么写·老师 2026-12-08 10:03 定】**理由的目的是让老师扫一眼就能判断你判得对不对：每个得分点都要写「学生实际写了什么（概括，不抄原文）→ 因为什么原因得/不得分」。几个点就写几句，字数放宽到 200 字内；points 里每点的 why 也写同样的内容（20~40字）。只写与该得分点直接相关的卷面内容，不复述评分标准原文、不写推理过程。',
     '   judgeMs 是这一份从你看图到写结论的毫秒数（软件用它算真实判分速度）。',
     '   分数行同一份不要重复写（先到先得，改口才写第二行覆盖）；理由行补全即可，别担心覆盖分数。',
-    `  ③ 标红框坐标（老师 2026-12-06 定，方案 B：红框路不用再读图）——**这是必须的，不是可选**：每写完一份的分数行，紧跟 append 一行坐标到 ${part}/annotate.jsonl（0分卷/判不了除外）。本波结束前若 result.jsonl 有 N 个分数行、annotate.jsonl 却少于 N 行，**视为本波未完成、不许结束回合**，先把漏掉的坐标补齐。格式：{"no":"卷号","annotations":[{"x":12.5,"y":30,"w":40,"h":6,"score":1,"point":"得分点1","label":"得分点1·1分"}],"annotateMs":0}。x/y/w/h 是相对原卷图的百分比，框住学生手写答案、不框印刷体/题号/空白横线；所有框 score 相加必须正好等于这一份的 score。只写自己 part 的卷、一份一行、不要重复写。`,
+    `  ③ 标红框坐标（老师 2026-12-06 定，方案 B：红框路不用再读图）——**这是必须的，不是可选**：每写完一份的分数行，紧跟 append 一行坐标到 ${part}/annotate.jsonl（0分卷/判不了除外）。坐标行也必须原样带上本项的 image 与 imageSha256，软件会核对是否同一张图。格式：{"no":"卷号","image":"本项 image 原值","imageSha256":"本项 imageSha256 原值","annotations":[{"x":12.5,"y":30,"w":40,"h":6,"score":1,"point":"得分点1","label":"得分点1·1分"}],"annotateMs":0}。x/y/w/h 是相对原卷图的百分比，框住学生手写答案、不框印刷体/题号/空白横线；所有框 score 相加必须正好等于这一份的 score。只写自己 part 的卷、一份一行、不要重复写。`,
     `  **【红框定位硬要求】每个得分点的框必须落在该得分点对应的学生实际作答文字上**：看 points[i].why 里写的学生答案关键词，到原卷图上找到那句话再框。不同得分点对应不同作答位置的，不能框在同一区域；一个得分点只画一个框、编号唯一。检查每个框里是否正是这个得分点对应的学生答案，定位不到就写空数组，绝不凑数。`,
     '',
     '【判分口径的硬要求】',
@@ -12265,7 +12311,7 @@ function mergedClassifySections(s, ungraded) {
   const byK = new Map();
   for (const sec of ai) byK.set(sec.k, { k: sec.k, name: sec.name, hint: sec.hint || '', groups: (sec.groups || []).slice() });
   const agentNos = new Set();
-  for (const sec of ai) for (const g of (sec.groups || [])) for (const n of (g.nos || [])) agentNos.add(String(n));
+  for (const sec of ai) for (const g of (sec.groups || [])) for (const n of (g._allNos || g.nos || [])) agentNos.add(String(n));
   const uncoveredForLocal = (ungraded || []).filter(r => r && !agentNos.has(String(r.no)));
   const local = uncoveredForLocal.length ? (classifySections(uncoveredForLocal) || []) : [];
   for (const sec of local) {
