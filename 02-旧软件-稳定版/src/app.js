@@ -7324,7 +7324,9 @@ function nextAction() {
       return { kind: 'collect-ready', n: 0, noCollect: true };
     }
     if (passedN >= cap) return { kind: 'collected', n: cap };
-    return { kind: 'collect-feeding', n: cap, done: passedN };
+    // 登录/继续任务只到任务列表待命，尚未点主按钮时不能写成“收集中”。
+    // 收集循环实际在跑（running=true）才显示实时收集进度。
+    return { kind: 'collect-feeding', n: cap, done: passedN, idle: !running };
   }
   // F284（2期 判满先待命）：dispatched 阶段8路判满（done 达到收集上限）→ 按钮显示"待命切尾卷"，
   // 老师手动点一下才关收集模式、进尾卷（老师定的"判满先待命"，不自动切）。
@@ -7806,7 +7808,11 @@ function mainButtonText(act) {
     case 'relearn': return `按新判例重判 ${act.n} 份`;
     case 'rescore': return `回评写分 ${act.n} 份（点此写回网站）`;
     case 'collected': return `收集完成 ${act.n} 份（分8路判分）`;   // F283
-    case 'collect-feeding': return act.waitTotal ? '读取分发量中…（点此重试）' : `收集中 ${act.done}/${act.n}`;   // F312
+    case 'collect-feeding': return act.waitTotal
+      ? '读取分发量中…（点此重试）'
+      : (act.idle
+        ? (Number(act.done) > 0 ? `继续过卷（已收 ${act.done} 份）` : '开始过卷（只下载原卷，不判分）')
+        : `收集中 ${act.done}/${act.n}`);   // F312
     case 'collect-running': return act.waitingStart
       ? '等待 WorkBuddy 开始（点此重发指令）'
       : (act.interrupted ? '8路判分中断（点此继续）' : `8路判分中 ${act.done}/${act.n}`);   // F284
@@ -7838,7 +7844,9 @@ function mainButtonTip(act) {
     case 'collected': return '留尾点已到：点这里生成8路静态清单并复制 WorkBuddy 指令；只有你在 WorkBuddy 回复「开始」后，子代理才开始判分';
     case 'collect-feeding': return act.waitTotal
       ? '网站分发量还没读到，当前不会过卷；点这里重试过卷收集，并检查网站任务列表/登录状态'
-      : '当前只过卷下载原卷，不判分；到留尾点后主按钮会变成「收集完成（分8路判分）」';
+      : (act.idle
+        ? '网站已登录并在任务列表待命；点这里才进入阅卷页开始（或继续）过卷，只下载原卷、不判分。到留尾点后会变成「收集完成（分8路判分）」'
+        : '当前只过卷下载原卷，不判分；到留尾点后主按钮会变成「收集完成（分8路判分）」');
     case 'collect-running': return act.waitingStart
       ? '已复制8路指令并打开 WorkBuddy，正在等你粘贴发送并回复「开始」；若还没开始，点这里可重新复制指令'
       : (act.interrupted
