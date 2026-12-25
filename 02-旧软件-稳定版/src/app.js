@@ -10376,11 +10376,11 @@ function collectCountAvailable() {
       && window.api.siteReadStatus && window.api.siteReadPaper && window.api.sessionBindSiteReviewRow);
   } catch (e) { return false; }
 }
-function rememberCollectRecord(rec) {
+function rememberCollectRecord(rec, render = true) {
   if (!rec || !currentSession || !Array.isArray(currentSession.records)) return;
   const ix = currentSession.records.findIndex(r => r && String(r.no) === String(rec.no || ''));
   if (ix >= 0) currentSession.records[ix] = rec; else currentSession.records.push(rec);
-  try { renderSession(); } catch (e) {}
+  if (render) { try { renderSession(); } catch (e) {} }
 }
 // 连续两次读数只需短间隔保持一致，避免每份原卷为确认一个已经显示的数字固定等半秒。
 // 提交后的确认仍单独进行，且必须读到已阅量真实增长，不能靠缩短间隔跳过验证。
@@ -10456,12 +10456,6 @@ async function waitReceiptAndNextPaper(rec, timeoutMs) {
       const checked = window.CollectCount.classifyReadCount(baseline, Number(st.readCount));
       const id = String(st.currentPaperSecret || st.currentPaperId || '');
       const switched = !!(st.paperLoaded && st.hasPaper && id && oldId && id !== oldId);
-      // 原图下载走独立 HTTP，不操作网页控件；新卷一旦加载完成就提前下载，和后续确认并行。
-      if (switched && st.paperSrc && !(collectedImagePrefetch && collectedImagePrefetch.no === String(st.currentPaperId || id))) {
-        const prefetchNo = String(st.currentPaperId || id);
-        const promise = Promise.resolve().then(() => window.api.siteImage()).catch(e => ({ ok: false, error: (e && e.message) || String(e) }));
-        collectedImagePrefetch = { no: prefetchNo, src: String(st.paperSrc), promise };
-      }
       if (checked && checked.accepted && switched) {
         const key = Number(st.readCount) + '|' + id;
         if (candidate === key) return { ...checked, status: st, next: { ok: true, no: st.currentPaperId || id, secret: id, src: st.paperSrc || '' } };
@@ -10483,8 +10477,9 @@ async function confirmCollectedByCount(rec, seen) {
     toast('已阅数增加了，但保存交卷结果失败：' + ((confirmed && confirmed.error) || '未知错误') + '。已暂停，不会再次提交 0 分。', true, 15000);
     return false;
   }
+  // 热路径只回填这一份的确认结果，不每份 sessionSummary 拉回整份会话和原图。
   if (confirmed.view) currentView = confirmed.view;
-  await refreshSession();
+  if (confirmed.record) rememberCollectRecord(confirmed.record);
   const count = Math.max(0, Number(seen) || 0);
   siteReadCountHint = Math.max(0, count);
   if (!cfg || typeof cfg !== 'object') cfg = {};
@@ -10574,17 +10569,15 @@ async function offlineCollectOnlyStep(paper) {
     }
     let capturedBaseline = NaN;
     if (!sameNo) {
-      let img;
-      if (collectedImagePrefetch && collectedImagePrefetch.no === String(paper.no || '')) {
-        img = await collectedImagePrefetch.promise;
-        collectedImagePrefetch = null;
-      } else img = await window.api.siteImage();
+      const img = await window.api.siteImage();
       if (!img || !img.ok) throw new Error('取图失败：' + ((img && img.error) || '没有读到原卷'));
       const no = paper.no || `第${records.length + 1}份`;
       const saved = await window.api.sessionRecord({ no, score: 0, aiScore: null, image: img.dataURL, paperUrl: paper.url || '', paperTitle: paper.title || paper.pageTitle || '', paperSecret: paper.secret || '', reason: '智学网过卷收集：原卷已下载，等待老师正式批改', annotations: [], points: [], offlineWait: true, collectByCount: true });
       if (!saved || !saved.ok) throw new Error((saved && saved.error) || '保存原卷记录失败');
+      // session-record 已返回新记录和最新视图；就地合并，保留本轮轻量实例继续
+      // prepare/submit。全量 refreshSession 留到阶段切换或异常兜底再做。
       if (saved.view) currentView = saved.view;
-      await refreshSession();
+      rememberCollectRecord(saved.record);
       rec = ((currentSession && currentSession.records) || []).find(r => r && String(r.no || '') === String(no));
       // 取图时的页面快照已包含同一份卷的已阅量，直接作为提交前基线，不再为它单独串行读取。
       // 只接受同一卷、页面已就绪且有完整计数的快照；否则仍走稳定读数兜底，绝不猜基线。
@@ -10602,7 +10595,8 @@ async function offlineCollectOnlyStep(paper) {
   }
   const prepared = await window.api.sessionCollectCount({ op: 'prepare', no: rec.no, baseline });
   if (!prepared || !prepared.ok || !prepared.record) { toast('保存交卷前已阅数失败：' + ((prepared && prepared.error) || '未知错误') + '。尚未提交 0 分。', true, 15000); return 'break'; }
-  rememberCollectRecord(prepared.record); rec = prepared.record;
+  // prepare 只给刚保存的同一份补基线，不重绘；提交确认后统一刷新一次即可。
+  rememberCollectRecord(prepared.record, false); rec = prepared.record;
   const submit = await window.api.siteSubmitScore(0);
   if (!submit || !submit.ok) { toast('提交 0 分占位没有成功：' + ((submit && submit.error) || '网站没有响应') + '。原卷已保存，点继续会重新确认；不会自动提交下一份。', true, 15000); return 'break'; }
   // 上进的状态快照同时包含已阅量、当前密号和图片就绪；只读一次即可同时确认
@@ -13141,8 +13135,6 @@ async function siteStatusLite() {
 
 let siteTotalHint = 0; // 任务列表页读到的真实阅卷量，阅卷页可能只剩计划量
 let siteReadCountHint = -1; // 网站任务页「已阅量」；-1 表示尚未读到，0 是真实读到的零
-// 上进提交后，新卷一出现就开始直接下载原图；与已阅量/密号确认并行，下一轮保存时取用。
-let collectedImagePrefetch = null;
 let siteSubjectHint = ''; // 任务列表页读到的科目
 let siteTeacherHint = ''; // 任务列表页读到的老师姓名
 
