@@ -6137,7 +6137,7 @@ async function recheckRecordsViaAi(nos, opts = {}) {
           continue;
         }
         const caseText = (lane.cases || []).map(c => String(c && (c.text || c.why || '') || '')).filter(Boolean).join('\n').slice(0, 4000);
-        const prompt = [
+        const firstRoundPrompt = [
           '你是复核子代理，按老师的批改意见和判例复核这一份卷。',
           '评分标准：' + String(lane.rubric || '').slice(0, 6000),
           '老师判例与意见：' + (caseText || '（无）'),
@@ -6149,7 +6149,18 @@ async function recheckRecordsViaAi(nos, opts = {}) {
           '逐条判断原判对不对：对就保持原分；不对只改老师指出那一个得分点的 got，整卷 score 必须等于全部点 got 合计；看不清就判不了。不得把单点分当整卷总分。',
           '严格只输出 JSON（不要 markdown、不要解释）：{"decidable":true|false,"score":数字或null,"why":"40字内","point":{"id":"得分点id","name":"名称","max":满分,"got":得分,"why":"理由"},"annotations":[]}',
           '改分必须给出 point（id 必须唯一命中原判逐得分点中的一项，max 必须等于原点满分，只改 got）；看不见请返回 decidable:false。判不了输出 {"decidable":false,"score":null,"why":"卡在哪","doubt":"理由"}；score 必须是 ' + (lane.scoreStep || cfg.scoreStep || 0.5) + ' 的整数倍且不超过满分。'
-        ].join('\n');
+        ];
+        const secondRoundPrompt = [
+          '你是二评子代理。请重新看原卷和评分标准，对整张卷的每一个得分点独立投票；一评结果只是一票，不是标准答案。',
+          '评分标准：' + String(lane.rubric || '').slice(0, 6000),
+          '老师判例与意见：' + (caseText || '（无）'),
+          '本题满分：' + (lane.maxScore != null ? lane.maxScore : (cfg.maxScore || '')),
+          '一评逐点票（id/max/got，只供写完后比较）：' + JSON.stringify((Array.isArray(it.points) ? it.points : []).map(p => ({ id: String(p.id || ''), max: Number(p.max), got: Number(p.got) }))),
+          '逐点独立判断：每点有 got，why 只简述学生该点实际写了什么/漏了什么（例如“答出物质循环受阻”“只写保护生态，未说明对栖息地的影响”），不要写开头“得分点一”，不要自写得几分/不得分，由软件按 got 统一生成“得分点一：……，得几分/不得分”。got>0 的描述不得说未答，got=0 的描述不得写答出给分依据。禁止先定总分再反推点分，禁止沿用一评分数凑答案。',
+          '返回每个得分点（id/max/顺序同一评 points 完全一致），score 必须等于你所有点 got 之和，并通过步长/范围/满点和校验；任何一点缺依据就 decidable=false。',
+          '严格只输出 JSON：{"decidable":true|false,"score":各点got合计,"points":[{"id":"得分点1","max":2,"got":1,"why":"学生该点实际答案简述"}],"why":"40字内","doubt":"","annotations":[]}。判不了 {"decidable":false,"score":null,"points":null,"why":"卡点","doubt":"卡点"}；score 步长 ' + (lane.scoreStep || cfg.scoreStep || 0.5) + '，不超过满分。'
+        ];
+        const prompt = (lane.second ? secondRoundPrompt : firstRoundPrompt).join('\n');
         const ans = await window.api.aiScore({ images: img ? [img] : [], prompt, ai });
         if (!ans || !ans.ok) { stat.failed++; stat.lastError = String((ans && ans.error) || 'AI 请求失败'); continue; }
         const raw = String(ans.answer || '').trim();
@@ -6160,29 +6171,47 @@ async function recheckRecordsViaAi(nos, opts = {}) {
         } catch (e) {}
         if (!p2) { stat.failed++; stat.lastError = 'AI 返回不是 JSON'; continue; }
         const undec = p2.decidable === false || p2.score == null;
+        const votePoints = Array.isArray(p2.points) ? p2.points.slice(0, 30).map(p => ({
+          id: String(p && p.id || ''), max: Number(p && p.max), got: Number(p && p.got), why: String(p && p.why || '').slice(0, 1000)
+        })) : null;
         const row = {
           no: it.no,
           decidable: !undec,
           score: undec ? null : Number(p2.score),
           why: String(p2.why || '').slice(0, 300),
           doubt: undec ? String(p2.doubt || p2.why || 'AI 判不了') : '',
+          points: votePoints,
           point: p2.point && typeof p2.point === 'object' ? p2.point : (it.pointTag || null),
           annotations: Array.isArray(p2.annotations) ? p2.annotations : []
         };
         rows.push(row);
         applied.add(it.no);
-        // 二评异议卷（改了分/判不了）自动再评一次作第三意见（多数决由软件做）。
-        if (lane.second && (Number(row.score) !== Number(it.score) || undec)) {
+        // 二评只要有逐点分歧/无效/判不了就再取第三张完整逐点票，由主进程逐点取多数。
+        const voteDiffers = !votePoints || votePoints.length !== (Array.isArray(it.points) ? it.points.length : -1)
+          || votePoints.some((p, i) => {
+            const b = it.points && it.points[i];
+            return !b || p.id !== String(b.id || '') || Math.abs(p.got - Number(b.got)) > 1e-7;
+          });
+        if (lane.second && (undec || voteDiffers || Number(row.score) !== Number(it.score))) {
           try {
+            const thirdPrompt = lane.second
+              ? prompt + '\n\n【第三评·完整逐点独立票】一评与二评存在逐点分歧或二评无效。请重新看原卷和评分标准，对全部得分点独立给 got 与学生答案简述 why，并输出完整 points。why 不要写“得分点一”、不要自写得几分/不得分，软件按 got 统一拼成“得分点一：……，得几分/不得分”。每点三票中至少2票相同才采纳该点；不要三个总分取多数。严格只输出 JSON：{"decidable":true|false,"score":各点got合计,"points":[{"id":"得分点1","max":2,"got":1,"why":"学生该点实际答案简述"}],"why":"20字内","doubt":""}。判不了 points=null,score=null,decidable=false。'
+              : prompt + '\n\n【第三阶段·独立再评】上面已有两方意见（原判 ' + (it.score != null ? it.score : '无') + '、复核 ' + (row.score != null ? row.score : '判不了') + '）。请完全独立再看一次原卷，只输出 {"decidable":true|false,"score":数字或null,"why":"20字内"}，不要参考那一方。';
             const a3 = await window.api.aiScore({
               images: img ? [img] : [],
-              prompt: prompt + '\n\n【第三阶段·独立再评】上面已有两方意见（原判 ' + (it.score != null ? it.score : '无') + '、复核 ' + (row.score != null ? row.score : '判不了') + '）。请完全独立再看一次原卷，只输出 {"decidable":true|false,"score":数字或null,"why":"20字内"}，不要参考那一方。',
+              prompt: thirdPrompt,
               ai
             });
             if (a3 && a3.ok) {
               const m3 = String(a3.answer || '').match(/\{[\s\S]*\}/);
               const p3 = m3 ? JSON.parse(m3[0]) : null;
-              if (p3) third.push({ no: it.no, score: p3.score == null ? null : Number(p3.score), decidable: p3.decidable !== false, why: String(p3.why || '').slice(0, 60) });
+              if (p3) third.push({
+                no: it.no, score: p3.score == null ? null : Number(p3.score), decidable: p3.decidable !== false,
+                why: String(p3.why || '').slice(0, 200), doubt: String(p3.doubt || '').slice(0, 300),
+                points: Array.isArray(p3.points) ? p3.points.slice(0, 30).map(p => ({
+                  id: String(p && p.id || ''), max: Number(p && p.max), got: Number(p && p.got), why: String(p && p.why || '').slice(0, 1000)
+                })) : null
+              });
             }
           } catch (e) {}
         }
@@ -6208,7 +6237,7 @@ async function recheckRecordsViaAi(nos, opts = {}) {
           : (it.score == null
             ? { state: 'undecided', doubt: 'AI 说能判但没给分', why: it.why }
             : { state: 'changed', score: Number(it.score), why: it.why, doubt: '' });
-        const wr = await window.api.sessionRecheckApply({ no: it.no, ...out, point: it.point || null, annotations: it.annotations || null, boxOnly: it.fixedScore != null, second: !!it.second, force: !!opts.force || !!it.second, batchAt });
+        const wr = await window.api.sessionRecheckApply({ no: it.no, ...out, point: it.point || null, points: Array.isArray(it.points) ? it.points : null, annotations: it.annotations || null, boxOnly: it.fixedScore != null, second: !!it.second, force: !!opts.force || !!it.second, batchAt });
         if (!wr || !wr.ok) { if (!(wr && wr.skipped)) stat.failed++; continue; }
         appliedDone.add(it.no);
         const st = wr.state || out.state;
@@ -6342,7 +6371,7 @@ async function recheckRecords(nos, opts = {}) {
           ? { state: 'undecided', doubt: 'AI 说能判但没给分', why: it.why }
           : { state: 'changed', score: Number(it.score), why: it.why, doubt: '' });
       // point：复核子代理顺手回填的得分点状态，补历史卷的空缺
-      const wr = await window.api.sessionRecheckApply({ no: it.no, ...out, point: it.point || null, annotations: it.annotations || null, boxOnly: it.fixedScore != null, second: !!it.second, force: !!(it.second || opts.force), batchAt });
+      const wr = await window.api.sessionRecheckApply({ no: it.no, ...out, point: it.point || null, points: Array.isArray(it.points) ? it.points : null, annotations: it.annotations || null, boxOnly: it.fixedScore != null, second: !!it.second, force: !!(it.second || opts.force), batchAt });
       if (!wr || !wr.ok) {
         // skipped = 这份已经判过了（旧结论重放或子代理重复给结果），不算失败，直接跳过
         if (!(wr && wr.skipped)) stat.failed++;
@@ -9160,11 +9189,11 @@ function buildPrompt(paper, referenceText) {
     '【逐空对位·答非所问不给分·老师 2026-12-08 10:28 定】每个得分点必须到它**对应的那个空位**找答案，不能扫整张卷看到相关词就给分：①先把评分标准每个得分点对应到卷面具体空位（如「你的观点：」「理由：」、①②③那行各是一个空）；②逐空只读**写在这个空里**的内容判该空的分，别处写的再像也不算；③答非所问 got=0——该空写的内容完全不是在回答这个空的问题（如「理由：」空写净光合速率数值而非曲线对比），才叫答非所问；④绝不把写在 A 空的话挪去给 B 空的分。',
     '【否定意思按语境·老师 10:28 纠正】标准写「写出否定意思即可」时不要死抠有没有「不认同」三个字：题目问「该曲线是否说明了X？」学生答「未说明/无法说明/不能说明/未体现/没说明」就是否定（该曲线没有说明X），算否定意思、给1分（软件本地粗分也把「未说明/不能说明」判为否定，口径一致）。只有明确肯定（说明了/能说明）或答非所问才不得分。',
     '- 看不清、答案超出标准覆盖范围、或无法唯一确定给分时，判为难卷：hard=true，score=null，不要猜分。',
-    '- 其余情况给出 score，并在 reason 里按给分点逐点说明「学生写了什么→得/不得分原因」。',
+    '- 其余情况给出 score；reason 和每个 points[].why 都按统一的逐点格式写。',
     '',
-    '【输出要求·理由怎么写（老师 2026-12-08 10:03 定）】reason 按得分点逐点写，每个点一句「学生实际写了什么（概括、不抄原文）→ 因为什么原因得/不得分」，几个点就写几句，200 字以内。**理由的目的是让老师扫一眼就能判断你判得对不对**，所以每点都要有卷面依据 + 得分原因；不要复述评分标准原文、不要写推理过程、不要加前言后语。',
+    '【理由唯一统一格式·老师 2026-12-26 01:47 定】reason 固定写成「得分点一：简述学生实际答案，得几分/不得分；得分点二：……，不得分。」每个得分点一句，用分号连接，200 字以内。序号用中文、后半句只能由 got 决定。points[].why 只写“学生实际答案的简述”（20~40字，概括不抄原文，不写开头“得分点一”，不写“得几分/不得分/未得分”，软件会自动加序号和结果）；不得自写不同格式、原因推理、评分标准或前言后语。',
     '【返回格式】只返回严格 JSON，不要 Markdown，不要解释文字：',
-    '{"score": 数字或null, "confidence": 0到1的数字, "reason": "得分点1：学生写了___，得1分（原因）；得分点2：学生写了___，未得分（原因）", "points": [{"id":"得分点1","max":1,"got":1,"why":"学生写了___，得1分（原因）"}], "hard": true或false, "annotations": [{"x":0,"y":0,"w":0,"h":0,"score":1,"label":"1分"}]}',
+    '{"score": 数字或null, "confidence": 0到1的数字, "reason": "得分点一：学生答案简述，得1分；得分点二：学生答案简述，不得分。", "points": [{"id":"得分点1","max":1,"got":1,"why":"学生答案简述"},{"id":"得分点2","max":1,"got":0,"why":"学生答案简述"}], "hard": true或false, "annotations": [{"x":0,"y":0,"w":0,"h":0,"score":1,"label":"1分"}]}',
     'annotations 给得分点红框：x/y/w/h 是相对原卷图的百分比(0-100)，label 写该点得分。',
     '【红框定位·必读】原卷图上部(y约0-20%)通常是印刷体题干、题号、得分点标签——**绝对不要框这些**；学生手写答案在题干下方的作答区(y约25-85%)。红框必须落在手写笔迹上、完整包住该得分点那一整段手写答案，不要框到印刷体题干/标签/空白横线/批改痕迹。',
     '【宁缺勿错】若你无法从图上分辨手写答案的确切位置，或框只能落在题干/标签上，就给 annotations:[]（空数组）——错框比无框更糟。绝对不要把框放在图片顶部 20% 内。',
@@ -15409,7 +15438,7 @@ async function applyOneRecheckItem(it, batchAt) {
       ? { state: 'undecided', doubt: 'AI 说能判但没给分', why: it.why }
       : { state: 'changed', score: Number(it.score), why: it.why, doubt: '' });
   const wr = await window.api.sessionRecheckApply({
-    no: it.no, ...out, point: it.point || null,
+    no: it.no, ...out, point: it.point || null, points: Array.isArray(it.points) ? it.points : null,
     annotations: it.annotations || null,
     // 批次里带 fixedScore 的 = 分数老师已定，只重画红框，绝不动分
     boxOnly: it.fixedScore != null,
