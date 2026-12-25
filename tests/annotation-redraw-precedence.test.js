@@ -31,3 +31,19 @@ test('诊断日志截断大字段并轮转，不把 data URL 原卷写进日志'
   assert.ok(source.includes("appendRotatingJsonl(path.join(OFFLINE_ROOT, 'reason-drop.jsonl')"));
   assert.ok(source.includes('appendRotatingJsonl(histFile, snap, 3 * 1024 * 1024)'));
 });
+
+test('已写回的同类卷自动复核不被迟到旧结论重新标成待复核', () => {
+  const normStart = source.indexOf('function normalizeSettledRecheckFlags(s)');
+  assert.ok(normStart > 0);
+  const norm = source.slice(normStart, source.indexOf('\nfunction buildView(s)', normStart));
+  assert.ok(norm.includes('r.needsRecheck = false') && norm.includes("r.recheckState = 'changed'"));
+  assert.ok(norm.includes('r.classifyRecheckAuto && r.classifyRecheckSynced'));
+  assert.ok(norm.includes('Number(r.recheckScore) === Number(r.offlineScore)'));
+  const conflict = source.indexOf('const autoRecheckSettled =');
+  assert.ok(conflict > 0);
+  const around = source.slice(conflict, conflict + 1200);
+  assert.ok(around.includes('!autoRecheckSettled') && around.includes('normalizeSettledRecheckFlags(s)'));
+  assert.ok(source.includes('if (normalizeSettledRecheckFlags(s)) saveSession(s)'));
+  assert.ok(source.includes('rec.classifyRecheckSynced = true;'));
+  assert.ok(source.includes('normalizeSettledRecheckFlags(s);'));
+});

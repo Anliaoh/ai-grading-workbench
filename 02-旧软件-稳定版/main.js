@@ -7059,12 +7059,18 @@ function applyOfflineResult(s, byNo, x, max) {
       first.offlineConflict = noteR.slice(0, 300);
       autoFix('conflict-recorded', noteR);
       // 有依据时自动复核，不交老师；真分不动，复核改分必须走 require-writeback 重新回写。
-      if (!/^教师/.test(String(first.source || ''))) {
-        first.needsRecheck = true;
-        first.recheckState = '';
-        first.recheckDoubt = noteR.slice(0, 200);
-        first.allReviewed = false;
-      }
+        // 已完成的同类卷自动复核，如果分数已经确认写回，迟到的另一路旧结论只留作冲突记录。
+        // 不能让这个旧结论把 needsRecheck 重新点亮，否则已改分并到账的卷会永远显示“待复核”。
+        const autoRecheckSettled = !!(first.classifyRecheckAuto && first.classifyRecheckSynced
+          && first.recheckScore != null && Number(first.recheckScore) === Number(first.offlineScore));
+        if (!/^教师/.test(String(first.source || '')) && !autoRecheckSettled) {
+          first.needsRecheck = true;
+          first.recheckState = '';
+          first.recheckDoubt = noteR.slice(0, 200);
+          first.allReviewed = false;
+        } else if (autoRecheckSettled) {
+          normalizeSettledRecheckFlags(s);
+        }
       return 1;
     }
     autoFix('duplicate-score-ignored', `已写回 ${curR} 分，迟到同分或重放`);
@@ -8678,6 +8684,7 @@ ipcMain.handle('session-offline-score', (e, p) => {
   // 同类卷复核并进主回评队列后，网站分数已经写回，待同步标记要在这里结掉。
   if (rec.classifyRecheckAuto) {
     rec.classifyRecheckSynced = true;
+    normalizeSettledRecheckFlags(s);
   }
   if (pts.length) rec.points = pts;
   if (rec.offlinePoint && rec.offlinePoint.id) {
@@ -10501,12 +10508,33 @@ function emergencyView(s, error) {
     canonical, pending: 0, progress, gate: null, displayDegraded: true, displayError: message
   };
 }
+// 已经完成自动复核并写回确认的卷，不再因为迟到的重复结论保留“待复核”。
+// 仅收敛明确已结案的自动复核；教师改分后的重画、真正尚未复核的冲突仍保持待办。
+function normalizeSettledRecheckFlags(s) {
+  if (!s || !Array.isArray(s.records)) return false;
+  let changed = false;
+  for (const r of s.records) {
+    if (!r || r.needsRecheck !== true || r.recheckState) continue;
+    if (!(r.classifyRecheckAuto && r.classifyRecheckSynced && r.offlineState === OFFLINE_RESCORED
+      && r.recheckScore != null && Number(r.recheckScore) === Number(r.offlineScore))) continue;
+    r.needsRecheck = false;
+    r.allReviewed = true;
+    r.recheckState = 'changed';
+    r.recheckDoubt = '';
+    r.feedbackResolvedAt = r.feedbackResolvedAt || r.reviewedAt || r.recheckAt;
+    r.recheckFlagSettledAt = new Date().toISOString();
+    changed = true;
+  }
+  return changed;
+}
+
 function buildView(s) {
   if (!s) return null;
   try {
     // 回评/收尾阶段没有批改主循环，老师一打开或刷新工作台也要消费已落盘的红框重画；
     // 否则子代理结果早到了，界面却永远停在“红框作废/待重画”。
     try { if (drainPendingAnnotations(s) > 0) saveSession(s); } catch (e) {}
+    try { if (normalizeSettledRecheckFlags(s)) saveSession(s); } catch (e) {}
     publishOfflineScorePreview(s);
     const view = buildViewCore(s);
     stampViewSnapshot(view, s.id);
