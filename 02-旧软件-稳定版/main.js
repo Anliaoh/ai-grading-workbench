@@ -1345,23 +1345,27 @@ function writeOfflineClassifyTasks(s) {
       }
     }
     const items = s.records
-      .filter(r => r && r.no && r.score != null && !isBlankPaper(r))
+      .filter(isClassifyPoolRec)
       .map(r => ({
         no: String(r.no),
-        score: Number(r.score),
-        reason: String(r.reason || r.offlineWhy || ''),
+        score: Number(localFinalScoreOf(r)),
+        reason: localFinalReasonOf(r),
         opinion: String(recOpinion(r) || ''),
         // 老师 22:10：难卷单独成组，让分类子代理按 hard 标记分组、不和普通卷混
         hardPaper: isHardPaper(r),
         coarse: coarseMap.get(String(r.no)) || null,   // 软件粗分建议（子代理看图确认/修正）
-        points: recPoints(r).map(p => ({ id: String(p.id || ''), max: p.max, got: p.got, why: String(p.why || '') })),
+        points: (Array.isArray(r.offlineRawPoints) && r.offlineRawPoints.length ? r.offlineRawPoints : recPoints(r))
+          .map(p => ({ id: String(p.id || ''), max: p.max, got: p.got, why: String(p.why || '') })),
         imagePath: offlineClassifyImagePath(r.no),
         paperTitle: String(r.paperTitle || '')
       }));
-    const at = new Date().toISOString();
     const prev = readJson(offlineClassifyTasksFile(), null);
+    const nowAt = new Date().toISOString();
+    // 快照内容没变不推进 at；只新增卷时，旧分组仍按各自 tasksAt 保留覆盖，不整批作废。
+    const sameItems = !!(prev && prev.sessionId === String(s.id || '') && JSON.stringify(prev.items || []) === JSON.stringify(items));
+    const at = sameItems && prev.at ? String(prev.at) : nowAt;
     const prevMap = new Map(((prev && prev.items) || []).map(x => [String(x && x.no || ''), x]));
-    writeJson(offlineClassifyTasksFile(), { at, sessionId: String(s.id || ''), items });
+    if (!sameItems) writeJson(offlineClassifyTasksFile(), { at, sessionId: String(s.id || ''), items });
     // 增量快照：只写这次新增/变化的条目；分类子代理先看 diff，不再每轮全量重判。
     const diff = items.filter(x => {
       const old = prevMap.get(String(x.no));
@@ -1390,6 +1394,23 @@ function offlineClassifyGroupRows() {
   const rows = readJsonl(offlineClassifyResultFile());
   for (let k = 1; k <= LANE_MAX; k++) rows.push(...readJsonl(offlineLaneClassifyResultFile(k)));
   return rows.filter(x => x && String(x.kind || '') !== 'recheck' && x.nos && Array.isArray(x.nos));
+}
+// 覆盖按「当前待归类卷号是否已出现在有效结果组」计算。tasksAt 只提示分组新旧，
+// 不把历史已完成的卷清零；只有条目分数/意见改变时由分类路在后台更新分组。
+function classifyCoverageOf(s) {
+  const pool = ((s && s.records) || []).filter(isClassifyPoolRec);
+  const tasks = readJson(offlineClassifyTasksFile(), null);
+  const wantedNos = new Set((Array.isArray(tasks && tasks.items) ? tasks.items : [])
+    .map(x => String((x && x.no) || '')).filter(Boolean));
+  const have = new Set();
+  for (const x of offlineClassifyGroupRows()) {
+    for (const n of (Array.isArray(x && x.nos) ? x.nos : [])) have.add(String(n));
+  }
+  // 分母用已经写给分类路的任务清单；空白卷、判不了卷由写清单时统一排除。
+  // 若尚未落盘清单，才退回当前本地已出分池，避免界面凭空显示 0/0 或满进度。
+  if (!wantedNos.size) for (const r of pool) wantedNos.add(String(r.no || ''));
+  const covered = [...wantedNos].filter(no => no && have.has(no)).length;
+  return { total: wantedNos.size, covered, pending: Math.max(0, wantedNos.size - covered), pool, have };
 }
 function classifyAgentGroupFor(seedNo, sess) {
   const want = String(seedNo || '');
@@ -5030,10 +5051,11 @@ function readableHits(seedText, otherText, keys, limit) {
 
 // 空白卷（0 分、理由里明确写空白/未作答、也没有任何红框）不参与同类卷，也不进判例
 function isBlankPaper(r) {
-  if (!r || Number(r.score) !== 0) return false;
-  const text = `${r.reason || ''} ${r.teacherComment || ''} ${r.feedbackComment || ''}`;
+  if (!r || localFinalScoreOf(r) !== 0) return false;
+  const text = `${r.reason || ''} ${r.offlineWhy || ''} ${r.teacherReason || ''} ${r.teacherComment || ''} ${r.feedbackComment || ''}`;
   if (!/空白|未作答|未作|未写|没写|白卷/.test(text)) return false;
-  return !(Array.isArray(r.annotations) && r.annotations.length);
+  // 0 分空白卷不参与同类卷。标注子代理偶尔会给空行画“占位框”，不能因此把空白卷又塞回分类池。
+  return true;
 }
 
 // 老师 2026-12-03 22:10：难卷（涂改/字迹看不清）不进普通同类卷——
@@ -7191,6 +7213,8 @@ function applyOfflineResult(s, byNo, x, max) {
   const resultLane = Number(x && x.__lane);
   if (Number.isFinite(resultLane) && resultLane > 0) r.offlineLane = resultLane;
   r.offlineDoubt = '';
+  // 本地已出分立即供辅助批阅显示；score 的 0 分占位和待回写状态保持不变。
+  r.aiScore = score;
   r.offlineRawPoints = normPoints(x && x.points);
   // 记住这份用了哪张口径卡：老师后面改口径时只重判受影响的卷。
   r.ruleKey = String((x && (x.ruleKey || x.cardKey)) || '').slice(0, 200);
@@ -7656,8 +7680,7 @@ function writeRelayNeed(s) {
           // F130（2026-12-07 23:22，老师定）：复核改分后旧框作废，待重画的卷**不算红框进度**，
           // 等红框路按新分重画完成、boxesNeedRedraw 被清掉才算。旧代码只数"有没有框"，
           // 复核后挂着旧框的卷也被算完成 → 闸门假满。
-          const boxed = recs.filter(r => r && Array.isArray(r.annotations) && r.annotations.length
-            && !r.boxesNeedRedraw).length;
+          const boxed = recs.filter(r => offlineAnnotationWorkComplete(r)).length;
           const redrawPending = recs.filter(r => r && r.boxesNeedRedraw).length;
           const needReview = recs.filter(r => r && r.needsRecheck && !r.allReviewed).length;
           // 老师 12-07 22:28 红框口径：难卷按 0 分算、算已处理，不画框也要从分母里扣除。
@@ -7666,25 +7689,16 @@ function writeRelayNeed(s) {
             && (r.hard || r.wasHard || r.offlineDoubt || r.score === 0)
             && !(Array.isArray(r.annotations) && r.annotations.length)).length;
           const boxTarget = Math.max(0, scored - hardNoBox);
-          const node = readJson(path.join(OFFLINE_CLASSIFY_DIR, 'node.json'), null);
-          const wantCls = Number(node && node.atCount) || 0;
-          // F130（2026-12-07 23:22，老师定）：复核改分刷新快照后，旧分组作废——
-          // 分组行的 tasksAt 落后于当前 tasks.json.at 就是 stale，不算分类完成，
-          // 等分类路按新快照重分组（tasksAt 追上）才算。只数非 stale 组覆盖的卷号。
+          const clsCov = classifyCoverageOf(s);
+          const wantCls = clsCov.total;
           const clsTasks = readJson(path.join(OFFLINE_CLASSIFY_DIR, 'tasks.json'), null);
           const clsTasksAt = clsTasks && clsTasks.at ? String(clsTasks.at) : '';
-          const clsNos = new Set();
-          let staleGroups = 0;
-          for (const x of offlineClassifyGroupRows()) {
-            const stale = !!clsTasksAt && String(x && x.tasksAt || '') < clsTasksAt;
-            if (stale) { staleGroups++; continue; }
-            for (const n of (Array.isArray(x && x.nos) ? x.nos : [])) clsNos.add(String(n));
-          }
-          const gotCls = clsNos.size;
+          const staleGroups = offlineClassifyGroupRows().filter(x => clsTasksAt && String(x.tasksAt || '') < clsTasksAt).length;
+          const gotCls = clsCov.covered;
           const aiReviewDone = needReview === 0;
           const scoreDone = scored >= totalGlobal - keepTail;
           const annotateDone = boxed >= boxTarget;
-          const classifyDone = wantCls === 0 || gotCls >= wantCls;
+          const classifyDone = gotCls >= wantCls;
           return {
             aiReviewDone, scoreDone, annotateDone, classifyDone,
             boxed, boxTarget, gotCls, wantCls, needReview, redrawPending, staleGroups,   // 诊断用：老师/主控能看到差多少
@@ -7897,13 +7911,16 @@ function applyOfflineAnnotationResult(s, byNo) {
       r.offlineAnnotationAt = new Date().toISOString();
       r.offlineAnnotationSource = '标注子代理';
     }
-    // 尾卷：红框直接落到核对页用的 annotations（它没有 offlineScore/offlineState）。
-    if (isTail) {
+    // 尾卷或本地已判待回写的卷：标注结果先用于核对/辅助预览，不改 score 占位或回写状态。
+    // 教师已定分待回写的记录在函数开头已跳过，按教师新分由重画任务负责，绝不显示旧AI框。
+    if (isTail || r.offlineState === OFFLINE_RESCORED || r.offlineState === OFFLINE_GRADED) {
       const beforeTail = JSON.stringify(r.annotations || []);
       r.annotations = boxes.slice();
-      const cleared = reconcileScoreBoxes(r, r.score != null ? r.score : r.aiScore);
+      const localScore = r.offlineState === OFFLINE_GRADED || r.offlineState === OFFLINE_RESCORED
+        ? Number(r.offlineScore) : Number(r.score != null ? r.score : r.aiScore);
+      const cleared = reconcileScoreBoxes(r, localScore);
       if (JSON.stringify(r.annotations || []) !== beforeTail) changed++;
-      if (cleared && Number(r.score) > 0) r.boxesNeedRedraw = true;
+      if (cleared && localScore > 0) r.boxesNeedRedraw = true;
     }
     // 待回评的卷收到新框后也要销掉「待重画」，否则界面一直挂着红框待重画。
     const scoreForBoxes = Number.isFinite(Number(r.offlineScore)) ? Number(r.offlineScore) : Number(r.score);
@@ -7921,6 +7938,14 @@ function applyOfflineAnnotationResult(s, byNo) {
         && Math.abs(boxesTotal(r.annotations) - Number(scoreNow)) < 1e-6;
       if (validNow && !clearedLate) delete r.boxesNeedRedraw;
       else if ((Number(scoreNow) || 0) > 0) r.boxesNeedRedraw = true;
+    }
+    if (r.offlineState === OFFLINE_GRADED) {
+      const localScore = Number(r.offlineScore);
+      // 正常 AI 待回写预览：框必须匹配本地AI分；0分空结果保留已完成来源标记供进度统计。
+      const validNow = Array.isArray(r.annotations)
+        && (r.annotations.length ? Math.abs(boxesTotal(r.annotations) - localScore) < 1e-6 : localScore === 0);
+      if (validNow) delete r.boxesNeedRedraw;
+      else if (localScore > 0) r.boxesNeedRedraw = true;
     }
   }
   return changed;
@@ -8594,7 +8619,8 @@ ipcMain.handle('session-offline-score', (e, p) => {
     return { ok: false, error: '回写结果已过期或与当前分数不一致，已拒绝结账，请重新回评', code: settled.reason || 'stale-writeback' };
   }
   const pts = normPoints(rec.offlineRawPoints);
-  const teacherDecided = rec.offlineResolvedBy === '教师' || /教师/.test(String(rec.source || ''));
+  // `待教师批改` 是等待占位，不是老师已经定分；只认状态机在教师提交时写入的显式归属。
+  const teacherDecided = rec.offlineResolvedBy === '教师';
   rec.aiScore = score;
   rec.score = score;
   // F155b（2026-12-08 09:56，老师追问「为什么还有 AI 判断」）：补分落库原来直接
@@ -9540,14 +9566,7 @@ ipcMain.handle('offline-status', () => {
     clsGroups.set(key, x);
   }
   const clsGroupRows = [...clsGroups.values()];
-  const clsFreshRows = clsGroupRows.filter(x => !clsTasksAt || String(x.tasksAt || '') === clsTasksAt);
-  const clsCoveredNos = new Set();
-  for (const x of clsFreshRows) {
-    for (const n of x.nos) {
-      const no = String(n || '');
-      if (no && (!clsTaskNos.size || clsTaskNos.has(no))) clsCoveredNos.add(no);
-    }
-  }
+  const clsCov = classifyCoverageOf(s);
   const clsStale = clsTasksAt
     ? clsGroupRows.filter(x => String(x.tasksAt || '') !== clsTasksAt).length : 0;
   let clsEverActive = false;
@@ -9555,9 +9574,9 @@ ipcMain.handle('offline-status', () => {
   const classify = {
     dir: OFFLINE_CLASSIFY_DIR.replace(/\\/g, '/'),
     groups: clsGroups.size,
-    covered: clsCoveredNos.size,
-    total: clsTaskNos.size,
-    pending: Math.max(0, clsTaskNos.size - clsCoveredNos.size),
+    covered: clsCov.covered,
+    total: clsCov.total,
+    pending: clsCov.pending,
     stale: clsStale,
     rules: clsRuleRows.length,
     tasksAt: clsTasksAt,
@@ -9879,15 +9898,56 @@ function isTeacherScored(r) {
   // 曾因宽泛匹配 /教师/ 命中这个前缀，hardTodo 被算成 0，难卷卡片与待判队列打架。
   return /^教师/.test(source) || source === '老师直接判尾卷';
 }
-// 同类卷归类池的统一口径（老师 2026-12-02：同类卷份数比「已批改」大）：
-// 「未给分」只算真正在网站有分的卷。离线占位卷（offlineState=sent/graded/undecided）
-// 在网站是暂交 0 分、真分还没回评，不能算进"已批改"，也不该进同类卷分母——
-// 否则本地 108 条（含 26 待回评 + 14 待教师）会超过网站已批改 98。
-// 和 auditPool 用同一判据：offlineState 存在时必须已 rescored。
+// 本地已经出分的卷即可启动辅助工作（判例/红框/同类卷），不必等成绩写回网站。
+// 仅用于预览与辅助进度；网站到账仍以 offlineState=rescored 和回写证明为准。
+function localFinalScoreOf(r) {
+  if (!r) return null;
+  const num = v => (v == null || v === '' ? NaN : Number(v));
+  if (r.offlineState) {
+    if (r.offlineState === OFFLINE_UNDECIDED) return null;
+    const off = num(r.offlineScore);
+    if ((r.offlineState === OFFLINE_GRADED || r.offlineState === OFFLINE_RESCORED) && Number.isFinite(off)) return off;
+    if (r.offlineState === OFFLINE_RESCORED) {
+      const s = num(r.score);
+      if (Number.isFinite(s)) return s;
+    }
+    return null;
+  }
+  const s = num(r.score);
+  return Number.isFinite(s) ? s : null;
+}
+// 预览：本地已有 AI 最终分时立即放到判分列；不改 score 占位，不改回写状态。
+function publishOfflineScorePreview(s) {
+  for (const r of ((s && s.records) || [])) {
+    if (!r || r.offlineResolvedBy === '教师' || isTeacherScored(r)) continue;
+    if (!r.offlineState || r.offlineState === OFFLINE_UNDECIDED) continue;
+    const off = r.offlineScore;
+    if (off == null || off === '' || !Number.isFinite(Number(off))) continue;
+    const shown = Number(off);
+    if (Number(r.aiScore) !== shown) r.aiScore = shown;
+    if (!String(r.offlineWhy || '').trim()) r.offlineWhy = String(r.reason || '');
+  }
+}
+
+// 同类卷归类池的统一口径：本地已有有效最终分（AI已判待回写或教师已定分）就纳入，
+// 让红框/同类卷早于网站录入启动；网站到账口径仍由 canonical finalDone 单独维护。
 function isClassifyPoolRec(r) {
-  if (!r || !r.no || isTeacherScored(r)) return false;
-  if (r.offlineState && r.offlineState !== OFFLINE_RESCORED) return false;
-  return true;
+  if (!r || !r.no) return false;
+  if (localFinalScoreOf(r) == null) return false;
+  return !isBlankPaper(r);
+}
+function localFinalReasonOf(r) {
+  if (!r) return '';
+  return String(r.offlineWhy || r.recheckWhy || r.teacherReason || r.reason || '');
+}
+// 已经拿到的标注工作：非空框，或标注路明确返回的 0 分空结果。
+function offlineAnnotationWorkComplete(r) {
+  if (!r || localFinalScoreOf(r) == null || r.boxesNeedRedraw) return false;
+  if (r.hard || r.wasHard || r.offlineDoubt) return true;
+  const boxes = r.annotations || r.offlineAnnotations;
+  if (Array.isArray(boxes) && boxes.length) return true;
+  return localFinalScoreOf(r) === 0 && Array.isArray(r.offlineAnnotations)
+    && String(r.offlineAnnotationSource || '') === '标注子代理' && !!r.offlineAnnotationAt;
 }
 
 function auditPool(recs) {
@@ -10158,18 +10218,9 @@ function buildViewCore(s) {
   const judgeResolved = allHard.filter(r => r.recheckState === 'teacher' || /^教师/.test(String(r.source || ''))).length;
   let classifyCovered = 0, classifyTotal = 0;
   try {
-    const pool = (s.records || []).filter(isClassifyPoolRec);
-    classifyTotal = pool.length;
-    const agentNos = new Set();
-    // F130（2026-12-07 23:22，老师定）：复核改分刷新快照后旧分组作废——
-    // 分组行 tasksAt 落后当前 tasks.json.at 的不算覆盖，等重分组追上快照才算进度。
-    const clsTasksNow = readJson(path.join(OFFLINE_CLASSIFY_DIR, 'tasks.json'), null);
-    const clsTasksAtNow = clsTasksNow && clsTasksNow.at ? String(clsTasksNow.at) : '';
-    for (const x of offlineClassifyGroupRows()) {
-      if (clsTasksAtNow && String(x && x.tasksAt || '') < clsTasksAtNow) continue;  // stale 组不算
-      for (const n of (Array.isArray(x && x.nos) ? x.nos : [])) agentNos.add(String(n));
-    }
-    for (const r of pool) if (agentNos.has(String(r.no))) classifyCovered++;
+    const cov = classifyCoverageOf(s);
+    classifyTotal = cov.total;
+    classifyCovered = cov.covered;
   } catch (e) { classifyCovered = 0; }
   // 离线并行批改的队列进度：过卷 N 份、判好等回评 N 份
   const offline = offlineCounts(s);
@@ -10433,6 +10484,7 @@ function emergencyView(s, error) {
 function buildView(s) {
   if (!s) return null;
   try {
+    publishOfflineScorePreview(s);
     const view = buildViewCore(s);
     stampViewSnapshot(view, s.id);
     if (view && s.id) {
