@@ -10443,39 +10443,9 @@ function buildView(s) {
   }
 }
 
-// 老师在向导第一步重新建任务时，旧任务可能仍是当前未归档会话。
-// 在 config-new-task 清空指针之前，把已经真实提交到网站、等待判分的
-// 零分占位交给下一次 session-new；不把已判真分或归档任务混进来。
-function prepareCurrentTaskForNewTaskCarryover() {
-  try {
-    if (!fs.existsSync(CURRENT_FILE)) return 0;
-    const cur = readJson(CURRENT_FILE, null);
-    if (!cur || !cur.id) return 0;
-    const file = sessionPath(cur.id);
-    const old = readJson(file, null);
-    if (!old || old.archived || !old.config || !Array.isArray(old.records)) return 0;
-    const eligible = old.records.filter(r => r && r.no && r.siteSubmitState === 'submitted' && r.offlineState === 'wait' && Number(r.score) === 0);
-    const cq = String(old.config.selectedTaskNo || '').trim();
-    const cs = String(old.config.subject || '').trim();
-    let ch = '';
-    try { ch = new URL(String(old.config.siteUrl || '')).hostname.toLowerCase().replace(/^www\./, ''); } catch (e) {}
-    if (!eligible.length || !cq || !cs || !ch) return 0;
-    // 只写交接元数据，旧任务的成绩与记录保持原样；真正归档在合并完成时。
-    old.carryoverPending = true;
-    old.carryoverCount = eligible.length;
-    old.carryoverQuestion = cq;
-    old.carryoverSite = ch;
-    old.carryoverPreparedAt = new Date().toISOString();
-    writeJson(file, sessionForDisk(old));
-    return eligible.length;
-  } catch (e) { return 0; }
-}
-
 // 新建改卷任务：清掉上次的科目/网址/份数/题目/材料，只保留长期设置
 ipcMain.handle('config-new-task', () => {
   try { fs.appendFileSync(path.join(USER_DIR, 'newtask-log.jsonl'), JSON.stringify({ at: new Date().toISOString(), evt: 'called', beforeFiles: ((readConfig().materials || {}).all || {}).files?.length || 0 }) + '\n', 'utf-8'); } catch (e) {}
-  const carryoverPrepared = prepareCurrentTaskForNewTaskCarryover();
-  try { fs.appendFileSync(path.join(USER_DIR, 'newtask-log.jsonl'), JSON.stringify({ at: new Date().toISOString(), evt: 'carryover-prepared', count: carryoverPrepared }) + '\n', 'utf-8'); } catch (e) {}
   try { const f = path.join(USER_DIR, 'task-info.json'); if (fs.existsSync(f)) fs.unlinkSync(f); } catch (e) {}
   // 新建任务：先清当前会话指针，避免写空配置时污染上一次任务的会话数据
   try { if (fs.existsSync(CURRENT_FILE)) fs.unlinkSync(CURRENT_FILE); } catch (e) {}
