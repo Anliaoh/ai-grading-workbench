@@ -7664,8 +7664,8 @@ async function continueExamNextQuestion(targetNo) {
     switchView('dashboard');
     renderSession();
     await refreshStats(true);
-    toast(manual ? `已切换到第 ${nextNo} 题，软件任务和智学网阅卷页已同步` : `已自动切到同一场考试的第 ${nextNo} 题，继续收集过卷`, false, 9000);
-    if (!running) runGradingLoop();
+    toast(manual ? `已切换到第 ${nextNo} 题，阅卷页已同步；回到工作台后点主按钮开始过卷` : `已切到第 ${nextNo} 题并回到工作台，点主按钮开始过卷`, false, 9000);
+    // 切题只准备工作台和新任务，不自动过卷；老师点主按钮才运行收集循环。
   } catch (e) {
     toast((manual ? '切换题目失败：' : '切换下一题失败：') + ((e && e.message) || e), true, 9000);
   } finally {
@@ -12656,7 +12656,8 @@ async function workspaceOpenSiteCore(mode = 'continue') {
   siteRecovering = true;
   siteAutoConnect = !newTask;
   siteAwaitTeacherStart = newTask;
-  siteAutoStart = !newTask;
+  // 登录只负责进入任务列表待命；不自动开始过卷/批改，必须由老师点主按钮。
+  siteAutoStart = false;
   await window.api.writeConfig(cfg);
   if (openAttempt !== wsOpenAttempt) return;
   let r = null;
@@ -12693,7 +12694,7 @@ async function workspaceOpenSiteCore(mode = 'continue') {
       await siteEmbedShowInFlow({
         reason: 'login',
         title: bad ? '请重新登录阅卷网站' : '请登录阅卷网站',
-        subtitle: bad ? '本机保存的登录信息已不可用。请在这个页面重新输入账号和密码，并完成登录。' : newTask ? '请在这个页面输入账号和密码完成登录；登录后软件会自动进入阅卷任务列表。' : '未找到可自动使用的本机凭据。请在这个页面登录；登录后软件会自动读取并继续当前任务。',
+        subtitle: bad ? '本机保存的登录信息已不可用。请在这个页面重新输入账号和密码，并完成登录。' : newTask ? '请在这个页面输入账号和密码完成登录；登录后软件会自动进入阅卷任务列表。' : '未找到可自动使用的本机凭据。请在这个页面登录；进入任务列表后先回到工作台待命，点主按钮才开始过卷。',
         badge: '等待登录'
       });
     } catch (e) {}
@@ -12708,7 +12709,6 @@ async function workspaceOpenSiteCore(mode = 'continue') {
   // 后续由 watchSiteLogin 发现任务列表/答题卡页后继续，不再用旧站自动登录循环硬闯。
   const loginAdapter = currentSiteAdapter();
   if (loginAdapter) {
-    const loginIsSipd = loginAdapter.id === 'sipd';
     (async () => {
       for (let i = 0; i < 15; i++) {
         await new Promise(r => setTimeout(r, 1000));
@@ -12720,8 +12720,8 @@ async function workspaceOpenSiteCore(mode = 'continue') {
             try {
               await siteEmbedShowInFlow({
                 reason: 'verify',
-                title: loginIsSipd ? '请完成安全验证并登录上进' : '请完成验证后点击「阅卷」',
-                subtitle: loginIsSipd ? '账号密码已自动填好并提交。上进要求完成滑块或点选验证，这一步只能由老师操作；进入任务列表后软件会继续接管。' : '账号和密码已自动填好。请在这个页面完成滑块或验证码验证，进入任务列表后点击「阅卷」。',
+                title: '请完成验证后点击「阅卷」',
+                subtitle: '账号和密码已自动填好。请在这个页面完成滑块或验证码验证，进入任务列表后点击「阅卷」。',
                 badge: '等待完成验证'
               });
             } catch (e) {}
@@ -12911,7 +12911,11 @@ async function finishWorkspaceLogin(r, auto) {
       toast('阅卷网站已自动接管，WorkBuddy 评分会话已就绪，开始批改');
       await startGrading();
     } else {
-      toast('阅卷网站已自动接管，进入第 2 步');
+      // 登录只到任务列表待命，工作台不自动进阅卷页、不自动过卷。
+      try { switchView('dashboard'); } catch (e) {}
+      try { await refreshSession(); } catch (e) {}
+      updateStartButton();
+      toast('阅卷网站已登录并到达任务列表，工作台待命；点主按钮才开始过卷或批改');
     }
     return;
   }
@@ -14952,29 +14956,11 @@ async function init() {
       await window.api.apiRunClear();   // 旧 flag 配了新会话，清掉避免下次误恢复
     }
   } catch (e) {}
-  // F308（老师重启后「收集过卷卡住不动」）：收集期(collect)进度在会话里保住了(offlinePhase=collect)，
-  // 但重启后 running=false、没有WB信号(onWbStartRequested)可触发——收集期本来就不需WB，
-  // 所以永远没人重启过卷循环。这里在启动时恢复：会话在 collect 期 + 未到留尾点 + 非归档 → 自动续过卷。
-  // 判据复用 nextAction 的 reached：siteDone或passed >= total-keepTail 就不续（收集已完成等派8路）。
+  // 重启不自动打开阅卷页，也不自动续过卷：先让老师选择继续/新建并确认待办，
+  // 日志只记录状态，实际收集循环必须由工作台主按钮启动。
   try {
-    if (currentSession && currentView && collectFirstOn() && !currentView.archived && currentView.phase !== 'done' && !running) {
-      // F309：cap/siteDone 都扣外部卷基线，与收集期其它判据一致
-      const extBase = Math.max(0, Number((cfg && cfg.siteExternalRead) || 0));
-      const cap = Math.max(0, (Number(currentView.total) || 0) - offlineKeepTail() - extBase);
-      const reached = cap > 0 && ((Math.max(0, (Number(currentView.siteDone) || 0) - extBase)) >= cap || (Number(currentView.passed) || 0) >= cap);
-      if (!reached) {
-        // F311（老师截图「重启又被接管了」：网站窗口弹出停在登录首页）——重启续过卷必须静默：
-        // siteHardSilent=false 时 openGradingSite/ensureSiteOpen 会把受控窗口露出来、看着像又被接管。
-        siteHardSilent = true;
-        siteAwaitTeacherStart = false;
-        siteRecovering = false;
-        try { await window.api.siteSetSilent(true); } catch (e) {}
-        if (cfg.siteUrl) { try { await window.api.openGradingSite(cfg.siteUrl); } catch (e) {} }
-        try { await window.api.siteHideWindow(); } catch (e) {}
-        switchView('dashboard');
-        toast('检测到未完成的收集任务，正在后台静默续过卷…', false, 5000);
-        runGradingLoop();
-      }
+    if (currentSession && currentView && collectFirstOn() && !currentView.archived && currentView.phase !== 'done') {
+      window.api.tailDiagWrite('startup-collect-wait-button', { total: currentView.total, passed: currentView.passed });
     }
   } catch (e) {}
   renderWorkspace();
