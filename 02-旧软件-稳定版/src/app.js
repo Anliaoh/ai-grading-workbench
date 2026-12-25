@@ -12687,19 +12687,19 @@ async function workspaceOpenSiteCore(mode = 'continue') {
     siteRecovering = false; siteAutoConnect = false; siteAwaitTeacherStart = false; siteAutoStart = false; siteHardSilent = false; siteAutoTakeoverDone = false;
     // 存坏了（比如被网站登录脚本写成 "false"）要明说是密码无效，别说成"没保存过"
     const bad = hasCred.error && /密码无效|密码为空|占位值|加密串/.test(hasCred.error);
-    if (newTask) {
-      try {
-        await siteEmbedShowInFlow({
-          reason: 'login',
-          title: bad ? '请重新登录阅卷网站' : '请登录阅卷网站',
-          subtitle: bad ? '本机保存的登录信息已不可用。请在这个页面重新输入账号和密码，并完成登录。' : '请在这个页面输入账号和密码完成登录；登录后软件会自动进入阅卷任务列表。',
-          badge: '等待登录'
-        });
-      } catch (e) {}
-      if (openAttempt !== wsOpenAttempt) return;
-    }
-    toast(bad ? (hasCred.error + '，请重新输入密码') : newTask ? '请在内嵌页面完成登录（也可点右下角「查看网站」）' : '未找到本机保存的账号密码，请先保存凭据后再连接', true);
-    if ($('wsLoginHint')) $('wsLoginHint').textContent = bad ? '本机保存的密码无效，请重新输入密码' : newTask ? '请在上方内嵌页面输入账号和密码；收起页面不影响登录，可随时再查看' : '未找到本机账号，请先保存凭据后重试';
+    // 不只是新建：继续任务时如果安装版拿不到本机凭据，也必须把登录页交给老师，
+    // 不能只在后台空等。上进还要求人工安全验证，弹出内嵌页后由老师完成登录即可。
+    try {
+      await siteEmbedShowInFlow({
+        reason: 'login',
+        title: bad ? '请重新登录阅卷网站' : '请登录阅卷网站',
+        subtitle: bad ? '本机保存的登录信息已不可用。请在这个页面重新输入账号和密码，并完成登录。' : newTask ? '请在这个页面输入账号和密码完成登录；登录后软件会自动进入阅卷任务列表。' : '未找到可自动使用的本机凭据。请在这个页面登录；登录后软件会自动读取并继续当前任务。',
+        badge: '等待登录'
+      });
+    } catch (e) {}
+    if (openAttempt !== wsOpenAttempt) return;
+    toast(bad ? (hasCred.error + '，请重新输入密码') : newTask ? '请在内嵌页面完成登录（也可点右下角「查看网站」）' : '未找到可自动使用的本机凭据，请在内嵌页面登录后继续', true);
+    if ($('wsLoginHint')) $('wsLoginHint').textContent = bad ? '本机保存的密码无效，请重新输入密码' : newTask ? '请在上方内嵌页面输入账号和密码；收起页面不影响登录，可随时再查看' : '自动登录未完成，请在内嵌页面手动登录一次';
     if (!newTask) wsSetCredHint('未找到可用的本机凭据，请在第 1 步保存账号和密码后重试');
     watchSiteLogin();
     return;
