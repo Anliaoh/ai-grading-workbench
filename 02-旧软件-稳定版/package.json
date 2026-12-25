@@ -2,7 +2,8 @@
   "name": "ai-grading-workbench",
   "productName": "AI阅卷工作台",
   "version": "1.9.514",
-  "description": "AI 在线阅卷工作台：按教师评分标准批量批改并回写成绩。当前正式版仅适配智学网（www.zhixue.com）教师阅卷流程，其他网站尚未适配验证。",
+  "description": "AI 在线阅卷工作台：按教师评分标准批量批改并回写成绩。适配智学网（www.zhixue.com）教师阅卷流程，并提供上进教育云平台（www.sipd.cn）阅卷流程适配。",
+  "author": "AI阅卷工作台",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
