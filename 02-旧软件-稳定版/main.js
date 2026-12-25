@@ -10504,6 +10504,9 @@ function emergencyView(s, error) {
 function buildView(s) {
   if (!s) return null;
   try {
+    // 回评/收尾阶段没有批改主循环，老师一打开或刷新工作台也要消费已落盘的红框重画；
+    // 否则子代理结果早到了，界面却永远停在“红框作废/待重画”。
+    try { if (drainPendingAnnotations(s) > 0) saveSession(s); } catch (e) {}
     publishOfflineScorePreview(s);
     const view = buildViewCore(s);
     stampViewSnapshot(view, s.id);
