@@ -132,7 +132,7 @@ function pendingAudit() {
 // 那个新会话的总控会写 wbproxy/hello.json。子代理只刷 pK/heartbeat.json，不能拿通道心跳
 // 冒充会话心跳，否则旧会话死了还会自动过卷。
 async function gradeAgentStatus(mode) {
-  const m = mode || (cfg && cfg.aiMode) || 'own';
+  const m = mode || (cfg && cfg.aiMode) || 'wbproxy';
   if (m !== 'wbproxy') return { ready: true, skipped: true };
   try {
     const r = window.api && window.api.gradeAgentState ? await window.api.gradeAgentState() : null;
@@ -551,7 +551,7 @@ function fillConfigForm() {
   $('profTeacher').value = cfg.teacher || '';
   $('siteUrl').value = cfg.siteUrl || '';
   $('totalPapers').value = cfg.totalPapers || 0;
-  $('aiMode').value = cfg.aiMode || 'own';
+  $('aiMode').value = cfg.aiMode || 'wbproxy';
   $('aiEndpoint').value = cfg.endpoint || '';
   $('aiKey').value = cfg.apiKey || '';
   $('aiModel').value = cfg.model || '';
@@ -3070,6 +3070,7 @@ let reviewSeq = 0;
 // recover/sync 是独占租约令牌，pause 是可叠放的共享令牌，TailLease.review 等是只读派生。
 let reviewAllMode = false;
 let reviewOnlyMode = false;   // 只判 AI 判不了的那几份（不进闸门）
+let reviewAuditMode = false;  // 抽检池按卷号核对（与难卷共用 onlyNos，但标题和收尾不同）
 let reviewBlockerMode = false; // 主按钮「处理待办」：难卷 + 新意见合在一起逐份处理
 let reviewPickMode = false;   // 从「同类卷」某组里抽着看（不进闸门，判完回同类卷接着挑）
 let reviewReadOnly = false;   // 归档后的核对页：只看原卷/分数/意见，不显示任何提交操作
@@ -3338,6 +3339,7 @@ function openTailReviewInPlace(no) {
   reviewReadOnly = !!(currentView && currentView.archived);
   reviewAllMode = false;
   reviewOnlyMode = false;
+  reviewAuditMode = false;
   reviewBlockerMode = false;
   reviewPickMode = false;
   reviewPointTag = null;
@@ -3847,6 +3849,9 @@ function openReview(startNo, all = false, onlyNos = null, pick = false, pointTag
     reviewItems = ((currentView && currentView.gate && currentView.gate.items) || []).slice();
   }
   if (!reviewItems.length) { toast(all ? '本次任务还没有批改记录' : (reviewOnlyMode ? '没有待判的卷了' : '本轮没有待核对答卷'), true); return; }
+  const auditPoolNos = ((currentView && currentView.auditPool) || []).map(String);
+  reviewAuditMode = !!(reviewOnlyMode && auditPoolNos.length && reviewItems.length === auditPoolNos.length
+    && reviewItems.every(it => auditPoolNos.includes(String(it.no))));
   const at = startNo ? reviewItems.findIndex(i => i.no === startNo) : 0;
   reviewIndex = at >= 0 ? at : 0;
   if ($('reviewTitle')) {
@@ -3856,8 +3861,9 @@ function openReview(startNo, all = false, onlyNos = null, pick = false, pointTag
     $('reviewTitle').textContent = reviewReadOnly ? '归档答卷（只读）'
       : (reviewPickMode ? '抽一份看（同类卷里挑的）'
         : (reviewBlockerMode ? '处理待办（难卷 + 新意见）'
-          : (reviewOnlyMode ? '判 AI 判不了的'
-            : (all ? '辅助批阅（全部记录）' : (isAuditPool ? '核对抽检卷' : '核对答卷')))));
+          : (reviewAuditMode ? '核对抽检卷'
+            : (reviewOnlyMode ? '判 AI 判不了的'
+              : (all ? '辅助批阅（全部记录）' : (isAuditPool ? '核对抽检卷' : '核对答卷'))))));
   }
   if ($('view-review')) $('view-review').classList.toggle('readonly', reviewReadOnly);
   switchView('review');
@@ -4209,7 +4215,7 @@ function renderReviewCaseList(activeNo) {
   if (!list) return;
   if (!reviewOnlyMode || !reviewItems.length) { list.hidden = true; return; }
   list.hidden = false;
-  if ($('reviewCaseListTitle')) $('reviewCaseListTitle').textContent = reviewBlockerMode ? '待处理清单' : '难卷清单';
+  if ($('reviewCaseListTitle')) $('reviewCaseListTitle').textContent = reviewBlockerMode ? '待处理清单' : (reviewAuditMode ? '抽检清单' : '难卷清单');
   if ($('reviewCaseListCount')) $('reviewCaseListCount').textContent = `共 ${reviewItems.length} 份`;
   const items = $('reviewCaseListItems');
   if (!items) return;
@@ -4504,7 +4510,7 @@ async function reviewDecide(act) {
   renderReviewItem();
 
   // 判 AI 判不了的那几份：判完最后一份就回去，把接下来的动作交回主按钮（它已经知道下一步是复核还是同步）
-  if (reviewOnlyMode) {
+  if (reviewOnlyMode && !reviewAuditMode) {
     toast(reviewBlockerMode ? '这批待办都处理完了，剩下的交给主按钮就行' : '这几份都判完了，剩下的交给主按钮就行');
     await refreshStats(true);
     closeReview();
@@ -5814,9 +5820,12 @@ function renderSession() {
   if (v.gate) {
     $('gateTitle').textContent = v.gate.title;
     const feedbackTip = v.feedbackPending ? ` 另有 ${v.feedbackPending} 份因新批改意见待复核，会自动复核。` : '';
+    const auditTotalShown = Math.max(0, Number(v.auditSampled || (v.gate.items || []).length) || 0);
+    const auditLeftShown = Number(v.pendingAudit || 0);
+    const auditDoneShown = Math.max(0, auditTotalShown - auditLeftShown);
     $('gateDesc').textContent = (v.gate.blocking === false)
       // 抽检池：攒着看，不拦批改
-      ? `抽到的 ${v.gate.items.length} 份攒在这儿，还剩 ${v.gate.unresolved.length} 份没看。批改一直在跑，不用先核这批；点「待核对」慢慢看，看一份销一份。看到 AI 判得不对的，直接改分并写下批改意见——同类卷会按这句话改。` + feedbackTip
+      ? `抽到的 ${auditTotalShown} 份攒在这儿，已核 ${auditDoneShown} 份，还剩 ${auditLeftShown} 份没看。批改一直在跑，不用先核这批；点「待核对」慢慢看，看一份销一份。看到 AI 判得不对的，直接改分并写下批改意见——同类卷会按这句话改。` + feedbackTip
       // 尾卷：不是抽检，是「一卷一阅」——AI 判好但没提交，老师放行一份软件才交一份
       : (v.gate.type === 'tail'
         ? `最后这段改成「一卷一阅」：这一份 AI 已经判好，但**还没交到网站**。点右上角主按钮「核对 1 份尾卷」进去看原卷，没问题就点「没问题」放行，判得不对就直接打教师分；放行之后软件才把这份的分写回网站、再判下一份。`
@@ -13665,7 +13674,7 @@ function bindAll() {
   function wsApiFillForm() {
     if ($('wsApiPort')) $('wsApiPort').value = Number((cfg && cfg.apiPort) || 8901);
     if ($('wsApiToken')) $('wsApiToken').value = String((cfg && cfg.apiToken) || '');
-    if ($('wsAiMode')) $('wsAiMode').value = (cfg && cfg.aiMode) || 'own';
+    if ($('wsAiMode')) $('wsAiMode').value = (cfg && cfg.aiMode) || 'wbproxy';
     // F135：DeepSeek 模式优先用预设（端点/模型），避免回填成残留的旧值
     const dsmode = ($('wsAiMode') && $('wsAiMode').value) === 'deepseek';
     if ($('wsAiEndpoint')) $('wsAiEndpoint').value = dsmode ? DEEPSEEK_ENDPOINT : String((cfg && cfg.endpoint) || '');
@@ -13918,7 +13927,7 @@ function bindAll() {
     // 这里清掉定时器并立即存一次，确保 worker 起来时 cfg 里是最新密钥。
     if (wsApiSaveTimer) { clearTimeout(wsApiSaveTimer); wsApiSaveTimer = null; }
     await wsApiAutoSave();
-    const mode = (cfg && cfg.aiMode) || 'own';
+    const mode = (cfg && cfg.aiMode) || 'wbproxy';
     if (mode === 'wbproxy') {
       if ($('wsApiStartHint')) $('wsApiStartHint').textContent = '当前是 WorkBuddy 代理模式，请先把「AI 模式」切到「自带密钥」或「DeepSeek」并保存，再用 API 开始。';
       toast('自带密钥/DeepSeek 模式才能不依赖 WorkBuddy 全自动批改，请先切换 AI 模式', true);
@@ -13934,7 +13943,7 @@ function bindAll() {
       if ($('wsAiKey')) cfg.apiKey = $('wsAiKey').value.trim();
       if ($('wsAiModel')) cfg.model = $('wsAiModel').value.trim();
     }
-    if ($('aiMode')) $('aiMode').value = String(cfg.aiMode || 'own');
+    if ($('aiMode')) $('aiMode').value = String(cfg.aiMode || 'wbproxy');
     if ($('aiEndpoint')) $('aiEndpoint').value = String(cfg.endpoint || '');
     if ($('aiKey')) $('aiKey').value = String(cfg.apiKey || '');
     if ($('aiModel')) $('aiModel').value = String(cfg.model || '');
@@ -14633,7 +14642,8 @@ function bindAll() {
   $('btnLoadRubric').onclick = loadRubric;
   $('btnSaveRubric').onclick = saveRubric;
   $('btnOpenSite').onclick = openSite;
-  $('btnWakeWb').onclick = wakeWb;
+  // 不是每种入口都渲染悬浮调用按钮；缺少它不能阻断后面的主按钮绑定。
+  if ($('btnWakeWb')) $('btnWakeWb').onclick = wakeWb;
   // 主按钮：一个按钮走完全流程（核对 / 判 / 复核 / 同步 / 继续批改），文案由 updateStartButton 决定
   $('btnStart').onclick = mainAction;
   if ($('btnSwitchQuestion')) $('btnSwitchQuestion').onclick = chooseQuestionToSwitch;

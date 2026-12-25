@@ -1964,8 +1964,8 @@ const STUCK_FILE = path.join(WBPROXY_DIR, 'stuck.json');
 const GRADE_RESUME_FILE = path.join(WBPROXY_DIR, 'grade-resume.flag');
 
 const DEFAULT_CONFIG = {
-  // 默认独立判分；老师也可在 AI 模式中明确选择 WorkBuddy。读取配置时不得擅自改掉老师的选择。
-  aiMode: 'own',
+  // 默认沿用原来的 WorkBuddy 代理；老师也可显式选独立 AI。读取配置时不得擅自改掉老师的选择。
+  aiMode: 'wbproxy',
   endpoint: '',
   apiKey: '',
   model: '',
@@ -10525,11 +10525,13 @@ function buildViewCore(s) {
   // 不催老师必须看（2026-11-29 老师：有入口就行、不一定必须去看），只把数字摆在那儿。
   const changedReview = s.records.filter(r => r.recheckState === 'changed').length;
   const changedPending = s.records.filter(r => r.recheckState === 'changed' && (r.siteSyncPending || r.recheckStale)).length;
-  // 抽检池里还没看的份数：只提示、不拦批改（口径 A）
-  const pendingAudit = (s.gate && s.gate.blocking === false)
-    ? s.gate.items.filter(no => !s.gate.resolved.includes(no)).length : 0;
   // F124：本任务实际抽检份数（auditSampled 标记），顶部"抽检"显示它而不是闸门 unresolved。
   const auditSampledCount = (s.records || []).filter(r => r && r.auditSampled).length;
+  // 抽检池里还没看的份数：只提示、不拦批改。必须与 auditPool 用同一判据：
+  // 老师点「核对 N 份」进入的列表、按钮数、提示文案都是同一批未核卷。
+  const auditPendingNos = s.archived ? [] : (s.records || []).filter(r => r && r.auditSampled
+    && !r.allReviewed && !r.reviewedAt && r.no).map(r => String(r.no));
+  const pendingAudit = auditPendingNos.length;
   // 老师没给过分的卷：全部进「按答案归类」那一栏（0 分卷也在内）
   const ungradedCount = s.records.filter(r => r && r.no && !isTeacherScored(r)).length;
   // 待办条上显示的是**组数**：老师要看的是「这 215 份里有几种答案」，不是有几份卷。
@@ -10538,8 +10540,10 @@ function buildViewCore(s) {
   // covered = 代理已分组的卷数（result.jsonl 里各组的 nos 去重），total = 待归类池卷数。
   // 只读几个小文件，不重算 mergedClassifySections（那是打开弹窗才做的）。
   // F107：老师活 pill 进度——核对=已核对/抽查总数，判=已定分难卷/总难卷。
-  const auditTotal = (s.gate && Array.isArray(s.gate.items)) ? s.gate.items.length : 0;
-  const auditResolved = (s.gate && Array.isArray(s.gate.resolved)) ? s.gate.resolved.length : 0;
+  // 进度按真实抽样标记算：总抽样 N、已核 = N - 未核。gate.resolved 可能未同步
+  // 较早通过逐份核对写下的 allReviewed/reviewedAt，不能拿它当老师实际已核数。
+  const auditTotal = s.archived ? 0 : auditSampledCount;
+  const auditResolved = s.archived ? 0 : Math.max(0, auditTotal - pendingAudit);
   const allHard = (s.records || []).filter(r => r && (r.hard || /^教师/.test(String(r.source || '')) || r.recheckState === 'teacher'));
   // 进度 = 已定夺 /（历史已定夺 ∪ 当前待定夺），避免有待办却还显示 5/5 已完成。
   const judgeTotal = allHard.length + pendingJudgementRecs.filter(r => !allHard.includes(r)).length;
@@ -10717,11 +10721,7 @@ function buildViewCore(s) {
     // 尾卷期 gate 被 tail 覆盖，35 份抽检卷从 gate.items 消失，列表/入口全丢了。
     // 从 records.auditSampled 重建「未核抽检池」卷号（已核=allReviewed 或 reviewedAt），供前端列表+入口用。
     // 不碰真 gate、不影响尾卷放行链路——改分走 reviewOnlyMode（只落本地+意见，不回评网站）。
-    auditPool: s.archived ? [] : (() => {
-      const pool = (s.records || []).filter(r => r && r.auditSampled
-        && !r.allReviewed && !r.reviewedAt && r.no);
-      return pool.map(r => String(r.no));
-    })(),
+    auditPool: s.archived ? [] : auditPendingNos,
     ungradedCount,
     classifyGroups: s.archived ? 0 : classifyGroups,
     classifyCovered: s.archived ? 0 : classifyCovered,
