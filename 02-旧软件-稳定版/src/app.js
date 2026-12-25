@@ -15533,7 +15533,14 @@ async function resumeRecheckIfPending() {
       // 半小时前还没判完的批次当废弃，不去接它；已经判完（结果文件齐全）的批次任何时候都要接，
       // 否则重启后结果会躺着不进记录/不收工。
       const age = Date.now() - Number(r.createdAt || 0);
-      if (!Number.isFinite(age) || age > 30 * 60 * 1000) return;
+      // 已经有人判出结果（或过程文件已有票）说明不是无人认领的废弃批次：
+      // 即使批次建好超过半小时，也必须继续收完。否则软件重启后会把正在跑的长批次
+      // 当成旧任务丢下——界面还有进度，但自动入账的 watchdog 不会启动。
+      const pr = typeof window.api.recheckBatchProgress === 'function'
+        ? await window.api.recheckBatchProgress().catch(() => null)
+        : null;
+      const hasWork = done > 0 || !!(pr && pr.ok && Number(pr.done) > 0);
+      if ((!Number.isFinite(age) || age > 30 * 60 * 1000) && !hasWork) return;
     }
     // 独立 AI 的二评批次没有 WorkBuddy 子代理来写结果，必须由软件自己接手请求模型。
     if (apiModeNow()) {

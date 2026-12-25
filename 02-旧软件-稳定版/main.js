@@ -19,6 +19,7 @@ const WritebackRetryPolicy = require('./src/writeback-retry-policy.js');
 const GradeScoreContract = require('./src/grade-score-contract.js');
 const GradingRecheckPointRepair = require('./src/recheck-point-repair.js');
 const GradingPointVote = require('./src/grading/point-vote.js');
+const RecheckResultReader = require('./src/grading/recheck-result-reader.js');
 const RecordsPackage = require('./src/records/package.js');
 const SiteAdapters = require('./src/site-adapters/index.js');
 const SiteOperationQueue = require('./src/site-operation-queue.js');
@@ -6678,6 +6679,18 @@ ipcMain.handle('recheck-batch-cancel', () => {
 });
 
 // 收结果：读各路 result.json 里已经判好的，界面只应用新增的
+// 二评子代理实际写出的 result.json 有 JSON、{items,createdAt}、JSONL 三种形态。
+// 按当前 batch.createdAt 校验并通过批内卷号限制，既支持增量落盘又可拒绝旧批残留。
+function readRecheckResultRows(file, batch) {
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size > 50 * 1024 * 1024) return { rows: [], matched: false, stale: false, partial: false };
+    return RecheckResultReader.readBatchResults(fs.readFileSync(file, 'utf8'), batch, { mtimeMs: st.mtimeMs });
+  } catch (e) {
+    return { rows: [], matched: false, stale: false, partial: false };
+  }
+}
+
 ipcMain.handle('recheck-batch-poll', () => {
   const man = readManifest('recheck');
   if (!man) return { ok: false, error: '没有进行中的复核批次' };
@@ -6695,17 +6708,15 @@ ipcMain.handle('recheck-batch-poll', () => {
     const f = laneFiles('recheck', L.lane);
     const batch = readJson(f.batch, null);
     if (!batch) continue;
-    const res = readJson(f.result, null);
-    if (!res) continue;
-    const same = res.createdAt != null && String(res.createdAt) === String(batch.createdAt);
-    if (!same) {
+    const parsedResult = readRecheckResultRows(f.result, batch);
+    if (!parsedResult.matched) {
       // 这一路的 result.json 是上一批留下的：这一路的结论一条都不应用，
       // 但别因为一路脏就把其它干净通道的新结果也丢掉。
-      if (res.createdAt != null) stale = true;
+      if (parsedResult.stale) stale = true;
       continue;
     }
     seen = true; matched = true;
-    const list = Array.isArray(res) ? res : (Array.isArray(res.items) ? res.items : []);
+    const list = parsedResult.rows;
     laneDone.push({ lane: Number(L.lane) || 0, done: list.length, total: Number(batch.total) || 0 });
     for (const x of list) {
       const b = (batch.items || []).find(y => String(y.no) === String((x && x.no) || ''));
@@ -6773,11 +6784,8 @@ ipcMain.handle('recheck-batch-progress', () => {
     const byNo = new Set(items.map(it => String(it && it.no || '')).filter(Boolean));
     const byImg = new Map(items.map(it => [String(it && it.image || ''), String(it && it.no || '')]));
     const doneNos = new Set();
-    const res = readJson(f.result, null);
-    if (res && res.createdAt != null && String(res.createdAt) === String(batch.createdAt)) {
-      const list = Array.isArray(res) ? res : (Array.isArray(res.items) ? res.items : []);
-      for (const x of list) { const no = String(x && x.no || ''); if (byNo.has(no)) doneNos.add(no); }
-    }
+    const parsedResult = readRecheckResultRows(f.result, batch);
+    for (const x of parsedResult.rows) { const no = String(x && x.no || ''); if (byNo.has(no)) doneNos.add(no); }
     // 兼容子代理的两种过程文件；任何一个坏了都只影响该路的进度，不影响其它路。
     try {
       const jf = path.join(f.dir, 'j.jsonl');
