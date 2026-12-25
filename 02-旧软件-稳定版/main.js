@@ -354,7 +354,7 @@ const ARCHIVE_BLOCKED_CHANNELS = new Set([
   'classify-recheck-poll', 'classify-recheck-done', 'binding-recheck-task', 'binding-recheck-submit',
   'session-reject-change', 'session-reject-undo', 'session-audit-level',
   'session-mark-submitted', 'session-approve', 'session-finish',
-  'recheck-batch-start', 'recheck-batch-poll', 'recheck-batch-cancel',
+  'recheck-batch-start', 'recheck-batch-poll', 'recheck-batch-progress', 'recheck-batch-cancel',
   'offline-dispatch', 'offline-poll', 'offline-self-result', 'offline-rescore-plan',
   'offline-reset', 'offline-finish-lanes', 'offline-pause-state', 'offline-clear-stops', 'grade-resume-mark'
 ]);
@@ -6752,6 +6752,63 @@ ipcMain.handle('recheck-batch-poll', () => {
     matched: true,
     items: out.filter(x => x.no)
   };
+});
+
+// 二评的实时进度是只读的。子代理每路先写自己的增量（j.jsonl / _prog.json），
+// 全部判完才整理成 result.json；这份 IPC 不参与入账、不碰成绩，只让界面能看到
+// 已经判了多少。旧版进程没有增量文件时返回 0，界面至少显示“二评已启动”。
+ipcMain.handle('recheck-batch-progress', () => {
+  const man = readManifest('recheck');
+  if (!man) return { ok: false, error: '没有进行中的复核批次' };
+  const cur = readJson(CURRENT_FILE, null);
+  if (recheckBatchIsForeign(man, cur)) return { ok: false, foreign: true };
+  const lanes = Array.isArray(man.lanes) ? man.lanes : [];
+  let doneAll = 0;
+  const out = [];
+  for (const L of lanes) {
+    const f = laneFiles('recheck', L.lane);
+    const batch = readJson(f.batch, null);
+    if (!batch) continue;
+    const items = Array.isArray(batch.items) ? batch.items : [];
+    const byNo = new Set(items.map(it => String(it && it.no || '')).filter(Boolean));
+    const byImg = new Map(items.map(it => [String(it && it.image || ''), String(it && it.no || '')]));
+    const doneNos = new Set();
+    const res = readJson(f.result, null);
+    if (res && res.createdAt != null && String(res.createdAt) === String(batch.createdAt)) {
+      const list = Array.isArray(res) ? res : (Array.isArray(res.items) ? res.items : []);
+      for (const x of list) { const no = String(x && x.no || ''); if (byNo.has(no)) doneNos.add(no); }
+    }
+    // 兼容子代理的两种过程文件；任何一个坏了都只影响该路的进度，不影响其它路。
+    try {
+      const jf = path.join(f.dir, 'j.jsonl');
+      if (fs.existsSync(jf) && fs.statSync(jf).size <= 20 * 1024 * 1024) {
+        for (const line of fs.readFileSync(jf, 'utf8').split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          try {
+            const x = JSON.parse(line);
+            const no = String(x && (x.no || byImg.get(path.basename(String(x.img || ''))) ) || '');
+            const okVote = Array.isArray(x && x.points) || Array.isArray(x && x.g);
+            if (byNo.has(no) && okVote) doneNos.add(no);
+          } catch (e) {}
+        }
+      }
+    } catch (e) {}
+    try {
+      const pf = readJson(path.join(f.dir, '_prog.json'), null);
+      if (pf && typeof pf === 'object' && !Array.isArray(pf)) {
+        for (const no of Object.keys(pf)) {
+          const x = pf[no];
+          if (byNo.has(no) && x && (Array.isArray(x.g) || Array.isArray(x.points))) doneNos.add(no);
+        }
+      }
+    } catch (e) {}
+    const total = Math.max(0, Math.min(Number(batch.total) || items.length || 0, items.length || Number(batch.total) || 0));
+    const done = Math.min(total, doneNos.size);
+    doneAll += done;
+    out.push({ lane: Number(L.lane) || 0, done, total });
+  }
+  const totalAll = out.reduce((n, L) => n + L.total, 0);
+  return { ok: true, createdAt: String(man.createdAt || ''), total: totalAll, done: Math.min(totalAll, doneAll), lanes: out };
 });
 
 // F139（2026-12-08，老师定「API 模式全部摆脱 WB」）：API 模式内置 AI 复核专用 IPC。
