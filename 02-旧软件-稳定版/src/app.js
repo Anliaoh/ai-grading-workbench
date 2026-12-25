@@ -10566,12 +10566,15 @@ async function offlineCollectOnlyStep(paper) {
   rememberCollectRecord(prepared.record); rec = prepared.record;
   const submit = await window.api.siteSubmitScore(0);
   if (!submit || !submit.ok) { toast('提交 0 分占位没有成功：' + ((submit && submit.error) || '网站没有响应') + '。原卷已保存，点继续会重新确认；不会自动提交下一份。', true, 15000); return 'break'; }
-  const proof = await waitCollectReadCount(rec, 30000);
+  // 提交后的“到账确认”和“等网站切到下一份”看的是同一次换卷过程，并行等待，
+  // 不再先等已阅量、再重新等换卷。两项都成功才进入下一份，避免重复提交或串卷。
+  const proofTask = waitCollectReadCount(rec, 30000);
+  const nextTask = waitNextPaper(rec.no);
+  const [proof, next] = await Promise.all([proofTask, nextTask]);
   if (!proof.ok) { toast('已点提交 0 分，但还没确认已阅数增加：' + (proof.error || '') + '。稍后点继续会再确认；不会自动提交下一份。', true, 18000); return 'break'; }
   if (!await confirmCollectedByCount(rec, proof.readCount)) return 'break';
   const after = (currentSession && currentSession.records) || [];
   if (after.length >= target) { await bindCollectedIdentitiesOnce(); return 'break'; }
-  const next = await waitNextPaper(rec.no);
   if (!next || !next.ok) { toast('已确认这份 0 分占位交上（已阅数已增加），但还没确认网站切到新原卷。稍后点继续，不会重复提交这份。', true, 18000); return 'break'; }
   return 'continue';
 }
