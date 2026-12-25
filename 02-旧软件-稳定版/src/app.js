@@ -5086,6 +5086,9 @@ function fmtRate(r) {
 function isMachineSpeedRecord(r) {
   if (!r || r.score == null || /教师/.test(String(r.source || ''))) return false;
   if (r.tailPred || r.tailConfirm || r.tailDirect) return false;
+  // 零分直通只是结清采集时已存在于网站的占位，不是一次新的真分写入；
+  // 仍计入已批改/均分，但不能进入写入速度与预计剩余时间。
+  if (r.offlineProof && r.offlineProof.kind === 'collect-zero') return false;
   return r.offlineState ? r.offlineState === 'rescored' : true;
 }
 // 速度按「机器真正完成」的卷算：

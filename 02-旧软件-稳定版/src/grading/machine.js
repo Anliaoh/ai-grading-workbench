@@ -40,7 +40,8 @@
     TEACHER_SITE_REVIEWED: 'teacher-site-reviewed',
     TEACHER_DIRECT: 'teacher-direct',
     TAIL_DIRECT: 'tail-direct',
-    SITE_IMPORT: 'site-import'
+    SITE_IMPORT: 'site-import',
+    ZERO_PLACEHOLDER: 'collect-zero'
   });
   const PROOF_KIND_LIST = Object.freeze(Object.keys(PROOF_KINDS).map(function (k) { return PROOF_KINDS[k]; }));
 
@@ -89,6 +90,15 @@
       if (PROOF_KIND_LIST.indexOf(p.kind) < 0) return 'invalid-proof-kind';
       if (!validAt(p.at) || Date.parse(p.at) !== Date.parse(rec.offlineRescoredAt)) return 'proof-time-mismatch';
       if (p.generation !== undefined && p.generation !== null && Number(p.generation) !== generation(rec)) return 'stale-proof-generation';
+      if (p.kind === PROOF_KINDS.ZERO_PLACEHOLDER) {
+        const c = rec.collectCount;
+        if (!c || !Number.isInteger(p.collectBaseline) || !Number.isInteger(p.collectReadCount)
+          || p.collectReadCount !== p.collectBaseline + 1) return 'invalid-zero-placeholder-receipt';
+        if (Number(c.baseline) !== p.collectBaseline || Number(c.readCount) !== p.collectReadCount
+          || !validAt(p.collectConfirmedAt) || Date.parse(c.confirmedAt || '') !== Date.parse(p.collectConfirmedAt)
+          || Date.parse(rec.submittedAt || '') !== Date.parse(p.collectConfirmedAt)) return 'zero-placeholder-receipt-mismatch';
+        if (!finiteScore(rec.score) || Number(rec.score) !== 0) return 'zero-placeholder-score-mismatch';
+      }
     }
     return null;
   }
@@ -280,6 +290,42 @@
         rec.score = finalScore;
         rec.offlineState = STATES.RESCORED;
         setProof(rec, kind, nowAt);
+        delete rec.writebackRetry;
+        delete rec.writebackManualReview;
+        delete rec.writebackPending;
+        changed = true;
+        return done();
+      }
+
+      case 'zero-placeholder': {
+        // 网站采集时已逐份回读确认的 0 分占位，在 AI 合法判零后直接结清。
+        // 这不是新写回，不产生流量、不重开回评、不冒充 writeback 证据。
+        if (from === STATES.RESCORED) {
+          if (rec.offlineProof && rec.offlineProof.kind === PROOF_KINDS.ZERO_PLACEHOLDER
+            && finiteScore(rec.score) && Number(rec.score) === 0) return done({ duplicate: true });
+          return ignored('already-rescored');
+        }
+        if (from !== STATES.GRADED) return ignored('zero-placeholder-without-graded-score');
+        if (!finiteScore(rec.offlineScore) || Number(rec.offlineScore) !== 0) return ignored('not-zero');
+        if (event.generation !== undefined && event.generation !== null && Number(event.generation) !== generation(rec)) return ignored('stale-generation');
+        if (rec.offlineProof || rec.offlineRescoredAt || rec.zeroPlaceholderFinalizedAt) return ignored('prior-finalization');
+        const receipt = event.receipt;
+        if (!receipt || !Number.isInteger(receipt.baseline) || receipt.baseline < 0 || receipt.readCount !== receipt.baseline + 1
+          || !validAt(receipt.confirmedAt)) return ignored('confirmed-receipt-required');
+        const c = rec.collectCount;
+        if (!c || Number(c.baseline) !== receipt.baseline || Number(c.readCount) !== receipt.readCount
+          || Date.parse(c.confirmedAt || '') !== Date.parse(receipt.confirmedAt)
+          || Date.parse(rec.submittedAt || '') !== Date.parse(receipt.confirmedAt)) return ignored('receipt-mismatch');
+        rec.score = 0;
+        rec.offlineState = STATES.RESCORED;
+        setProof(rec, PROOF_KINDS.ZERO_PLACEHOLDER, nowAt, {
+          collectBaseline: receipt.baseline,
+          collectReadCount: receipt.readCount,
+          collectConfirmedAt: receipt.confirmedAt
+        });
+        rec.zeroPlaceholderFinalizedAt = nowAt;
+        rec.offlineResolvedBy = '零分直通（网站原占位0分）';
+        rec.source = 'AI判零（网站零分占位）';
         delete rec.writebackRetry;
         delete rec.writebackManualReview;
         delete rec.writebackPending;
