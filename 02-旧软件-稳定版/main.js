@@ -9946,7 +9946,8 @@ function offlineAnnotationWorkComplete(r) {
   if (r.hard || r.wasHard || r.offlineDoubt) return true;
   const boxes = r.annotations || r.offlineAnnotations;
   if (Array.isArray(boxes) && boxes.length) return true;
-  return localFinalScoreOf(r) === 0 && Array.isArray(r.offlineAnnotations)
+  // 零分卷没有框时，序列化后会省略空的 offlineAnnotations；完成标记在来源与时间戳上。
+  return localFinalScoreOf(r) === 0
     && String(r.offlineAnnotationSource || '') === '标注子代理' && !!r.offlineAnnotationAt;
 }
 
@@ -12202,24 +12203,19 @@ function classifySections(recs) {
 // 本地分组只补子代理没覆盖到的卷，不覆盖/不重复 AI 分组。
 function mergedClassifySections(s, ungraded) {
   const ai = classifyAgentSections(s, ungraded) || [];
-  const local = classifySections(ungraded) || [];
-  // F105（2026-12-07 20:30，老师定显示逻辑）：本地粗分要显示；某个组被同类卷代理处理后
-  // 就换成代理结果；尽可能都展示。旧逻辑（12-03 22:43）在有代理结果时把本地粗分全砍掉，
-  // 导致 225 份只显示代理分的 3 组、221 份"没被分到组"看不见——老师明确要改回并存口径。
-  // 替换判定按卷号覆盖：本地组里过半卷号已被代理组覆盖 → 视为"这组已处理"，不再显示粗分组；
-  // 否则保留本地粗分组（标 source:'local'、provisional/advisory），和代理组并列展示。
+  // 代理看图分组是正式结果；本地粗分只给代理尚未覆盖的卷做临时兜底。
+  // 同一份卷一旦已有代理分组，就绝不再并列显示它的粗分卡，否则界面会像有两套结果。
   const byK = new Map();
   for (const sec of ai) byK.set(sec.k, { k: sec.k, name: sec.name, hint: sec.hint || '', groups: (sec.groups || []).slice() });
   const agentNos = new Set();
   for (const sec of ai) for (const g of (sec.groups || [])) for (const n of (g.nos || [])) agentNos.add(String(n));
+  const uncoveredForLocal = (ungraded || []).filter(r => r && !agentNos.has(String(r.no)));
+  const local = uncoveredForLocal.length ? (classifySections(uncoveredForLocal) || []) : [];
   for (const sec of local) {
     const target = byK.get(sec.k) || { k: sec.k, name: sec.name, hint: sec.hint || '', groups: [] };
     for (const g of (sec.groups || [])) {
-      // g.nos 是本地粗分组的卷号（classifySections 输出里已从 cells 转成 nos）；
-      // 已处理（过半被代理覆盖）就不重复显示，否则保留粗分组。
+      // classifySections 只收到代理未覆盖的卷，所以这里得到的全是待补位的临时粗分组。
       const nos = ((g && g.nos || []).map(n => String(n || '')).filter(Boolean));
-      const covered = nos.length ? nos.filter(n => agentNos.has(n)).length : 0;
-      if (nos.length && covered * 2 >= nos.length) continue;   // 这组代理已处理 → 只显示代理结果
       target.groups.push({ ...g, source: 'local', provisional: true, advisory: true });
     }
     byK.set(sec.k, target);

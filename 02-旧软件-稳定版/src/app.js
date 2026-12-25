@@ -5610,7 +5610,7 @@ function updateReviewAllProgress(v) {
     || (Array.isArray(r.offlineAnnotations) && r.offlineAnnotations.length)
     || (Array.isArray(r.annotations) && r.annotations.length)
     // 标注子代理已明确返回 0 分空结果：已处理，不再等一个不存在的框。
-    || (Number(r.offlineScore) === 0 && Array.isArray(r.offlineAnnotations)
+    || (Number(r.offlineScore) === 0
         && String(r.offlineAnnotationSource || '') === '标注子代理' && !!r.offlineAnnotationAt)))
     .filter(r => !(r && r.boxesNeedRedraw)).length;
   // 老师 2026-12-04 15:34：辅助批阅按钮的"判分 N/M"不能用 score!=null——
