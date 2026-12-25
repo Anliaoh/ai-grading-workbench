@@ -2793,9 +2793,12 @@ async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint, autoRes
         };
       }
     }
-    await siteEvalSafe(window.SiteControlReview.scripts.closeReview());
+    // 上进自动回写：已经回读到目标行的新分数，说明本次提交已确认，不需要每份都关掉回评表。
+    // 保持面板打开给同批下一份复用（每次仍重新查 DOM、按密号定位）；只有其他站/非自动流程才逐份收起。
+    const keepReviewOpen = !!(autoRescore && String((currentSiteAdapter() || {}).id || '') === 'sipd');
+    if (!keepReviewOpen) await siteEvalSafe(window.SiteControlReview.scripts.closeReview());
     await dismissSiteTips();
-    return { ok: true, reviewed: true, verifiedScore: verify.score };
+    return { ok: true, reviewed: true, verifiedScore: verify.score, reviewPanelKeptOpen: keepReviewOpen };
   } finally {
     if (silentOn) {
       try { await window.api.siteHideWindow(); } catch (e) {}
