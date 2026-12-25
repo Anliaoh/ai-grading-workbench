@@ -2646,22 +2646,27 @@ async function locateReviewRow(secret, time, rec, targetScore) {
 // 每份再调会在"关掉回评面板后的空白页"误判掉线、走8秒全流程重登重进，导致每份回评慢到不可用。
 // 回评提交后回读：只看网站回评表同一行的分值。点击提交只代表按钮被点过，不代表分数已经落库；
 // 这里必须等到目标分真的出现在这一行里，调用方才允许记“已提交”（真站判据见 recheck-submit-score.mjs）。
-async function waitReviewScoreAfterSubmit(rowId, wantScore, timeoutMs) {
+async function waitReviewScoreAfterSubmit(rowId, wantScore, timeoutMs, readAheadSecrets) {
   const id = String(rowId || '').trim();
   const wantN = Number(wantScore);
   if (!id || !Number.isFinite(wantN)) return { ok: false, found: false, error: '缺少回评行号或目标分' };
+  const nextSecrets = Array.isArray(readAheadSecrets) ? readAheadSecrets.map(x => String(x || '').trim()).filter(Boolean) : [];
   const deadline = Date.now() + Math.max(800, Number(timeoutMs) || 4000);
   let tries = 0;
   let last = null;
   while (Date.now() < deadline) {
     await sleep(tries === 0 ? 350 : 250);
     tries++;
-    const r = await siteEvalSafe(window.SiteControlReview.scripts.readRowScore(id));
+    // 回读当前行时顺手查下一份的目标行是否已经在同一个回评表 DOM 里：
+    // 只读、同一个页面线程的一次往返，不翻页不改表；下一份提交仍必须等当前行确认成功。
+    const r = nextSecrets.length
+      ? await siteEvalSafe(window.SiteControlReview.scripts.readRowAndNeighbors(id, nextSecrets))
+      : await siteEvalSafe(window.SiteControlReview.scripts.readRowScore(id));
     const v = r && r.value;
     if (v && v.found) {
       last = v;
       if (v.score != null && Math.abs(Number(v.score) - wantN) < 1e-6) {
-        return { ok: true, found: true, score: Number(v.score), raw: v.raw, tries };
+        return { ok: true, found: true, score: Number(v.score), raw: v.raw, tries, nextRows: (v && v.nextRows) || {} };
       }
     } else if (!last) {
       last = { ok: false, found: false };
@@ -2676,7 +2681,7 @@ async function waitReviewScoreAfterSubmit(rowId, wantScore, timeoutMs) {
     error: '回评后分值未确认'
   };
 }
-async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint, autoRescore = false) {
+async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint, autoRescore = false, readAheadSecrets = [], prelocated = null) {
   let silentOn = false;
   try {
     // 静默模式：整个回评链路都在后台受控窗口执行，老师桌面上不出现网站窗口
@@ -2712,7 +2717,15 @@ async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint, autoRes
     // ensureReviewPanel() 已经等到 #reviewTab 有行才返回，这里原来再等 700ms 是纯浪费；
     // 端到端 1分32秒/份里，固定 sleep 占了很大一块，改成短等待 + 后面的密号校验兜底。
     await sleep(250);
-    const located = await locateReviewRow(secret, time, rec, score);
+    let located = null;
+    // 上一份回读时顺手只读发现的本行定位可以复用，但必须等上一份已经确认到账后才执行到此处；
+    // 用密号核对 rowId 后重新取 DOM 激活；若失败/行已消失则回退到完整定位，绝不按位置猜。
+    const hintedId = String((prelocated && prelocated.rowId) || '');
+    if (hintedId && (!secret || hintedId === 'row_' + secret)) {
+      const hit = await siteEvalSafe(window.SiteControlReview.scripts.activateReviewRow(hintedId));
+      if (hit && hit.value && hit.value.ok) located = hit.value;
+    }
+    if (!located) located = await locateReviewRow(secret, time, rec, score);
     if (!located || !located.ok) {
       return { ok: false, error: (located && located.error) || '定位回评记录失败' };
     }
@@ -2752,7 +2765,7 @@ async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint, autoRes
     // 回评提交成功后必须回读网站回评表的同一行：submitScoreToSite 只负责点提交按钮并立即返回，
     // 不代表分数已经落到网站。只有这一行 cells[1] 真的变成目标分，才允许关闭回评并让调用方记“已提交”。
     const rowId = String(located.rowId || (secret ? 'row_' + secret : '')).trim();
-    const verify = await waitReviewScoreAfterSubmit(rowId, wantScore, 4000);
+    const verify = await waitReviewScoreAfterSubmit(rowId, wantScore, 4000, readAheadSecrets);
     if (!verify.ok) {
       // 少数情况下 DataTable 提交后会折叠/翻页，当前 DOM 直查失败；用已有的全表读取再按卷号找一次。
       if (!verify.found) {
@@ -2798,7 +2811,8 @@ async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint, autoRes
     const keepReviewOpen = !!(autoRescore && String((currentSiteAdapter() || {}).id || '') === 'sipd');
     if (!keepReviewOpen) await siteEvalSafe(window.SiteControlReview.scripts.closeReview());
     await dismissSiteTips();
-    return { ok: true, reviewed: true, verifiedScore: verify.score, reviewPanelKeptOpen: keepReviewOpen };
+    return { ok: true, reviewed: true, verifiedScore: verify.score, reviewPanelKeptOpen: keepReviewOpen,
+      nextRows: (verify && verify.nextRows) || {} };
   } finally {
     if (silentOn) {
       try { await window.api.siteHideWindow(); } catch (e) {}
@@ -9641,19 +9655,30 @@ async function offlineRescoreBatchImpl(limit) {
   const maxRescored = baseRescored + st.total;
   const opened = await ensureSiteOpen();
   if (!opened.ok) { st.stopped = opened.error || '阅卷窗口打不开'; return st; }
+  // 上进同一回评表：回读当前行时只读顺手定位下一份，已确认到账后再点开这行。
+  // 缓存只保存 rowId，每次仍用密号重取活 DOM；找不到就回退完整定位。
+  const readAheadHints = new Map();
   for (const it of items) {
     // 有些考试/学校不显示密号（如王鼎秋 Q17）。没有密号时，siteReviewRescore
     // 会改用提交时间、分数以及原卷指纹在批阅记录里定位，不能再在这里直接跳过。
     const rec = (currentSession.records || []).find(r => String(r.no) === String(it.no)) || it;
+    const nextItem = items[items.indexOf(it) + 1] || null;
+    const nextRec = nextItem ? ((currentSession.records || []).find(r => String(r.no) === String(nextItem.no)) || nextItem) : null;
+    const nextSecret = String((nextRec && (nextRec.paperSecret || nextRec.secret)) || '').trim();
+    const readAheadSecrets = nextRec && nextSecret ? [nextSecret] : [];
+    const prelocated = readAheadHints.get(it.no) || null;
     let r = null;
     try {
       // 单份回评最长 150 秒：正常一份是「开面板 1.2s + 认行 0.5s + 填分提交 1s」不到 5 秒；
       // 超过 150 秒一定是某一步的网页 promise 没回来（定位逐张比对也会在这里被截断），
       // 与其为了这一份把整轮挂死，不如记成失败、继续下一份。
-      const rr = await withTimeout(siteReviewRescore(it.no, it.score, rec, true, undefined, true), 150000, '回评' + String(it.no).slice(0, 8));
+      const rr = await withTimeout(siteReviewRescore(it.no, it.score, rec, true, undefined, true, readAheadSecrets, prelocated), 150000, '回评' + String(it.no).slice(0, 8));
       r = rr && rr.__timeout
         ? { ok: false, code: 'review-call-timeout', localUncertain: true, error: '回评调用等待超时，主进程操作是否已提交尚不确定；已锁定写回，不能自动重试' }
         : rr;
+      if (rr && rr.ok && rr.reviewPanelKeptOpen && nextItem && nextSecret && rr.nextRows && rr.nextRows[nextSecret]) {
+        readAheadHints.set(nextItem.no, rr.nextRows[nextSecret]);
+      }
     } catch (e) { r = { ok: false, code: 'review-call-exception', localUncertain: true, error: '回评调用异常，主进程操作是否已提交尚不确定；已锁定写回：' + String((e && e.message) || e) }; }
     if (r && !r.ok && (r.quarantined || r.localUncertain)) {
       // 主进程已落库的情况不再重复写。渲染层超时/异常可能只是不再等待主进程，

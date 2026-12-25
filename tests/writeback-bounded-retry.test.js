@@ -132,7 +132,7 @@ test('队列只收未交老师的到期项，界面先处理人工清单，重�
   const manualBranch = app.indexOf("if (r && !r.ok && r.manualReview)");
   const identityBranch = app.indexOf("if (r && !r.ok && /^(identity-|site-review-identity-|review-inventory)/");
   assert.ok(manualBranch > 0 && identityBranch > manualBranch, '自动路径的身份失败已落具体答卷，必须先走老师核对分支');
-  assert.match(app, /siteReviewRescore\(it\.no,\s*it\.score,\s*rec,\s*true,\s*undefined,\s*true\)/);
+  assert.match(app, /siteReviewRescore\(it\.no,\s*it\.score,\s*rec,\s*true,\s*undefined,\s*true(?:,\s*readAheadSecrets,\s*prelocated)?\)/);
   assert.match(app, /已自动尝试[\s\S]{0,400}请核对后在工作台点/);
   assert.match(app, /data-act="manual-requeue"/);
   assert.match(app, /sessionWritebackManualRequeue\(\{ no \}\)/);

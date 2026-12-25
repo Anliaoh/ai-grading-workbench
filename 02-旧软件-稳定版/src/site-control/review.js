@@ -106,6 +106,46 @@
       return scoreOfRow(tr);
     }
 
+    // 一次只读往返：回读当前行分数，顺手记下下一份目标行是否已在 DOM。
+    // 只查已经展开的行，绝不在这里翻页/重绘；下一份实际点选仍要等当前行确认到账后。
+    if (op === 'readRowAndNeighbors') {
+      const a = arg || {};
+      const id = String(a.rowId || '');
+      let tr = document.getElementById(id);
+      if (!tr) {
+        expandAll();
+        tr = document.getElementById(id);
+      }
+      const current = tr ? scoreOfRow(tr) : { ok: false, found: false };
+      const nextRows = {};
+      for (const raw of (Array.isArray(a.nextSecrets) ? a.nextSecrets : [])) {
+        const secret = String(raw || '').trim();
+        if (!secret) continue;
+        const rowId = 'row_' + secret;
+        const nr = document.getElementById(rowId);
+        if (!nr || !nr.cells || nr.cells.length < 2) continue;
+        nextRows[secret] = { ok: true, rowId,
+          cells: Array.from(nr.cells).map(c => (c.innerText || c.textContent || '').trim()) };
+      }
+      return Object.assign({ nextRows }, current);
+    }
+
+    // 当前行已确认到账后，直接重新取 DOM 并点开只读缓存定位到的下一行。
+    // 找不到就返回失败，由调用方回退完整定位；绝不按位置猜行。
+    if (op === 'activateReviewRow') {
+      const id = String(arg || '');
+      const tr = /^row_.+/.test(id) ? document.getElementById(id) : null;
+      if (!tr || !tr.cells || tr.cells.length < 2) return { ok: false, error: '预定位行已不在当前回评表' };
+      try { tr.scrollIntoView({ block: 'center' }); } catch (e) {}
+      try {
+        for (const t of ['mousedown', 'mouseup', 'click']) {
+          tr.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window }));
+        }
+      } catch (e) {}
+      return { ok: true, by: 'read-ahead', rowId: tr.id,
+        cells: Array.from(tr.cells).map(c => (c.innerText || c.textContent || '').trim()) };
+    }
+
     // 在回评表点开某一行（第二批评审表单补抓图片时用）
     if (op === 'clickRow') {
       const secret = String(arg || '');
@@ -155,6 +195,11 @@
       prepareReviewTable: () => callPage('prepareReviewTable'),
       readAllRows: () => callPage('readAllRows'),
       readRowScore: (rowId) => callPage('readRowScore', String(rowId == null ? '' : rowId)),
+      readRowAndNeighbors: (rowId, nextSecrets) => callPage('readRowAndNeighbors', {
+        rowId: String(rowId == null ? '' : rowId),
+        nextSecrets: Array.isArray(nextSecrets) ? nextSecrets.map(x => String(x || '')) : []
+      }),
+      activateReviewRow: (rowId) => callPage('activateReviewRow', String(rowId == null ? '' : rowId)),
       clickRow: (secret) => callPage('clickRow', String(secret == null ? '' : secret)),
       fillScore: (score) => callPage('fillScore', String(score == null ? '' : score)),
       closeReview: () => callPage('closeReview')
