@@ -95,7 +95,8 @@ let collectNoSpeedSince = 0;
 const COLLECT_STALL_MS = 2 * 60 * 1000;
 // F132 API 判分模块（v408 集成，老师 2026-12-07 23:40 定「两个独立按钮」）：
 // apiAutoMode 只用来启用内置判分 worker 和暂停/结束按钮，不短路任何引擎/闸门判断。
-// 评分与复核统一走软件内置的独立 AI；旧 WorkBuddy 入口不再启用。
+// 第一评选哪个引擎，复核就沿用它：独立引擎走内置 worker；wbproxy 才走 WorkBuddy。
+// workbuddy 模式复用已配置的模型参数，因此仍由内置 worker 调用，不等同于外部子代理。
 let apiAutoMode = false;
 let apiAutoPaused = false;
 let apiAutoStop = false;
@@ -104,7 +105,7 @@ let apiAutoStop = false;
 const DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/chat/completions';
 const DEEPSEEK_MODEL = 'deepseek-flash';
 const isKeyedMode = (m) => m === 'own' || m === 'deepseek';   // 两种都要填密钥的模式
-const apiModeNow = () => !!(cfg && cfg.aiMode && cfg.aiMode !== 'wbproxy' && cfg.aiMode !== 'workbuddy');
+const apiModeNow = () => !!(cfg && cfg.aiMode && cfg.aiMode !== 'wbproxy');
 // 同步回评进行中：同一批不能在走的时候被再点一次，否则同一份会被反复改到网站
 let syncing = false;
 let toastTimer = null;
@@ -14632,7 +14633,7 @@ function bindAll() {
   $('btnLoadRubric').onclick = loadRubric;
   $('btnSaveRubric').onclick = saveRubric;
   $('btnOpenSite').onclick = openSite;
-  if ($('btnWakeWb')) $('btnWakeWb').onclick = wakeWb;
+  $('btnWakeWb').onclick = wakeWb;
   // 主按钮：一个按钮走完全流程（核对 / 判 / 复核 / 同步 / 继续批改），文案由 updateStartButton 决定
   $('btnStart').onclick = mainAction;
   if ($('btnSwitchQuestion')) $('btnSwitchQuestion').onclick = chooseQuestionToSwitch;

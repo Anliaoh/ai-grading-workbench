@@ -52,11 +52,23 @@ test('旧版明确弃权且没有绑定字段的行，仅转入既有难卷流�
   assert.equal(enqueued.length, 0);
 });
 
+test('中间版本弃权行带正确 image 文件名但没有 imageSha256，也只准转难卷、不准计分', () => {
+  const { ctx, audit, enqueued } = harness();
+  const legacy = { no: '422-pending', __lane: 2, image: 'img-0674.jpg', decidable: false, score: null, doubt: '（4）第一空字迹潦草，交回老师定分' };
+  assert.equal(ctx.resultImageBindingError(legacy), '');
+  assert.equal(ctx.resultImageBindingError(legacy), '');
+  assert.equal(audit.length, 1);
+  assert.equal(audit[0].row.image, 'img-0674.jpg');
+  assert.equal(audit[0].row.hadDigest, false);
+  assert.equal(enqueued.length, 0);
+});
+
 test('放行旧弃权行不会放宽带分或缺图/错哈希的绑定校验', () => {
   const { ctx, enqueued } = harness();
   assert.equal(ctx.resultImageBindingError({ no: '422-pending', __lane: 2, decidable: false, score: 0 }), 'result-image-binding-mismatch');
   assert.equal(ctx.resultImageBindingError({ no: '422-pending', __lane: 2, decidable: false, score: null, image: 'other.jpg' }), 'result-image-binding-mismatch');
   assert.equal(ctx.resultImageBindingError({ no: '422-pending', __lane: 2, decidable: false, score: null, imageSha256: 'bad' }), 'result-image-binding-mismatch');
+  assert.equal(ctx.resultImageBindingError({ no: '422-pending', __lane: 2, decidable: false, score: null, image: 'img-0674.jpg', annotations: [{ point: '得分点2', score: 2 }] }), 'result-image-binding-mismatch');
   assert.equal(ctx.resultImageBindingError({ no: '422-pending', __lane: 2, score: 3 }), 'result-image-binding-mismatch');
   assert.ok(enqueued.length >= 1);
 });
