@@ -9,10 +9,11 @@ const main = fs.readFileSync(path.join(root, '02-旧软件-稳定版', 'main.js'
 const app = fs.readFileSync(path.join(root, '02-旧软件-稳定版', 'src', 'app.js'), 'utf8');
 const html = fs.readFileSync(path.join(root, '02-旧软件-稳定版', 'src', 'index.html'), 'utf8');
 
-test('新任务默认独立 AI，但读取老配置不覆盖老师已经选定的模式', () => {
-  assert.match(main, /const DEFAULT_CONFIG = \{\s*\/\/[^\n]*\n\s*aiMode: 'own'/);
+test('新任务默认 WorkBuddy 代理，但读取配置不覆盖老师已经选定的模式', () => {
+  assert.match(main, /const DEFAULT_CONFIG = \{\s*\/\/[^\n]*\n\s*aiMode: 'wbproxy'/);
   assert.doesNotMatch(main, /if \(cfg\.aiMode === 'wbproxy' \|\| cfg\.aiMode === 'workbuddy'\) cfg\.aiMode = 'own'/);
-  assert.match(app, /\(cfg && cfg\.aiMode\) \|\| 'own'/);
+  assert.match(app, /const mode = \(cfg && cfg\.aiMode\) \|\| 'wbproxy'/);
+  assert.doesNotMatch(app, /\(cfg && cfg\.aiMode\) \|\| 'own'/);
 });
 
 test('向导和设置都让老师显式选择外部代理或内置执行，默认不强迫任一选项', () => {
