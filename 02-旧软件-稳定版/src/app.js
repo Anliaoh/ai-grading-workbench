@@ -10456,6 +10456,12 @@ async function waitReceiptAndNextPaper(rec, timeoutMs) {
       const checked = window.CollectCount.classifyReadCount(baseline, Number(st.readCount));
       const id = String(st.currentPaperSecret || st.currentPaperId || '');
       const switched = !!(st.paperLoaded && st.hasPaper && id && oldId && id !== oldId);
+      // 原图下载走独立 HTTP，不操作网页控件；新卷一旦加载完成就提前下载，和后续确认并行。
+      if (switched && st.paperSrc && !(collectedImagePrefetch && collectedImagePrefetch.no === String(st.currentPaperId || id))) {
+        const prefetchNo = String(st.currentPaperId || id);
+        const promise = Promise.resolve().then(() => window.api.siteImage()).catch(e => ({ ok: false, error: (e && e.message) || String(e) }));
+        collectedImagePrefetch = { no: prefetchNo, src: String(st.paperSrc), promise };
+      }
       if (checked && checked.accepted && switched) {
         const key = Number(st.readCount) + '|' + id;
         if (candidate === key) return { ...checked, status: st, next: { ok: true, no: st.currentPaperId || id, secret: id, src: st.paperSrc || '' } };
@@ -10568,7 +10574,11 @@ async function offlineCollectOnlyStep(paper) {
     }
     let capturedBaseline = NaN;
     if (!sameNo) {
-      const img = await window.api.siteImage();
+      let img;
+      if (collectedImagePrefetch && collectedImagePrefetch.no === String(paper.no || '')) {
+        img = await collectedImagePrefetch.promise;
+        collectedImagePrefetch = null;
+      } else img = await window.api.siteImage();
       if (!img || !img.ok) throw new Error('取图失败：' + ((img && img.error) || '没有读到原卷'));
       const no = paper.no || `第${records.length + 1}份`;
       const saved = await window.api.sessionRecord({ no, score: 0, aiScore: null, image: img.dataURL, paperUrl: paper.url || '', paperTitle: paper.title || paper.pageTitle || '', paperSecret: paper.secret || '', reason: '智学网过卷收集：原卷已下载，等待老师正式批改', annotations: [], points: [], offlineWait: true, collectByCount: true });
@@ -13131,6 +13141,8 @@ async function siteStatusLite() {
 
 let siteTotalHint = 0; // 任务列表页读到的真实阅卷量，阅卷页可能只剩计划量
 let siteReadCountHint = -1; // 网站任务页「已阅量」；-1 表示尚未读到，0 是真实读到的零
+// 上进提交后，新卷一出现就开始直接下载原图；与已阅量/密号确认并行，下一轮保存时取用。
+let collectedImagePrefetch = null;
 let siteSubjectHint = ''; // 任务列表页读到的科目
 let siteTeacherHint = ''; // 任务列表页读到的老师姓名
 
