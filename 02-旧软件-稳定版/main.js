@@ -10,6 +10,7 @@ const SiteControlReview = require('./src/site-control/review.js');
 const RecheckState = require('./src/recheck/state.js');
 const GradingState = require('./src/grading/state.js');
 const GradingMachine = require('./src/grading/machine.js');
+const ZeroPlaceholder = require('./src/grading/zero-placeholder.js');
 const GradingProgress = require('./src/grading/progress-reconcile.js');
 const SiteReviewIdentity = require('./src/site-review-identity.js');
 const SiteManualReview = require('./src/site-manual-review.js');
@@ -6667,7 +6668,8 @@ function writtenTrueScoreRec(r) {
 }
 function scoreWriteMetrics(s) {
   const recs = (s && s.records) || [];
-  const times = recs.filter(writtenTrueScoreRec).map(r => Date.parse(r.offlineRescoredAt || ''))
+  // collect-zero 是把原本就在网站的零分占位结清，并非新的站点写入，不能当写入速度样本。
+  const times = recs.filter(r => writtenTrueScoreRec(r) && !(r.offlineProof && r.offlineProof.kind === ZeroPlaceholder.KIND)).map(r => Date.parse(r.offlineRescoredAt || ''))
     .filter(Number.isFinite).sort((a, b) => a - b);
   return {
     ok: true,
@@ -7469,6 +7471,9 @@ function applyOfflineResult(s, byNo, x, max) {
   // 子代理自报的判分耗时（看图→写结论）：速度口径里「判分 34 秒」现在能实测，不是引用旧数据
   const jm = Number(x && x.judgeMs);
   r.offlineJudgeMs = Number.isFinite(jm) && jm > 0 && jm < 30 * 60 * 1000 ? Math.round(jm) : undefined;
+  // 合法 AI 终分恰为 0：网站从采集起就保存着逐份回执证明的 0 分占位。
+  // 不重开回评、不伪造写回；直接结清为已录入。非零或没有完整回执仍走原回写链。
+  if (score === 0) ZeroPlaceholder.settle(r, s && s.config, at);
   return same ? 0 : 1;
 }
 
@@ -8726,11 +8731,17 @@ ipcMain.handle('offline-rescore-plan', () => {
     }
   }
   if (contractRejected.length) saveSession(s);
-  // 即使 AI 判 0 分，也不能因为“网站占位本来就是0”就直接记为已回写成功。
-  // 旧版这里把 graded 0 直接改成 rescored，完全没查网站：错位/漏交的那一行就永远
-  // 以 0 分结束，统计显示已批改而真实成绩没有落库。所有分数（含0）统一走严格回评，
-  // 由 reviewSelect/reviewConfirm 读回原件并重新打开记录表核验后才结算。
-  const settledZero = 0;
+  // 合法 AI 终分 0 且具备逐份采集回执：网站已确认保存的就是 0 分占位，
+  // 不重开回评，直接结清并计入已录入。无回执、非首次评分、教师/尾卷/异常
+  // 仍按原规则走严格回写，绝不只凭本地 score=0 冒充完成。
+  const zeroSettledNos = [];
+  for (const r of offlineRecs(s)) {
+    if (!ZeroPlaceholder.isEligible(r, cfg)) continue;
+    const done = ZeroPlaceholder.settle(r, cfg, new Date().toISOString());
+    if (done.ok && done.changed) zeroSettledNos.push(String(r.no || ''));
+  }
+  if (zeroSettledNos.length) saveSession(s);
+  const settledZero = zeroSettledNos.length;
   // 接力滚动：不用攒满一整批（老师默认是 30 份）才录入 —— 那等于前三十分钟网站上一片 0 分，
   // 而且最后还得连着录半小时。现在「够一路一轮」就先录进去，判分和录入两条线同时跑：
   // 子代理判完一批 → 软件顺手录一批 → 子代理接着判，池子里始终只积压个位数。

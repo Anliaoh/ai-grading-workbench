@@ -40,8 +40,20 @@
     if (r.offlineProof != null) {
       const p = r.offlineProof;
       if (typeof p !== 'object') return false;
-      if (['writeback', 'teacher-site-reviewed', 'teacher-direct', 'tail-direct', 'site-import'].indexOf(p.kind) < 0) return false;
+      if (['writeback', 'teacher-site-reviewed', 'teacher-direct', 'tail-direct', 'site-import', 'collect-zero'].indexOf(p.kind) < 0) return false;
       if (!Number.isFinite(Date.parse(p.at || '')) || Date.parse(p.at) !== Date.parse(r.offlineRescoredAt)) return false;
+      // 零分直通不是回写成功：它只结清已由逐份回执证明存在的网站零分占位。
+      // 必须留下同一份回执的基线/回读/确认时间，只有证明没有证据仍不算完成。
+      if (p.kind === 'collect-zero') {
+        const c = r.collectCount;
+        if (!c || !Number.isInteger(Number(p.collectBaseline)) || !Number.isInteger(Number(p.collectReadCount))) return false;
+        if (Number(p.collectReadCount) !== Number(p.collectBaseline) + 1) return false;
+        if (Number(c.baseline) !== Number(p.collectBaseline) || Number(c.readCount) !== Number(p.collectReadCount)) return false;
+        if (!Number.isFinite(Date.parse(p.collectConfirmedAt || ''))) return false;
+        if (Date.parse(p.collectConfirmedAt) !== Date.parse(c.confirmedAt || '') || Date.parse(c.confirmedAt) !== Date.parse(r.submittedAt || '')) return false;
+        if (r.offlineScore !== undefined && r.offlineScore !== null && Number(r.offlineScore) !== 0) return false;
+        if (!Number.isFinite(Number(r.score)) || Number(r.score) !== 0) return false;
+      }
       if (p.generation != null) {
         const cur = Number.isInteger(Number(r.offlineGeneration)) ? Number(r.offlineGeneration) : 0;
         if (Number(p.generation) !== cur) return false;
