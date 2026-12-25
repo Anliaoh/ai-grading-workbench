@@ -5335,6 +5335,49 @@ function onlineEtaInfo() {
   const sec = todo * (avg || 30);
   return { done: false, pending: todo, sec, basis: avg ? `单份评分 ${fmtEtaDur(avg)}` : '还没有实测速度，暂按每份 30 秒估' };
 }
+// 过卷 ETA 只按最近连续确认到账的样本估，不把暂停/重启造成的长空档当成网站速度。
+// 用中位数抵抗偶发网络抖动；样本不足就不报时间。倒计时只在真正的收集循环运行时给出。
+function collectEtaEstimate(cvNow, now = Date.now()) {
+  const cap = Math.max(0, Number(cvNow.collectTarget) || 0);
+  const passed = Math.max(0, Number(cvNow.passed) || 0);
+  const left = Math.max(0, cap - passed);
+  const times = ((currentSession && currentSession.records) || [])
+    .map(r => Date.parse(r && r.collectCount && r.collectCount.confirmedAt))
+    .filter(Number.isFinite).sort((a, b) => a - b);
+  const gaps = [];
+  for (let i = 1; i < times.length; i++) {
+    const ms = times[i] - times[i - 1];
+    // 连续过卷通常约 1 秒；>=15 秒是暂停、重启或异常等待，不作为速度样本。
+    if (ms >= 300 && ms <= 15000) gaps.push(ms);
+  }
+  const recent = gaps.slice(-15);
+  if (left <= 0 || recent.length < 3) return { left, confident: false, n: recent.length };
+  const sorted = recent.slice().sort((a, b) => a - b);
+  const medianMs = sorted[Math.floor(sorted.length / 2)];
+  const sec = left * medianMs / 1000;
+  const perMinute = 60 / (medianMs / 1000);
+  return { left, confident: true, n: recent.length, medianMs, sec, perMinute };
+}
+function collectionEtaCopy(cvNow) {
+  const cap = Math.max(0, Number(cvNow.collectTarget) || 0);
+  const passed = Math.max(0, Number(cvNow.passed) || 0);
+  const left = Math.max(0, cap - passed);
+  if (left <= 0) return { txt: '收集完成 · 待分8路判分', title: '原卷收集已完成' };
+  const eta = collectEtaEstimate(cvNow);
+  const base = `正在收集原卷 · 待收集 ${left} 份（只下载不判分，收集完成再分8路判分）`;
+  if (!eta.confident) {
+    return { txt: `${base} · 速度统计中`, title: '至少取得 4 份连续到账样本后才估算过卷完成时间' };
+  }
+  const now = new Date();
+  const at = new Date(now.getTime() + eta.sec * 1000);
+  const clock = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+  const speed = `最近每份约 ${(eta.medianMs / 1000).toFixed(2)} 秒，约 ${eta.perMinute.toFixed(1)} 份/分钟`;
+  const active = typeof running !== 'undefined' && running && !(typeof apiAutoPaused !== 'undefined' && apiAutoPaused);
+  const txt = active
+    ? `预计 ${clock} 完成过卷（约 ${fmtEtaDur(eta.sec)}，还剩 ${left} 份） · 只下载不判分`
+    : `点继续过卷后预计还需约 ${fmtEtaDur(eta.sec)}（还剩 ${left} 份，只下载不判分）`;
+  return { txt, title: `${speed}；按最近 ${eta.n} 个连续到账间隔的中位数估算，速度变化会更新` };
+}
 function renderEtaLegacy(status) {
   const chip = $('etaChip'), line = $('offlineEta');
   if (!chip && !line) return;
@@ -5343,12 +5386,9 @@ function renderEtaLegacy(status) {
   // 待收集=cap-passed(与"待收集"卡片同源)，不复用判分ETA(onlineEtaInfo的v.todo)。
   const cvNow = canonicalView(currentView || {});
   if (cvNow.collecting && currentView && !currentView.archived && currentView.phase !== 'done') {
-    const cap = Math.max(0, Number(cvNow.collectTarget) || 0);
-    const passed = Math.max(0, Number(cvNow.passed) || 0);
-    const left = Math.max(0, cap - passed);
-    const txt = left > 0 ? `正在收集原卷 · 待收集 ${left} 份（只下载不判分，收集完成再分8路判分）` : '收集完成 · 待分8路判分';
-    if (chip) { chip.textContent = txt; chip.hidden = false; }
-    if (line) { line.textContent = txt; line.hidden = false; }
+    const copy = collectionEtaCopy(cvNow);
+    if (chip) { chip.textContent = copy.txt; chip.title = copy.title; chip.hidden = false; }
+    if (line) { line.textContent = copy.txt; line.title = copy.title; line.hidden = false; }
     return;
   }
   const info = offlineOn() ? offlineEtaInfo(status) : onlineEtaInfo();
@@ -5446,12 +5486,9 @@ function renderEta(status) {
   if (!chip && !line) return;
   const cvNow = canonicalView(currentView || {});
   if (cvNow.collecting && currentView && !currentView.archived && currentView.phase !== 'done') {
-    const cap = Math.max(0, Number(cvNow.collectTarget) || 0);
-    const passed = Math.max(0, Number(cvNow.passed) || 0);
-    const left = Math.max(0, cap - passed);
-    const txt = left > 0 ? `正在收集原卷 · 待收集 ${left} 份（只下载不判分，收集完成再分8路判分）` : '收集完成 · 待分8路判分';
-    if (chip) { chip.textContent = txt; chip.hidden = false; }
-    if (line) { line.textContent = txt; line.hidden = false; }
+    const copy = collectionEtaCopy(cvNow);
+    if (chip) { chip.textContent = copy.txt; chip.title = copy.title; chip.hidden = false; }
+    if (line) { line.textContent = copy.txt; line.title = copy.title; line.hidden = false; }
     return;
   }
   const info = offlineWriteEtaInfo(status);
