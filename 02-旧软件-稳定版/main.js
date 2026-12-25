@@ -1964,7 +1964,7 @@ const STUCK_FILE = path.join(WBPROXY_DIR, 'stuck.json');
 const GRADE_RESUME_FILE = path.join(WBPROXY_DIR, 'grade-resume.flag');
 
 const DEFAULT_CONFIG = {
-  // 默认使用软件自己的 OpenAI 兼容接口；WorkBuddy 仅是旧版可选接入，不再自动启动/排布。
+  // 默认独立判分；老师也可在 AI 模式中明确选择 WorkBuddy。读取配置时不得擅自改掉老师的选择。
   aiMode: 'own',
   endpoint: '',
   apiKey: '',
@@ -2284,9 +2284,6 @@ function readFormalProgress() {
 
 function normalizeConfig(raw) {
   const cfg = { ...DEFAULT_CONFIG, ...(raw || {}) };
-  // 旧版把 WorkBuddy 代理写成默认值。新版本不再强制外部 WorkBuddy：
-  // 老配置自动迁到独立引擎（保留原有 endpoint/apiKey/model，由老师补自己的密钥）。
-  if (cfg.aiMode === 'wbproxy' || cfg.aiMode === 'workbuddy') cfg.aiMode = 'own';
   // offline 是嵌套对象：老配置里没有或被写残（只有 enabled）时补齐，别让 lanes/batchSize 变 undefined
   cfg.offline = { ...DEFAULT_CONFIG.offline, ...((raw && raw.offline) || {}) };
   return cfg;
@@ -2782,10 +2779,7 @@ function wakeDiag(step, detail) {
 }
 async function wakeWorkbuddy() {
   wakeDiag('enter', {});
-  // 旧版兼容入口已停用：不打开/唤醒 WorkBuddy、不复制指令、不修改任何窗口位置。
-  // 判分和复核统一走设置页配置的独立 AI；保留 IPC 名称只是避免旧前端调用时报异常。
-  return { ok: false, copied: false, launched: false, legacyDisabled: true, error: 'WorkBuddy 自动接入已停用；请配置独立 AI 的接口、密钥和模型' };
-  /* legacy WorkBuddy implementation intentionally unreachable
+  // 仅当老师明确选择 WorkBuddy 模式时，前端才会调用这里。独立 AI 模式不依赖此入口。
   const cfg = readConfig();
   let text = '';
   try {
@@ -2858,7 +2852,6 @@ async function wakeWorkbuddy() {
   const layout = await arrangeWorkbuddyLayout();
   wakeDiag('layout', { layout });
   return { ok: true, copied: true, launched: true, path: exe, alreadyRunning, layout };
-  */
 }
 
 function ensureDesktopShortcut() {
@@ -3071,10 +3064,12 @@ function startSessionAliveDaemon() {
           const t = tsValue(hbK && hbK.at);
           if (Number.isFinite(t) && now - t <= 90 * 1000) aliveLanes++;
         }
+        // 收分核只依赖磁盘上的不可变结果和幂等游标，不依赖子代理此刻还活着。
+        // 子代理写完弃权/难卷结论后退出，软件仍须把它收进人工待办；否则会留下
+        // 永远显示“待AI判分”的卷，重启软件也无法自愈。收分与派新活彻底分开：
+        // 没有在线评分路时只收已有结论，绝不派新卷或伪装有代理在干活。
+        try { runOfflinePoll(); } catch (e) { console.error('[收分核]', e); }
         if (aliveLanes >= 1) {
-          // 收分核：先把判完的结果收进 records（幂等，和前端 offlineStep 重复调也安全）；
-          // 前端过卷线程停了（WB 重启/尾卷暂停）时，这是唯一的收分路径。
-          try { runOfflinePoll(); } catch (e) { console.error('[收分核]', e); }
           // 补卷核：收完立刻补满判池（函数内自有在途锁，daemon/IPC 双调用方都受保护）。
           try { runOfflineDispatch(); } catch (e) { console.error('[补卷核]', e); }
         }
@@ -6995,15 +6990,20 @@ function resultImageBindingError(x) {
   const expectedDigest = String(item.imageSha256 || '').toLowerCase()
     || offlineImageDigest(path.join(offlinePartDir(lane), String(item.image)));
   const gotDigest = String(x && (x.imageSha256 || x.inputDigest) || '').toLowerCase();
-  // 兼容升级前写下的旧版「弃权」行：旧子代理解析到判不了时只写
-  // {decidable:false, score:null, doubt}，没有 image/imageSha256。严格校验会把它们当成
-  // 绑定错配，既不入账也不能转难卷，界面便一直挂着「待AI判」。
-  // 仅放行完全没有身份字段、明确弃权且不带分的旧行；任何带分或带错图/错哈希的行仍严格拒绝。
-  if (!x.image && !gotDigest && x.decidable === false && x.score == null && (!x.kind || x.kind === 'score')) {
+  // 兼容升级前写下的旧版「弃权」行：旧子代理只写
+  // {decidable:false, score:null, doubt}，有的带 image 文件名、但都没有 imageSha256。
+  // 严格校验会把它们当成绑定错配，既不入账也不能转难卷，界面便一直挂着「待AI判」。
+  // 仅放行明确弃权、不带分/框，且文件名和已有哈希都与本路原始绑定一致的旧行。
+  // 这类行最多转入老师人工定分，绝不会写成学生分数；带分或错图/错哈希仍严格拒绝。
+  const rawImage = String(x && x.image || '');
+  const legacyIdentityOk = (!rawImage || rawImage === String(item.image))
+    && (!gotDigest || gotDigest === expectedDigest);
+  const noAnnotations = !Array.isArray(x && x.annotations) || x.annotations.length === 0;
+  if (x.decidable === false && x.score == null && (!x.kind || x.kind === 'score') && noAnnotations && legacyIdentityOk) {
     const key = lane + '|' + String(x && x.no) + '|legacy-abstention';
     if (!_offlineLegacyAbstentionAudited.has(key)) {
       _offlineLegacyAbstentionAudited.add(key);
-      try { appendJsonl(path.join(OFFLINE_ROOT, 'result-binding-legacy-abstention.jsonl'), { at: new Date().toISOString(), lane, no: String(x && x.no || ''), why: String(x.doubt || x.why || '').slice(0, 200) }); } catch (e) {}
+      try { appendJsonl(path.join(OFFLINE_ROOT, 'result-binding-legacy-abstention.jsonl'), { at: new Date().toISOString(), lane, no: String(x && x.no || ''), image: rawImage, hadDigest: !!gotDigest, why: String(x.doubt || x.why || '').slice(0, 200) }); } catch (e) {}
     }
     return '';
   }
