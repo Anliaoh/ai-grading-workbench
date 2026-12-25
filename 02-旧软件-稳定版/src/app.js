@@ -1522,6 +1522,8 @@ function applyLiveStats(st) {
     $('speedChip').title = gradingSpeedTitle();
   }
   updateStartButton();
+  // 轻量统计每秒也会按一评口径改进度条；二评时同步补回缓存中的二评进度，避免回跳。
+  if (typeof applySecondProgressCache === 'function') applySecondProgressCache(currentView);
 }
 async function syncLiveStats() {
   if (liveStatsBusy || fullStatsInFlight || !window.api.sessionStats || !currentView || currentView.archived || document.hidden) return;
@@ -5672,7 +5674,49 @@ function resetSecondProgressState() {
   window.__secondComplete = false;
   window.__secondDone = 0;
   window.__secondTotal = 0;
+  window.__secondLiveProgress = null;
   if (_secondProgressTimer) { try { clearInterval(_secondProgressTimer); } catch (e) {} _secondProgressTimer = null; }
+}
+// 把已经取到的二评进度同步画上去。renderSession 每几秒会先按一评口径重画一次；
+// 若不在这里同步补回，进度条就会在“一评100%”和“二评0%”之间来回跳。
+function applySecondProgressCache(v) {
+  const p = window.__secondLiveProgress;
+  if (!p || !p.active || !(v && v.secondRecheck && !v.archived && v.phase !== 'done')) return;
+  const done = Math.max(0, Number(p.done) || 0), total = Math.max(0, Number(p.total) || 0);
+  if ($('progressBar')) $('progressBar').style.width = (total > 0 ? Math.round(done / total * 100) : 0) + '%';
+  const laneText = (p.lanes || []).filter(L => L.total > 0).map(L => `第${L.lane}路 ${L.done}/${L.total}`).join(' · ');
+  if ($('progressTxt')) {
+    if (p.complete) {
+      const info = typeof secondPendingInfo === 'function' ? secondPendingInfo() : { n: 0 };
+      $('progressTxt').textContent = `二评完成 ${done}/${total} · ${typeof secondPendingLabel === 'function' ? secondPendingLabel() : ''}`;
+      $('progressTxt').title = `二评四路已判满 ${done}/${total}；待老师定 ${info.n || 0} 份`;
+    } else {
+      const firstDone = typeof canonicalView === 'function' ? (canonicalView(v).finalDone || 0) : 0;
+      $('progressTxt').textContent = `${done > 0 ? '二评中' : '二评已启动'} 已判 ${done}/${total} · 一评 ${Number(firstDone) || 0}/${Number(v.total) || 0}`;
+      $('progressTxt').title = `二评（复核）实时进度 ${done}/${total} 份${laneText ? '；' + laneText : ''}。四路子代理判完写最终结果后才入账。`;
+    }
+  }
+  if (!p.complete) {
+    const secondLine = `二评进行中 · 已判 ${done}/${total} · 判满后自动入账`;
+    for (const id of ['etaChip', 'offlineEta']) {
+      const el = $(id);
+      if (el && !el.hidden) { el.textContent = secondLine; el.title = '二评四路子代理实时判卷进度，最终结果写入后才会更新一评成绩'; }
+    }
+    if ($('apiRunHead') && /本轮批改已完成/.test($('apiRunHead').textContent || '')) $('apiRunHead').textContent = '二评复核运行中';
+  }
+  const b = $('btnStart');
+  if (b && (b.dataset.act === 'reconcile' || b.dataset.act === 'second-enter')) {
+    if (p.complete) {
+      b.textContent = typeof secondPendingLabel === 'function' ? secondPendingLabel() : '二评已判满';
+      b.title = '二评已判满，点此逐份定难卷/分歧卷';
+    } else {
+      b.textContent = `二评中 ${done}/${total}`;
+      b.title = `二评四路子代理判卷进度 ${done}/${total}${laneText ? '（' + laneText + '）' : ''}；点此可重发复核指令`;
+    }
+  }
+  if (!p.complete && $('dashSub') && /^【二评已就绪】/.test(String($('dashSub').textContent || ''))) {
+    $('dashSub').textContent = `【二评进行中】已判 ${done}/${total} 份${laneText ? '（' + laneText + '）' : ''}，实时进度每 5 秒刷新`;
+  }
 }
 async function paintSecondProgress() {
   const v = currentView;
@@ -5682,10 +5726,15 @@ async function paintSecondProgress() {
     return;
   }
   try {
-    const st = await window.api.recheckBatchPoll().catch(() => null);
+    const [st, pr] = await Promise.all([
+      window.api.recheckBatchPoll().catch(() => null),
+      window.api.recheckBatchProgress ? window.api.recheckBatchProgress().catch(() => null) : Promise.resolve(null)
+    ]);
     if (st && st.ok) {
       const items = Array.isArray(st.items) ? st.items : [];
-      const done = items.length;
+      const finalDone = items.length;
+      const progressDone = Number(pr && pr.ok && !pr.foreign ? pr.done : 0) || 0;
+      const done = Math.max(finalDone, progressDone);
       const total = Number(st.total) || 0;
       const batchAt = String(st.createdAt || '');
       seedRecheckApplied(items, batchAt);
@@ -5696,34 +5745,12 @@ async function paintSecondProgress() {
       // 老师亲手定分后，记录可能已结案（recheckState 清空/teacher、needsRecheck 清掉），
       // 但本页重载后内存里的 applied 缓存会归零；此时只要二评结果齐且已经没有待定卷，就算完成。
       const noSecondPending = typeof secondPendingInfo === 'function' && secondPendingInfo().n === 0;
-      window.__secondComplete = !!(total > 0 && done >= total && (applied >= total || noSecondPending));
+      // 完成只能按已落最终 result.json 并已应用的条数判定；过程文件只用于显示。
+      window.__secondComplete = !!(total > 0 && finalDone >= total && (applied >= total || noSecondPending));
       window.__secondDone = done; window.__secondTotal = total;
+      window.__secondLiveProgress = { active: true, done, total, complete: window.__secondComplete, lanes: (pr && pr.ok && Array.isArray(pr.lanes)) ? pr.lanes : [] };
       if (window.__secondComplete && _secondProgressTimer) { clearInterval(_secondProgressTimer); _secondProgressTimer = null; }
-      if ($('progressBar')) $('progressBar').style.width = (total > 0 ? Math.round(done / total * 100) : 0) + '%';
-      if ($('progressTxt')) {
-        if (window.__secondComplete) {
-          // 判满：恢复一评口径 + 提示还有几份要老师定（F280 用统一 helper 标出难卷+分歧构成）
-          const info = secondPendingInfo();
-          $('progressTxt').textContent = `二评完成 ${done}/${total} · ${secondPendingLabel()}`;
-          $('progressTxt').title = `二评四路已判满 ${done}/${total}；待老师定 ${info.n} 份（难卷${info.hardN}+分歧${info.disputeN}），点主按钮逐份定分`;
-        } else {
-          const firstDone = canonicalView(v).finalDone || 0;
-          $('progressTxt').textContent = `二评 已判 ${done}/${total} · 一评 ${Number(firstDone) || 0}/${Number(v.total) || 0}`;
-          $('progressTxt').title = `二评（复核）进度 ${done}/${total} 份，4路子代理并行判；一评已完成 ${Number(firstDone) || 0}/${Number(v.total) || 0}`;
-        }
-      }
-      // F277b/F278：主按钮文字——判满切成「判 N 份」（点开逐份定那17份）；未判满显示「二评中 X/Y」。
-      // 只改文字，**不改 dataset、不禁用**——老师仍可点它复制/重发复核指令（辅助不卡主线）。
-      const b = $('btnStart');
-      if (b && (b.dataset.act === 'reconcile' || b.dataset.act === 'second-enter')) {
-        if (window.__secondComplete) {
-          b.textContent = secondPendingLabel();   // F280 与同步文案完全一致，不再打架
-          b.title = '二评已判满，点此逐份定难卷/分歧卷';
-        } else if (done > 0) {
-          b.textContent = `二评中 ${done}/${total}`;
-          b.title = '二评子代理正在判，点此仍可重发复核指令';
-        }
-      }
+      applySecondProgressCache(v);
     }
   } catch (e) {}
   if (!_secondProgressTimer) {
@@ -5877,6 +5904,7 @@ function renderSession() {
   updateStartButton();
   syncMenuVisibility();
   reportLiveProgress();
+  applySecondProgressCache(v); // 先同步用上次进度盖住一评口径，避免每轮刷新回跳
   paintSecondProgress();   // F277：二评期间进度条切到二评口径
 }
 

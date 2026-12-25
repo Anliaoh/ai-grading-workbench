@@ -43,6 +43,7 @@ contextBridge.exposeInMainWorld('api', {
   // 复核走独立批次：软件写本地 batch.json，复核子代理读它判，软件读 result.json
   recheckBatchStart: (payload) => ipcRenderer.invoke('recheck-batch-start', payload),
   recheckBatchPoll: () => ipcRenderer.invoke('recheck-batch-poll'),
+  recheckBatchProgress: () => ipcRenderer.invoke('recheck-batch-progress'),
   recheckBatchCancel: () => ipcRenderer.invoke('recheck-batch-cancel'),
   // F139：API 模式内置 AI 复核（读批次给前端判、写结果走现有落库链）
   recheckAiBatch: () => ipcRenderer.invoke('recheck-ai-batch'),
