@@ -12706,7 +12706,9 @@ async function workspaceOpenSiteCore(mode = 'continue') {
   }
   // 智学网等带老师验证的站点：只帮老师填好账号密码并显示窗口，滑块/验证码由老师完成；
   // 后续由 watchSiteLogin 发现任务列表/答题卡页后继续，不再用旧站自动登录循环硬闯。
-  if (currentSiteAdapter()) {
+  const loginAdapter = currentSiteAdapter();
+  if (loginAdapter) {
+    const loginIsSipd = loginAdapter.id === 'sipd';
     (async () => {
       for (let i = 0; i < 15; i++) {
         await new Promise(r => setTimeout(r, 1000));
@@ -12718,8 +12720,8 @@ async function workspaceOpenSiteCore(mode = 'continue') {
             try {
               await siteEmbedShowInFlow({
                 reason: 'verify',
-                title: '请完成验证后点击「阅卷」',
-                subtitle: '账号和密码已自动填好。请在这个页面完成滑块或验证码验证，进入任务列表后点击「阅卷」。',
+                title: loginIsSipd ? '请完成安全验证并登录上进' : '请完成验证后点击「阅卷」',
+                subtitle: loginIsSipd ? '账号密码已自动填好并提交。上进要求完成滑块或点选验证，这一步只能由老师操作；进入任务列表后软件会继续接管。' : '账号和密码已自动填好。请在这个页面完成滑块或验证码验证，进入任务列表后点击「阅卷」。',
                 badge: '等待完成验证'
               });
             } catch (e) {}
