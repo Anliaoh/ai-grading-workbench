@@ -10440,6 +10440,35 @@ async function waitCollectReadCount(rec, timeoutMs) {
     await sleep(COLLECT_COUNT_RETRY_MS);
   }
 }
+// 上进提交 0 分后，网站会自动切到下一份。一次 status 同时带回已阅量、当前密号、
+// 图片是否 loaded；只有同一快照里“已阅数确实 +1”且“密号已换成另一份且新图就绪”才继续。
+// 两次一致再放行，避免把换页过渡中的半加载状态当成新卷。
+async function waitReceiptAndNextPaper(rec, timeoutMs) {
+  const baseline = Number(rec && rec.collectCount && rec.collectCount.baseline);
+  const oldId = String((rec && (rec.no || rec.paperSecret)) || '');
+  const deadline = Date.now() + Math.max(1000, Number(timeoutMs) || 30000);
+  let last = { ok: false, error: '还没读到换卷后的已阅数与新密号' };
+  let candidate = '';
+  while (true) {
+    let st;
+    try { st = await window.api.siteReadStatus(); } catch (e) { st = { ok: false, error: (e && e.message) || String(e) }; }
+    if (st && st.ok && st.ready === true) {
+      const checked = window.CollectCount.classifyReadCount(baseline, Number(st.readCount));
+      const id = String(st.currentPaperSecret || st.currentPaperId || '');
+      const switched = !!(st.paperLoaded && st.hasPaper && id && oldId && id !== oldId);
+      if (checked && checked.accepted && switched) {
+        const key = Number(st.readCount) + '|' + id;
+        if (candidate === key) return { ...checked, status: st, next: { ok: true, no: st.currentPaperId || id, secret: id, src: st.paperSrc || '' } };
+        candidate = key;
+      } else {
+        candidate = '';
+        last = { ok: false, error: switched ? ((checked && checked.error) || '已切到新卷但已阅量还没确认增加') : '还没确认新原卷已加载并换号' };
+      }
+    } else { candidate = ''; last = { ok: false, error: (st && st.error) || '阅卷页状态暂不可用' }; }
+    if (Date.now() >= deadline) return last;
+    await sleep(COLLECT_COUNT_RETRY_MS);
+  }
+}
 async function confirmCollectedByCount(rec, seen) {
   let confirmed;
   try { confirmed = await window.api.sessionCollectCount({ op: 'confirm', no: rec.no, readCount: seen }); }
@@ -10566,11 +10595,18 @@ async function offlineCollectOnlyStep(paper) {
   rememberCollectRecord(prepared.record); rec = prepared.record;
   const submit = await window.api.siteSubmitScore(0);
   if (!submit || !submit.ok) { toast('提交 0 分占位没有成功：' + ((submit && submit.error) || '网站没有响应') + '。原卷已保存，点继续会重新确认；不会自动提交下一份。', true, 15000); return 'break'; }
-  // 提交后的“到账确认”和“等网站切到下一份”看的是同一次换卷过程，并行等待，
-  // 不再先等已阅量、再重新等换卷。两项都成功才进入下一份，避免重复提交或串卷。
-  const proofTask = waitCollectReadCount(rec, 30000);
-  const nextTask = waitNextPaper(rec.no);
-  const [proof, next] = await Promise.all([proofTask, nextTask]);
+  // 上进的状态快照同时包含已阅量、当前密号和图片就绪；只读一次即可同时确认
+  // “上一份 0 分已入账”与“网站已切到下一份且原图加载完成”。其他站点保持原流程。
+  let isSipd = false;
+  try { isSipd = /(^|\.)sipd\.cn$/i.test(new URL(String((cfg && cfg.siteUrl) || '')).hostname); } catch (e) {}
+  let proof, next;
+  if (isSipd) {
+    proof = await waitReceiptAndNextPaper(rec, 30000);
+    next = proof && proof.next;
+  } else {
+    proof = await waitCollectReadCount(rec, 30000);
+    next = proof && proof.ok ? await waitNextPaper(rec.no) : null;
+  }
   if (!proof.ok) { toast('已点提交 0 分，但还没确认已阅数增加：' + (proof.error || '') + '。稍后点继续会再确认；不会自动提交下一份。', true, 18000); return 'break'; }
   if (!await confirmCollectedByCount(rec, proof.readCount)) return 'break';
   const after = (currentSession && currentSession.records) || [];
