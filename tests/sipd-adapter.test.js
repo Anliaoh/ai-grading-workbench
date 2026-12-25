@@ -120,6 +120,7 @@ test('Shangjin automatic rescore keeps one review panel across records and verif
   assert.match(fast, /confirmed\.confirmed === true/);
   assert.doesNotMatch(fast, /reviewClose|siteHideWindow/);
   assert.match(app, /const sipdOnePanel = !!\(currentSiteAdapter\(\) && currentSiteAdapter\(\)\.id === 'sipd'\)/);
+  assert.match(app, /if \(sipdBatch\) \{[\s\S]{0,220}await dismissSiteTips\(\);[\s\S]{0,220}siteSetSilent\(true\)/);
   assert.match(app, /if \(sipdBatch && sipdRescoreFastActive\)[\s\S]{0,220}reviewClose/);
   const op = sipd.pageOp.toString();
   assert.match(op, /if \(!found && jq && reviewTable\(\)\)/);
