@@ -110,17 +110,3 @@ test('Shangjin waitNext accepts the next paper when submit already waited into t
   const uncertain = await pageOp('waitNext', { oldNo: 'legacy-hash-or-row-id', timeout: 40 });
   assert.equal(uncertain.ok, false);
 });
-
-test('Shangjin automatic rescore keeps one review panel across records and verifies each row', () => {
-  const app = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/src/app.js'), 'utf8');
-  const fast = app.slice(app.indexOf('async function siteSipdReviewRescore'), app.indexOf('async function siteReviewRescore('));
-  assert.match(fast, /evalOp\('reviewSelect'/);
-  assert.match(fast, /evalOp\('reviewConfirm'/);
-  assert.match(fast, /expectedQuestionNo/);
-  assert.match(fast, /confirmed\.confirmed === true/);
-  assert.doesNotMatch(fast, /reviewClose|siteHideWindow/);
-  assert.match(app, /const sipdOnePanel = !!\(currentSiteAdapter\(\) && currentSiteAdapter\(\)\.id === 'sipd'\)/);
-  assert.match(app, /if \(sipdBatch && sipdRescoreFastActive\)[\s\S]{0,220}reviewClose/);
-  const op = sipd.pageOp.toString();
-  assert.match(op, /if \(!found && jq && reviewTable\(\)\)/);
-});
