@@ -95,3 +95,24 @@ test('判分理由统一由软件生成：中文得分点序号 + 学生答案�
   assert.equal(V.formatPointReason([{ got: 0, why: '' }]), '得分点一：未见有效作答内容，不得分。');
   assert.equal(V.formatPointReason([{ got: 1, why: '得1分' }]), '得分点一：已写出相应得分依据，得1分。');
 });
+
+test('三评使用已保存的二评向量：一评与二评不同但二评三评一致时不得丢二评票', () => {
+  const b = V.prepareBase(pts(0, 0, 0), rules);
+  const second = V.readBallot(report(pts(1, 1, 0), 2), b, rules);
+  const third = V.readBallot(report(pts(1, 1, 0), 2), b, rules);
+  assert.equal(second.ok, true);
+  assert.equal(third.ok, true);
+  // 历史三评入口把存储的 review.second（普通向量）传入 decide。
+  const plainSecond = { score: second.score, points: second.points, why: second.why };
+  const out = V.decide(b, plainSecond, third);
+  assert.equal(out.ok, true);
+  assert.equal(out.score, 2);
+  assert.deepEqual(out.points.map(p => p.got), [1, 1, 0]);
+});
+
+test('三评无效票仍不参与多数决，不能借兼容入口伪造第三票', () => {
+  const b = V.prepareBase(pts(1, 0), rules);
+  const second = V.readBallot(report(pts(0, 0), 0), b, rules);
+  assert.equal(V.decide(b, second, null).ok, false);
+  assert.equal(V.decide(b, second, { ok: false, points: pts(1, 0) }).ok, false);
+});
