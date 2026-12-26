@@ -74,6 +74,17 @@ test('renderer quarantines timeout and main quarantined result without ordinary 
   assert.ok(app.indexOf("function writebackQuarantineOf(v)") < app.indexOf("const held = writebackQuarantineOf(currentView)"));
 });
 
+test('a late timeout receipt cannot re-lock an already proven writeback', () => {
+  const start = main.indexOf("ipcMain.handle('session-offline-score'");
+  const end = main.indexOf("ipcMain.handle('session-hard-opinion'", start);
+  assert.ok(start > 0 && end > start);
+  const fn = main.slice(start, end);
+  assert.match(fn, /const alreadySettledWriteback = rec\.offlineState === OFFLINE_RESCORED\s+&& !!\(rec\.offlineProof && rec\.offlineProof\.kind === 'writeback'\)/);
+  assert.match(fn, /if \(p\.quarantine && !alreadySettledWriteback\) \{/);
+  assert.match(fn, /if \(p\.quarantine && !alreadySettledWriteback\) saveSession\(s\);/);
+  assert.match(fn, /delete rec\.writebackQuarantine;[\s\S]{0,260}delete rec\.writebackRetry;/);
+});
+
 test('stable readback remains identity-bound while waiting for the submitted score', () => {
   assert.match(adapter, /const holdMs = 2000;/);
   assert.match(adapter, /const identityHere = reviewPageHasIdentity\(wantIdentity\)/);
