@@ -1,8 +1,8 @@
 # 02 · 旧软件稳定版（当前发布主线）
 
-> 软件版本 **v1.9.514**。这是有完整界面与业务流程的 Electron 主程序：`main.js` + `preload.js` + `src/app.js` 负责编排，公共纯模块放 `src/` 下独立目录，网站差异只放 `src/site-adapters/`。
+> 软件版本 **v1.9.514**。这是有完整界面与业务流程的 Electron 主程序：`main.js` + `preload.js` + `src/app.js` 负责编排，可单测的公共规则放 `src/` 下独立模块，网站差异只放 `src/site-adapters/`。
 >
-> 2026-12-25 基线：`5973ab9`（工作分支 `fix/stage-sync-20261222`）。该日期之前的稳定范围与发布说明仍有效；此后修复是否已形成安装包、是否推到远端 main，见工作区交接文档 L4/L5，不在本 README 猜测。
+> **当前功能基线：`d71365d`（2026-12-26，工作分支 `fix/stage-sync-20261222`）。** 本说明描述当前主线结构；部署记录、验证证据、本轮保留成绩的口径与尚未验收项见 [当前交接（2026-12-26）](../docs/交接-20261226.md)。
 
 ## 运行
 
@@ -11,64 +11,85 @@ npm install
 npm start
 ```
 
-依赖：`electron@45`、`mammoth`、`pdfjs-dist`、`xlsx`。源码不含账号密码、会话、卷图、成绩等运行时数据。
+依赖：`electron@45`、`mammoth`、`pdfjs-dist`、`xlsx`。源码不含账号密码、会话、卷图、成绩等运行时数据。仓库根执行 `node --test tests/*.test.js` 跑行为/静态回归测试；当前 42 个测试文件、234 项通过。
 
-## 架构地图（按职责而不是按文件大小阅读）
+## 架构地图
 
 ```text
-受控网站 WebContentsView
-  ▲ 页面识别/点击/回读，只由适配器实现
+受控网站页面（Electron WebContentsView / 悬浮查看窗）
+  ▲ 页面识别、点击、DOM/接口回读只由站点适配器实现
   │
-main.js ──▶ site-adapters/index.js ──▶ zhixue.js | sipd.js
+main.js ──▶ site-adapters/index.js ──▶ zhixue.js（智学） | sipd.js（上进）
   │
-  ├─▶ grading/、recheck-point-repair.js 等纯模块（同规则供 main + renderer）
-  ├─▶ offline/p*/result.jsonl（判分、复核输入）
-  └─▶ session JSON / config.json（成绩、队列、证明、进度）
-  │ 显式 IPC（preload.js）
-  ▼
-src/app.js + index.html + styles.css（工作台、教师核对、收尾）
+  ├─▶ grading/、grade-score-contract.js、recheck-point-repair.js 等纯模块（main + renderer 共用）
+  ├─▶ offline/p*/result.jsonl、annotate.jsonl、grade-contract.jsonl（判分、标注、拒绝/审计）
+  ├─▶ offline/task-state.json、review-inventory.json（WorkBuddy 主控协同）
+  ├─▶ offline/wbproxy/（主控唤醒、评分/核对指令、start.flag、日志）
+  └─▶ sessions/*.json / config.json（成绩、队列、回执、证明、进度）
+     │ 显式 IPC（preload.js）
+     ▼
+src/app.js + index.html + styles.css（工作台、教师核对、复核/收尾/诊断）
+
+浏览器守护 watchdog（站点回退/健康恢复）+ 离线结果轮询 + 单一网站操作队列
 ```
 
-### 入口文件
+## 入口与站点适配
 
 | 文件 | 职责 |
 |---|---|
-| `main.js` | Electron 主进程与业务编排：受控网站、任务/采集/判分/回写流程、会话与成绩文件、IPC。仍有大型历史编排段，所以不是“所有规则都在这里”才叫正确。 |
-| `preload.js` | 渲染进程可用 API 的有限白名单桥；新增主进程能力需显式暴露。 |
-| `src/app.js` / `src/index.html` / `src/styles.css` | 渲染界面、教师核对/给分/回评/尾卷视图与交互；只通过 preload API 读写业务。 |
-| `src/site-adapters/zhixue.js` | **L2 智学专属**：页面识别、题号/回评/尾卷操作与差异。 |
-| `src/site-adapters/sipd.js` | **L3 上进专属**：任务列表、0 分过卷、回评表、尾卷页面操作与差异。 |
-| `src/site-adapters/index.js` | 适配器注册与按 URL/host 选择。 |
-| `src/site-control/review.js` | 回评页面公共脚本原语（旧接口保留；站点差异仍由对应 adapter 实现）。 |
+| `main.js` | Electron 主进程与业务编排：懒加载受控站点、登录与恢复、任务采集/判分/回写、原子保存会话、从离线结果计算逐点票、拒收绑定错误、写回与全表核验、IPC、浏览器看门狗。仍有大型历史编排段，不能误以为一切规则都已拆出 |
+| `preload.js` | 暴露给渲染界面的有限显式 API；新增主进程能力必须经白名单 |
+| `src/app.js`、`src/index.html`、`src/styles.css` | 工作台、抽检/难卷/待核对、教师定分、复核按钮与实时进度、导入导出和诊断 |
+| `src/site-adapters/zhixue.js` | **智学专属**：页面识别、切题、过卷、回评/尾卷差异；不得混入上进逻辑 |
+| `src/site-adapters/sipd.js` | **上进专属**：登录页、任务列表、过卷0分占位、回评记录、尾卷、切题与进度读取；自动确认前核查0分点选/勾选状态 |
+| `src/site-adapters/index.js` | 适配器注册与按URL/host选择 |
+| `src/site-control/review.js` | 回评页面公共脚本原语；站点差异仍归各自adapter |
 
 ### 通用纯业务模块（L1）
 
-这些是「一个名字=一条业务规则」，可独立 require/UMD 加载，主进程与界面共用，不能塞回网站适配器：
+这些模块无 Electron/DOM/网站依赖，可独立 require/UMD 加载、主进程与界面共用：
 
 | 目录/文件 | 职责 |
 |---|---|
-| `src/grading/state.js`、`machine.js` | 判定最终分是否得到证明、进度比例、站点阶段；合法状态转换/证明校验 |
-| `src/grading/collect-count.js`、`collect-receipt.js`、`progress-reconcile.js`、`teacher-review-queue.js` | 已阅量分类与采集规划、采集回执、总账对账、谁待老师定分 |
-| `src/grade-score-contract.js` | 检查原始分制、总分、各得分点合计的一致性 |
-| `src/recheck-point-repair.js` | 只依据结构化得分点修复复核总分错配；拒绝裸数字乱改总分 |
-| `src/writeback-retry-policy.js` | 自动重试次数/延迟、何时必须老师核对 |
-| `src/site-review-identity.js`、`site-manual-review.js`、`grade-reconcile-view.js` | 不回表猜身份；绑定/验证；外部无主记录的教师原卷给分；成绩核对视图 |
-| `src/site-operation-queue.js`、`tail-lease.js`、`site-stage.js` | 单一站点写队列；尾卷/直判/自动回评共享独占租约；页面阶段 |
-| `src/view-snapshot.js` | 主进程版本化快照判定，防旧异步结果覆盖新界面 |
-| `src/recheck/state.js`、`records/package.js` | 二评批次归属/应用去重、记录包导入导出 |
+| `src/grade-score-contract.js` | 原始分制/满分/步长/逐点合法性；`reconcileScoringResult` 只在点分向量合法时用逐点合计纠正错误自报总分；`readBallot`/回评仍严格 |
+| `src/grading/point-vote.js` | 逐得分点多路投票与理由格式：规范点号、字数、均分；等价作答理由同权；分歧/弃权明确回报；`formatPointReason` 输出“得分点一：学生答案证据，得X分或不得分” |
+| `src/grading/state.js`、`machine.js` | 最终分是否已有真实证明、合法状态/证明转换 |
+| `src/grading/collect-count.js`、`collect-receipt.js`、`progress-reconcile.js`、`teacher-review-queue.js` | 已阅量含义与采集规划、回执、总账对账、待教师定分队列 |
+| `src/recheck-point-repair.js`、`src/recheck/state.js` | 仅按结构化点证据修复总分错配；复核批次归属、去重和应用 |
+| `src/writeback-retry-policy.js`、`src/site-operation-queue.js`、`src/tail-lease.js`、`src/site-stage.js` | 回写有限重试/何时人工；单一站点写队列；尾卷/直判/回评独占租约；页面阶段 |
+| `src/site-review-identity.js`、`site-manual-review.js`、`grade-reconcile-view.js` | 不猜身份；绑定/验证；无主记录由教师定分；成绩核对视图 |
+| `src/view-snapshot.js`、`src/records/package.js` | 防旧异步快照覆盖新界面；记录分享包校验 |
 
-## 两种判分接入
+公共层不能包含站点专用条件；站点给参数/证据、规则留L1。上进 `reviewUiOnly: true` 等能力边界要把“UI能力”和“某条自动化已验收”分开写。
 
-- **WorkBuddy 主控+子代理**：主控把批次指令派给多路本地子代理；子代理只读清单、写结构化结果，不碰网站。结果由主软件接收、校验并经唯一回写入口提交。
-- **API 模式**：软件内置并发调用，同样产出/消费既有结果与证明，不另开一套写账逻辑。
+## 判分与回写路径
+
+### 两种判分接入
+
+- **WorkBuddy 主控 + 子代理**：主控给多路子代理生成指令、清单和输出目录；子代理只读原卷并写结构化 `result.jsonl/annotate.jsonl`，绝不能直接操作网站。本软件核对绑定、逐点票、应用与回写。当前本机活跃配置是该模式。
+- **独立 AI/API**：软件内置并发请求同一套结果/复核契约与写账入口；默认独立模式已接线，但本机无真实密钥，因此整批计费实跑未验收。
+
+### 结构化结果与防错绑定
+
+- 评分子代理输出必须回显该卷 `image` 与 `imageSha256`（或同规范绑定）；`resultImageBindingError` 会拒绝只有题号/密号错误或跨行错抄的结论，写 `result-binding-rejected.jsonl`，不得入账。
+- 已判集合只认有效绑定结果；被拒/缺失项保持未完成以重新派发。不得把旧结果的“错误理由”当学生真实答案。
+- 一评普通路径用 `reconcileScoringResult`：非法点分仍交老师；仅当逐点向量合法但模型自报总分错误/越界/非步长时，以逐点合计入账并写 `offline/score-arithmetic-reconciled.jsonl`。任何修复不改 `got/max`。
+- 逐得分点投票：不同路对同一点独立投票，理由等价由只读复核判定；票型/分歧写回评结果。总分由胜出逐点相加，不让整体印象分凌驾证据。
+- 所有最终写站必须经统一回写入口：核身份/题号→提交→回读目标与总分→写账。超时或未确认保持锁存/待核对，不能盲目重试；对账证明为网站旧值的待回写项可安全重排，不重提交已到账项。
+- 上进全表核验失败会锁定自动回写，必须人工核对网站学生成绩后按安全恢复流程处理；不要手改会话或盲点“重试”。看门狗只负责恢复网页/覆盖显示，不放宽提交与到账证据。
+
+### 评分严格性（d71365d）
+
+`GRADE_PRECISION_RULES_LINES` 同时注入静态一评与复核指令：按题号/小问/空位对位；先引学生卷面词句证据，再决定 `got`；必须满足该点全部必要成分；同义改写须保持对象、条件、因果方向、强弱与完整度；每点独立，不把并列选项拼成命中；否定/限定/涂改只认最终可辨认作答；不给学生补写没写的步骤；理由与 got 必须一致，拿不准确时 `decidable:false` 交老师。提示词降低语义误判概率，但不能保证模型永不出错；质量评价需看新任务真实结果。
 
 ## 网站支持口径
 
-- **L2 智学网**：成熟主流程，历史验证最深；具体已修复/暂缓见交接 L2、L5。
-- **L3 上进网**：基础适配已接入并做过真站小范围测试（登录显示、任务总量、0分采集、结果文件驱动自动回评、尾卷直判）。不可把它宣传为与智学等量齐观的全面稳定；尤其 `reviewUiOnly` 能力边界见交接。
+- **智学网**：成熟主流程，历史真站验证最深；具体已修复/暂缓以交接与当前代码为准。
+- **上进网**：已完成真实937份任务的完整操作链，含自动登录、任务列表、0分过卷、逐点判分/回写与教师处理。已暴露过自动登录竞态、页面白屏、回评进度/按钮、批处理丢字段与模型评分质量问题，相关工程修复已落地或留有边界；**不能宣称评分100%准确或二评批次全部已核对到账**。
+- 当前批次保留宽松分是用户明确决定；历史分不因评分算法修改而自动改写。
 
 ## 发布与数据
 
-- 当前 `package.json` 的 `build` 是 electron-builder Windows NSIS 配置；产物默认进 `dist-release/`，安装包未进仓库。
-- 默认数据目录 `~/.ai-grading-workbench`，可设 `JY_DATA_DIR` 使用独立测试数据。不要把测试目录、临时备份或开发入口当正式数据。
-- 版本快照、升级注意、当前未验收项统一看工作区 `HANDOFF-ai-grading-workbench.md` 的 L4/L5；不要以本文件推断某次提交已经打包或上线。
+- 当前 `package.json` 的 `build` 是 electron-builder Windows NSIS 配置；产物默认进 `dist-release/`，安装包未进仓库。本机在用安装目录为 `%LOCALAPPDATA%\Programs\AI阅卷工作台\resources\app`，更新时复制变动的真实源码/预加载/模块并正常重启，不更新工作区副本代替安装。
+- 默认数据目录 `~/.ai-grading-workbench`，可设 `JY_DATA_DIR` 指向独立测试数据。修改数据根前停进程、备份会话，不拿测试目录冒充正式成绩。
+- 当前交接见 [docs/交接-20261226.md](../docs/交接-20261226.md)；完整历史流水保存在本机工作区 `HANDOFF-ai-grading-workbench.md`，不推送进仓库。
