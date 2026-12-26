@@ -67,3 +67,34 @@ test('旧版没有原始满分契约的已接收标准失效', () => {
   assert.equal(contract.isAcceptedScale({ ...accepted, originalMaxScore: undefined }, cfg), false);
   assert.equal(contract.isAcceptedScale({ ...accepted, originalMaxScore: 1 }, cfg), false);
 });
+
+test('一评算术归一：逐点向量合法时，以逐点got合计入账并记录被纠正的总分', () => {
+  const rules = { maxScore: 12, scoreStep: 0.5 };
+  const raw = { score: 8, points: rawPoints };
+  const before = JSON.stringify(raw);
+  const r = contract.reconcileScoringResult(raw, rules);
+  assert.equal(r.ok, true);
+  assert.equal(r.corrected, true);
+  assert.equal(r.score, 9);
+  assert.equal(r.reportedScore, 8);
+  assert.equal(r.totalGot, 9);
+  assert.deepEqual(r.correction, { from: 8, to: 9, field: 'score' });
+  assert.equal(JSON.stringify(raw), before, '归一不能改动原始票或任何 got/max');
+  // 模型把总分报超满分/非步长，只要逐点向量合法，同样由合计纠正。
+  assert.equal(contract.reconcileScoringResult({ score: 13, points: rawPoints }, rules).score, 9);
+  assert.equal(contract.reconcileScoringResult({ score: 9.3, points: rawPoints }, rules).score, 9);
+  const same = contract.reconcileScoringResult({ score: 9, points: rawPoints }, rules);
+  assert.equal(same.ok, true);
+  assert.equal(same.corrected, false);
+});
+
+test('一评算术归一不能掩盖坏点分、折算量纲或缺失总分', () => {
+  const rules = { maxScore: 12, scoreStep: 0.5 };
+  const bad = rawPoints.map(p => ({ ...p }));
+  bad[0].got = 3;
+  assert.equal(contract.reconcileScoringResult({ score: 9, points: bad }, rules).code, 'point-got-out-of-range');
+  const scaled = rawPoints.map(p => ({ ...p, max: p.max / 12, got: p.got / 12 }));
+  assert.equal(contract.reconcileScoringResult({ score: 0.75, points: scaled }, rules).ok, false);
+  assert.equal(contract.reconcileScoringResult({ points: rawPoints }, rules).code, 'missing-score');
+  assert.equal(contract.reconcileScoringResult({ score: 9, points: [] }, rules).code, 'missing-points');
+});

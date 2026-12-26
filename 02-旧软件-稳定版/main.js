@@ -2520,6 +2520,20 @@ function buildOfflineWakeInstruction(cfg) {
 
 // 复核子代理的指令：它是一个独立任务（子代理），只读本地复核批次，不碰网站、不碰批改通道
 // lane：第几路（1~LANE_MAX）。多路时每一路只看自己的 lane-N 目录，别去碰别人的。
+// 评分子代理（一评/二评/三评共用）必须先证明卷面作答逐点命中标准，再给分。
+// 保留标准的同义表达等宽松之处，但禁止脱离标准凭印象、扫关键词或替学生补答案。
+const GRADE_PRECISION_RULES_LINES = [
+  '【逐点评分证据规则·评分前必读，执行时逐条对照】',
+  '- 先锁定作答位置：按题号、小问、空位/横线逐点读取对应学生原句，再对照 rubric 该点的完整给分条件。不同小问、不同空位的文字不能挪来给分；整卷别处出现相关词不等于本点作答。',
+  '- 先有学生答案证据，再有 got：每个正分点必须能指出卷面实际写出的词句及其如何满足标准。禁止先凭整体印象定一个宽松总分，再回头给各点凑分或四处找关键词。',
+  '- 标准要求几个要素，就必须同时写出这几个要素。同义改写只在原意、对象、因果方向、条件强弱都不变时接受；只写相关名词、方向或半句话，缺必要成分、中间步骤、对象或条件，不得分。不得用常识替学生补全没写出的过程。',
+  '- 每点独立：答出得分点A不能顺带给B分；同一得分点列多个并列可选答案时，学生须答全其中一个完整选项，不能从不同选项各取半句拼成正确答案。',
+  '- 逐字核对否定词、限定词、箭头和因果方向。“不能/无需/减少/防止……”若使结论与标准相反，即使含有关键词也不得分；只把词抄到卷面不能证明理解。',
+  '- 涂改、划线、覆盖处只认最终可辨认的作答；划掉的旧答案和看不清的字不能当得分依据。',
+  '- 每条 why 必须与 got 一致：正分只写学生实际写出的正确依据；零分只写缺失、未答或错误之处。标准原文只是评分依据，不是学生的答案；不得把标准原句复制成学生答案。',
+  '- 输出前逐点复算：本题号是否对位 → 每个正分是否有卷面依据 → 该点标准要求是否全部满足 → 逐点 got 加总是否等于 score。任一项拿不准就 decidable=false 交老师，不得用“宽松”名义把没有依据的答案算得分。'
+];
+
 function buildRecheckInstruction(cfg, lane) {
   const k = Math.max(1, Math.min(LANE_MAX, Math.floor(Number(lane) || 1)));
   const f = laneFiles('recheck', k);
@@ -2566,6 +2580,8 @@ function buildRecheckInstruction(cfg, lane) {
       '5. 每判完几份就整体重写一次 result.json（已判的都要带上，不要漏）。软件会边读边应用，判多少显示多少。',
       '全部判完后再写一次完整结果，然后在对话里回一句「复核完成：可判 N 份、判不了 M 份」。',
     ]),
+    '',
+    ...GRADE_PRECISION_RULES_LINES,
     '',
     '【怎么算判不了（decidable=false）】',
     '- 字迹/涂改看不清，无法确认学生到底写了什么；',
@@ -7867,9 +7883,20 @@ function applyOfflineResult(s, byNo, x, max) {
   }
   // 分数行必须同时带全逐得分点；原先“先来一个光杆总分、理由稍后补”的窄通道
   // 无法区分原始分和折算分（实测把 6 个原始点共 12 分错误收成 0/0.5/1）。
-  const contract = GradeScoreContract.validateScoringResult(x, { maxScore: max, scoreStep: s && s.config && s.config.scoreStep });
+  // 一评总分是逐点得分的派生值，不是模型的第二套算术。逐点向量合法而模型
+  // 自报总分加不回去时，以全部 got 合计入账并留审计；不改任何点的 got/max。
+  const contract = GradeScoreContract.reconcileScoringResult(x, { maxScore: max, scoreStep: s && s.config && s.config.scoreStep });
   if (!contract.ok) return rejectNonContractScore(r, x, contract, max);
   const score = contract.score;
+  if (contract.corrected) {
+    try {
+      appendJsonl(path.join(OFFLINE_ROOT, 'score-arithmetic-reconciled.jsonl'), {
+        at: new Date().toISOString(), no: String(r.no || ''), reportedScore: contract.reportedScore,
+        score, pointGot: (Array.isArray(x.points) ? x.points : []).map(p => Number(p && p.got)),
+        rule: 'derive-score-from-valid-points'
+      });
+    } catch (e) {}
+  }
   // 同一份被重复读到：同一个分不算「新判」，否则进度条会越走越多
   const same = r.offlineState === OFFLINE_GRADED && Number(r.offlineScore) === score;
   GradingMachine.apply(r, { type: 'ai-scored', score, at });
@@ -9676,7 +9703,7 @@ function buildStaticGradeInstruction(cfg, lane) {
     '【判分口径的硬要求】',
     '- 只依据 batch.json 里的 AI 主控核对版标准答案与评分要点（rubric、rubricImages）判分，不自拟标准、不改分值和给分点。',
     '  **【逐得分点对位】** 每个得分点必须对应学生实际写出该点答案的位置，不能扫整张卷看到相关词就把别处的话挪来给分。先按标准答案确定每个得分点的判分依据，再逐点核对学生实际作答；答非所问的该点不得分。',
-    '  标准答案的表述方式不固定：学生用同义表达写出该点要求的正确意思即可，不要求逐字一致；是否正确以 AI 主控核对版标准答案的具体给分点为准。',
+    '  标准答案允许同义表达：只有学生写出的内容在对象、条件、因果方向和完整程度上与原意相同时才算答对，不要求逐字一致；仅出现相同名词、方向或残缺短语不算。是否正确以 AI 主控核对版标准答案的具体给分点为准。',
     '- 分数必须是 scoreStep 的整数倍、不超过 maxScore；why 按得分点逐点写「学生写了什么→得/不得分原因」（几句话、200字内），别复述评分标准原文。',
     '- points 必须写全每个给分点的 got/max —— 软件靠它归类、找同类卷、判「这个点本来就 0 分」。',
     `  **【老师 2026-12-06 方案 B 覆盖旧口径】** 红框坐标按上面③单独写 ${part}/annotate.jsonl 是评分路的必须项，本波 result.jsonl 有 N 个分数行、annotate.jsonl 少于 N 行就不许结束回合；但 **result.jsonl 里仍然不要写 annotations 字段**，也不要为坐标反复重读原图（每份最多看 2 次原图，坐标按 points 直接写）。旧条款「红框由专门标注子代理负责」只指独立红框路 101 和 result 字段，**不免除评分路写 annotate.jsonl 的责任**。`,
@@ -9701,6 +9728,8 @@ function buildStaticGradeInstruction(cfg, lane) {
     '- 评分标准本身在这一处有歧义。',
     '判不了就 score=null 并在 doubt 里写清卡在哪。软件会把这份原样交回老师，宁可交回去，也不要猜一个分。',
     '注意：看不清就马上判不了交回，**不要靠生成裁剪图/增强图去硬看清**——那样会把整路堵住、拖慢全轮（老师 23:33 定的规矩）。',
+    '',
+    ...GRADE_PRECISION_RULES_LINES,
     '',
     `【静态模式收工】items 里所有卷都判完（每份都有分数行+理由行）→ 写一次 ${part}/heartbeat.json（{"at":"UTC ISO结尾Z","judged":本路份数}）→ 回一句「第 ${k} 路已判 N 份，收工退出」→ 结束回合。`,
     '  这是正常收工：不写 stop.txt、不写 relay-request、不等人派活。本路没判完绝不结束回合。',
