@@ -9241,7 +9241,12 @@ ipcMain.handle('session-offline-score', (e, p) => {
   // 而这类卷恰恰要老师手工去网站补提交（大多是当初 0 分没交上，压根不在回评列表里）。
   if (p && p.failNote) {
     const failAt = new Date().toISOString();
-    if (p.quarantine) {
+    // 迟到的超时/失败回执不能把已经有有效写回证明的卷重新锁住。
+    // 典型竞态：上次调用看似超时，但网站其实已经提交成功并结清；重启后旧的超时回执才到，
+    // 若仍按请求无条件写 quarantine，会把已 rescored 的卷再次永久锁死。
+    const alreadySettledWriteback = rec.offlineState === OFFLINE_RESCORED
+      && !!(rec.offlineProof && rec.offlineProof.kind === 'writeback');
+    if (p.quarantine && !alreadySettledWriteback) {
       // 渲染层等待超时不代表主进程的提交调用已经停止。只要调用可能已经进入提交阶段，
       // 就持久锁定该记录；迟到的旧调用即使回报成功，也不能让界面或后续自动重试把它当成普通可重试失败。
       rec.writebackQuarantine = {
@@ -9259,8 +9264,8 @@ ipcMain.handle('session-offline-score', (e, p) => {
       saveSession(s);
       return { ok: true, noted: true };
     }
-    if (p.quarantine) saveSession(s);
-    return { ok: true, noted: false, stale: true, reason: marked.reason || 'ignored' };
+    if (p.quarantine && !alreadySettledWriteback) saveSession(s);
+    return { ok: true, noted: false, stale: true, reason: marked.reason || (alreadySettledWriteback ? 'already-settled-writeback' : 'ignored') };
   }
   const score = Number(p && p.score);
   if (!Number.isFinite(score)) return { ok: false, error: '分数不合法' };
@@ -9302,6 +9307,8 @@ ipcMain.handle('session-offline-score', (e, p) => {
   rec.source = teacherDecided ? '教师回评' : OFFLINE_DONE_SRC;
   rec.pendingReview = false;
   // 状态、终分、写回证明（kind=writeback，绑定本次代号）已由状态机写入。
+  // 有效成功回执优先于此前的不确定锁；网站已证实写入，不能继续挂着超时隔离。
+  delete rec.writebackQuarantine;
   delete rec.writebackRetry;
   delete rec.writebackManualReview;
   delete rec.writebackPending;
