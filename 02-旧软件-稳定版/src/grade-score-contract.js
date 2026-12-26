@@ -112,5 +112,36 @@
     return { ok: true, score, totalMax, totalGot };
   }
 
-  return { SCHEMA_VERSION, EPS, validateDraftScale, isAcceptedScale, validateScoringResult };
+  /**
+   * 一评算术归一：逐点 max/got 本身合法且满点合计正确时，总分是派生值，
+   * 以全部 got 的合计为准。模型先凭整体印象写出的 score 若加不回去，只纠正
+   * 这处加法并留下 corrected/reportedScore；不修改任何一个点的得分或分值。
+   *
+   * 这是入账时的单向归一，不用于回评票：回评票仍走 validateScoringResult，
+   * 报告总分与逐点投票不一致时拒收，避免用算术掩盖评分意见分歧。
+   */
+  function reconcileScoringResult(result, rules) {
+    const x = result || {};
+    const strict = validateScoringResult(x, rules);
+    if (strict.ok) {
+      return { ...strict, reportedScore: strict.score, corrected: false };
+    }
+    // 只有“逐点向量能独立通过原始分制契约，只是模型自报总分不合契约”才纠正。
+    // 量纲/满点/单点越界/缺少点分等错误不能被合计掩盖，仍原样拒绝。
+    const arithmeticallyFixable = ['point-sum-score-mismatch', 'score-out-of-range', 'score-off-step'];
+    if (!arithmeticallyFixable.includes(strict.code) || !Array.isArray(x.points) || !x.points.length) return strict;
+    const gotValues = x.points.map(p => finite(p && p.got));
+    if (gotValues.some(v => v === null)) return strict;
+    const derivedScore = Math.round(gotValues.reduce((sum, v) => sum + v, 0) * 1e6) / 1e6;
+    const derived = validateScoringResult({ score: derivedScore, points: x.points }, rules);
+    if (!derived.ok) return strict;
+    return {
+      ...derived,
+      reportedScore: finite(x.score),
+      corrected: true,
+      correction: { from: finite(x.score), to: derived.score, field: 'score' },
+    };
+  }
+
+  return { SCHEMA_VERSION, EPS, validateDraftScale, isAcceptedScale, validateScoringResult, reconcileScoringResult };
 });
