@@ -14566,7 +14566,7 @@ function bindAll() {
   if ($('btnArchiveTask')) $('btnArchiveTask').onclick = doArchiveTask;
   if ($('btnArchiveHeader')) $('btnArchiveHeader').onclick = doArchiveTask;
   if ($('btnSecondAgain')) $('btnSecondAgain').onclick = async () => {
-    if (!currentView || !currentView.secondRecheck || archivedNow() || !window.__secondComplete) return;
+    if (!currentView || !currentView.secondRecheck || currentView.archived || !window.__secondComplete) return;
     if (gatePipelineBusy || window.__secondRestarting) return;
     window.__secondRestarting = true;
     try { await restartSecondReview(currentSession && currentSession.id); }
