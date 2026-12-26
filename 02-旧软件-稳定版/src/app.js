@@ -8620,6 +8620,8 @@ function updateStartButton() {
   const archived = !!(currentView && currentView.archived);
   if ($('btnArchiveTask')) $('btnArchiveTask').hidden = archived;
   if ($('btnArchiveHeader')) $('btnArchiveHeader').hidden = archived;
+  if ($('btnSecondAgain')) $('btnSecondAgain').hidden = !(currentView && currentView.secondRecheck
+    && window.__secondComplete && !archived && currentView.phase !== 'done');
   // F178：尾卷期显示「直接判尾卷」——绕开主控/AI预判，老师看原卷填分。
   // F199：工具栏「直接判尾卷」按钮已删——尾卷判卷统一走主按钮（F191 已让主按钮走连续判）。
   if (b && archived) {
@@ -14563,6 +14565,13 @@ function bindAll() {
   if ($('btnCloseStartPicker')) $('btnCloseStartPicker').onclick = chooseCloseStartPicker;
   if ($('btnArchiveTask')) $('btnArchiveTask').onclick = doArchiveTask;
   if ($('btnArchiveHeader')) $('btnArchiveHeader').onclick = doArchiveTask;
+  if ($('btnSecondAgain')) $('btnSecondAgain').onclick = async () => {
+    if (!currentView || !currentView.secondRecheck || archivedNow() || !window.__secondComplete) return;
+    if (gatePipelineBusy || window.__secondRestarting) return;
+    window.__secondRestarting = true;
+    try { await restartSecondReview(currentSession && currentSession.id); }
+    finally { window.__secondRestarting = false; }
+  };
   if ($('archiveConfirmYes')) $('archiveConfirmYes').onclick = () => closeArchiveConfirm(true);
   if ($('archiveConfirmCancel')) $('archiveConfirmCancel').onclick = () => closeArchiveConfirm(false);
   if ($('archiveConfirmClose')) $('archiveConfirmClose').onclick = () => closeArchiveConfirm(false);
