@@ -45,6 +45,7 @@ contextBridge.exposeInMainWorld('api', {
   recheckBatchPoll: () => ipcRenderer.invoke('recheck-batch-poll'),
   recheckBatchProgress: () => ipcRenderer.invoke('recheck-batch-progress'),
   recheckBatchCancel: () => ipcRenderer.invoke('recheck-batch-cancel'),
+  secondReviewRestart: () => ipcRenderer.invoke('second-review-restart'),
   // F139：API 模式内置 AI 复核（读批次给前端判、写结果走现有落库链）
   recheckAiBatch: () => ipcRenderer.invoke('recheck-ai-batch'),
   recheckAiImage: (p) => ipcRenderer.invoke('recheck-ai-image', p),

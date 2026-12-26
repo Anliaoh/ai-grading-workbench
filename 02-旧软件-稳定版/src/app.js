@@ -5020,6 +5020,16 @@ async function restartSecondReview(id) {
   const list = await window.api.sessionList().catch(() => []);
   const target = (list || []).find(s => String(s.id) === String(id));
   if (target && target.archived) { toast('这条任务已归档、成绩只读，不能再发起二评', true); return; }
+  // 当前正在跑的任务：真正清掉上一轮二评批次和逐卷复核状态，再走原来的
+  // “建二评表单 → 派活/复制复核指令 → 收结果逐点多数”流程。只清复核态，
+  // 一评分、原图、红框、抽检/教师意见全部保留，也不写网站。
+  if (currentSession && String(currentSession.id) === String(id)
+      && window.api && typeof window.api.secondReviewRestart === 'function') {
+    const rr = await window.api.secondReviewRestart();
+    if (!rr || !rr.ok) { toast((rr && rr.error) || '再次二评失败，请重试', true); return; }
+    try { if (recheckWatchTimer) clearInterval(recheckWatchTimer); recheckWatchTimer = null; } catch (e) {}
+    try { recheckApplied.clear(); } catch (e) {}
+  }
   const r = await window.api.sessionOpen(id);
   if (!r || !r.ok) { toast((r && r.error) || '打开历史记录失败', true); return; }
   // 双保险：sessionOpen 后会话本身标记归档 → 停（已切指针，但只切回去看、不建批次）
@@ -5038,7 +5048,7 @@ async function restartSecondReview(id) {
   resetSecondProgressState();
   await refreshSession();
   switchView('dashboard');
-  toast(`已切到「${String(r.session.question || r.session.subject || '历史任务')}」，正在重建二评表单…`, false, 5000);
+  toast(`已清掉上一轮二评状态，正在重建二评表单（一评分、原图和抽检结果保留）…`, false, 5000);
   await reconcileThenSecond();
 }
 
@@ -7624,6 +7634,11 @@ function nextAction() {
   if (v.secondRecheck && !v.archived && v.phase !== 'done' && !window.__secondComplete) {
     return { kind: 'second-enter', n: 0 };
   }
+  // 二评已经全部应用后，主按钮明确提供“再次二评”。复用历史任务的原入口：
+  // 只重建二评批次，不重走一评、不动网站分数；抽检核对仍走“核对抽检卷”。
+  if (v.secondRecheck && window.__secondComplete && !v.archived && v.phase !== 'done') {
+    return { kind: 'second-again', n: 0 };
+  }
   // 日常同类卷复核仍是后台活（老师 12-03 口径），不占主按钮；只有二评批次（secondRecheck）占。
   // 判例被老师改过、旧结论还没重判：这一步必须排在同步前面，
   // 否则会把按旧口径判出来的分直接写回网站。
@@ -7944,6 +7959,7 @@ function mainButtonText(act) {
   const _offPending = Number(_offNow.wait || 0) + Number(_offNow.sent || 0);
   if (laneStandby && running && _offPending > 0) return '等待子代理接管（进度已保住）';
   switch (act.kind) {
+    case 'second-again': return '再次二评';
     case 'ledger-blocked': return `打开成绩核对（网站比本机多 ${act.n} 条记录）`;
     case 'agentdown': return '复制指令（唤醒新会话续批）';
     // 尾卷不是抽检：它还没交给网站，要老师逐份看原卷放行，文案必须说清楚。
@@ -8196,7 +8212,7 @@ async function mainAction() {
     // 不是重复启动循环，所以 running 时也要放行（否则点不动）。
     // F286（200份全时序实测）：收集模式三态（collected/collect-running/collect-ready）在 running=true 时也要放行——
     // 判满后主循环仍 running，老师点"切尾卷"被这句拦掉=卡在判满态进不了尾卷。
-    if (!tailGrade && !['judge', 'blocker', 'review', 'tail', 'grade', 'agentdown', 'reconcile', 'second-enter', 'continue-exam',
+    if (!tailGrade && !['judge', 'blocker', 'review', 'tail', 'grade', 'agentdown', 'reconcile', 'second-enter', 'second-again', 'continue-exam',
       ...COLLECT_ACTION_KINDS].includes(_act && _act.kind)) {
       toast('正在批改中，不用重复点'); return;
     }
@@ -8246,6 +8262,10 @@ async function mainAction() {
   }
   // F278（老师 09:28「二评判完切回核对页逐份定17份」）：二评result判满时，主按钮不再建表单/进二评，
   // 直接打开待定卷核对页（third-pending/teacher-confirm/undecided）。判满标记由 F277 轮询写入。
+  if (act.kind === 'second-again') {
+    await restartSecondReview(currentSession && currentSession.id);
+    return;
+  }
   if (window.__secondComplete && (act.kind === 'reconcile' || act.kind === 'second-enter')) {
     openUndecidedReview(); return;
   }
