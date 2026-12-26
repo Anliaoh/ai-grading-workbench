@@ -149,8 +149,13 @@
   // paper is returned to the teacher. Two matching first/second vectors already
   // form a majority without a third vote.
   function decide(base, second, third) {
-    const s = second && second.ok ? second : null;
-    const t = third && third.ok ? third : null;
+    // Stored pointReview.second is a plain complete vector; freshly read
+    // ballots also carry {ok:true}. Both are votes. Only an explicitly invalid
+    // ballot is ignored. Dropping the stored shape made first/third
+    // disagreements look undecidable even when second and third agreed.
+    const ballot = x => x && x.ok !== false && Array.isArray(x.points) ? x : null;
+    const s = ballot(second);
+    const t = ballot(third);
     const votes = [];
     const undecided = [];
     let allDecided = true;

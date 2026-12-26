@@ -5743,6 +5743,7 @@ function applySecondPointVote(s, rec, p, state, at) {
 // 返回 applied / undecided / teacher / same；无完整逐点第三票时绝不按裸数字改分。
 function applyPointVoteThird(s, rec, it, at) {
   const review = rec.pointReview;
+  if (rec.recheckState === 'undecided') review.thirdMajorityFixVersion = 2;
   const base = Object.assign({ rules: review.base.rules || { maxScore: GradingRecheckPointRepair.rulesForRecord(rec, s.config).maxScore, scoreStep: GradingRecheckPointRepair.rulesForRecord(rec, s.config).scoreStep } }, review.base);
   const rows = Array.isArray(it && it.opinions) ? it.opinions : [];
   const valid = [];
@@ -6097,6 +6098,16 @@ ipcMain.handle('third-review-plan', () => {
 // 应用三评：items 每份带 opinions[]（复核子代理意见 {no,score,why,decidable}）。
 // 2 个以上一致 → 多数决采纳；3 个都不同 → 留 undecided 交老师。
 // F020（2026-12-05）：三评多数决逻辑抽成内部函数，IPC 与自动检测共用。
+// 历史 undecided 有一部分源于逐点多数决把已保存的二评向量当成无效票。
+// 只重算这种逐点评审且未由修复版裁决过的记录；真无多数会再次落
+// undecided 并带版本标记；教师结论和已确认结果不在此范围。
+function canReevaluateThirdPointVote(rec) {
+  if (!rec) return false;
+  if (rec.recheckState === 'third-pending') return true;
+  const pr = rec.pointReview;
+  return rec.recheckState === 'undecided' && !!(pr && pr.schema === 1 && pr.second
+    && pr.resolution === 'undecided' && pr.thirdMajorityFixVersion !== 2);
+}
 function applyThirdOpinions(s, p) {
   if (!s) return { ok: false, error: '没有进行中的会话' };
   const items = (p && Array.isArray(p.items)) ? p.items : [];
@@ -6104,7 +6115,7 @@ function applyThirdOpinions(s, p) {
   for (const it of items) {
     const no = String((it && it.no) || '');
     const rec = (s.records || []).find(r => String(r.no) === no);
-    if (!rec || rec.recheckState !== 'third-pending') continue;
+    if (!rec || !canReevaluateThirdPointVote(rec)) continue;
     // 新版二评创建 pointReview 后，三评也是完整逐点独立票，逐点取多数。
     // 旧 third.json 只有裸总分、没有 points，走下面的历史兼容分支。
     if (rec.pointReview && rec.pointReview.schema === 1 && rec.pointReview.second) {
@@ -6247,7 +6258,7 @@ function autoApplyThirdIfReady() {
     const items = [];
     for (const [no, thirdRows] of byNo) {
       const rec = (s.records || []).find(r => String(r.no) === no);
-      if (!rec || rec.recheckState !== 'third-pending') continue;
+      if (!rec || !canReevaluateThirdPointVote(rec)) continue;
       if (rec.pointReview && rec.pointReview.schema === 1 && rec.pointReview.second) {
         // 三评票若写的是 decidable:false 也要交给 applyPointVoteThird，才能落成老师待定；
         // 但声明判不了通常不带 points，这里仍保留原始行。
@@ -13806,6 +13817,100 @@ class GradingSiteView {
         if (details && details.reason === 'clean-exit') return;
         schedulePageRecovery(-1, (details && details.reason) || 'render-process-gone', lastHttpUrl);
       });
+      // 白屏不一定会触发 did-fail-load/render-process-gone：网站跑了几小时后，
+      // 渲染进程可能卡死但仍保留 https URL，Chromium 因此不发加载失败事件。
+      // 主动做带超时的 DOM 健康探针；连续两次不响应或空 DOM 就重载原 URL，
+      // 仍无效则强制结束卡死的渲染进程，让 render-process-gone 重建页面。
+      // 不清 cookie、不提交分数、不调用任何网站写入按钮。
+      let healthTimer = null, healthCheckBusy = false, loadingSince = 0;
+      let unhealthyCount = 0, reloadAttempts = 0, healthOkLogged = false;
+      // 第三票批量重算等主进程工作会短暂争用事件循环。探测必须允许较长
+      // 响应时间，并连续三次失败才恢复，避免把“正在重算”误判成白屏而
+      // 反复刷新网站、打断自动登录。
+      const HEALTH_INTERVAL_MS = 15000;
+      const HEALTH_TIMEOUT_MS = 15000;
+      const probeSiteDocument = () => {
+        let timer = null;
+        const timeout = new Promise(resolve => {
+          timer = setTimeout(() => resolve({ __timeout: true }), HEALTH_TIMEOUT_MS);
+        });
+        const probe = this.webContents.executeJavaScript(
+          '(()=>({url:String(location.href||""),ready:String(document.readyState||""),textLength:((document.body&&document.body.innerText)||"").trim().length}))()',
+          true
+        ).catch(e => ({ __error: String((e && e.message) || e) }));
+        return Promise.race([probe, timeout]).then(v => {
+          if (timer) clearTimeout(timer);
+          return v || { __error: 'empty-probe-result' };
+        });
+      };
+      const recoverHungPage = (reason, url, attempts) => {
+        try {
+          tailDiag('site-watchdog-recover', {
+            reason: String(reason || ''), url: String(url || ''), target: lastHttpUrl,
+            attempts, action: attempts >= 3 ? 'force-crash-renderer' : 'reload'
+          });
+        } catch (e) {}
+        if (attempts >= 3) {
+          try { this.webContents.forcefullyCrashRenderer(); } catch (e) {}
+          return;
+        }
+        clearNetRetry();
+        try { this.webContents.loadURL(lastHttpUrl).catch(() => {}); } catch (e) {}
+      };
+      const runSiteHealthCheck = async () => {
+        if (healthCheckBusy || this.isDestroyed() || gradingWin !== this) return;
+        if (!/^https?:\/\//i.test(lastHttpUrl)) return;
+        healthCheckBusy = true;
+        try {
+          let reason = '';
+          let probe = null;
+          if (this.webContents.isLoading()) {
+            if (!loadingSince) loadingSince = Date.now();
+            // 正常跳转可能几秒；只有“加载中”也超过 30 秒才算卡死。
+            if (Date.now() - loadingSince < 30000) return;
+            reason = 'loading-stuck';
+          } else {
+            loadingSince = 0;
+            probe = await probeSiteDocument();
+            if (probe.__timeout) reason = 'dom-probe-timeout';
+            else if (probe.__error) {
+              // 页面导航/刷新被中断时 executeJavaScript 会报错；这不是白屏
+              // 证据。真正的空白文档能正常执行脚本，会走 blank-document。
+              unhealthyCount = 0;
+              try { tailDiag('site-watchdog-probe-transient', { error: String(probe.__error).slice(0, 160) }); } catch (e) {}
+              return;
+            }
+            else if (!/^https?:\/\//i.test(String(probe.url || ''))) reason = 'non-http-document';
+            else if (probe.ready !== 'complete') reason = 'document-not-complete';
+            else if (!(Number(probe.textLength) > 0)) reason = 'blank-document';
+          }
+          if (!reason) {
+            unhealthyCount = 0;
+            reloadAttempts = 0;
+            if (!healthOkLogged) {
+              healthOkLogged = true;
+              try { tailDiag('site-watchdog-healthy', { url: probe && probe.url, textLength: probe && probe.textLength }); } catch (e) {}
+            }
+            return;
+          }
+          healthOkLogged = false;
+          unhealthyCount++;
+          try { tailDiag('site-watchdog-unhealthy', { reason, count: unhealthyCount, url: probe && probe.url, textLength: probe && probe.textLength }); } catch (e) {}
+          if (unhealthyCount < 3) return;
+          unhealthyCount = 0;
+          reloadAttempts++;
+          loadingSince = Date.now();
+          recoverHungPage(reason, probe && probe.url, reloadAttempts);
+        } finally {
+          healthCheckBusy = false;
+        }
+      };
+      healthTimer = setInterval(() => {
+        runSiteHealthCheck().catch(e => {
+          try { tailDiag('site-watchdog-error', { error: String((e && e.message) || e) }); } catch (_) {}
+        });
+      }, HEALTH_INTERVAL_MS);
+      this.webContents.once('destroyed', () => { if (healthTimer) clearInterval(healthTimer); });
       this.webContents.once('destroyed', clearNetRetry);
     } catch (e) {}
     this.webContents.once('destroyed', () => {
