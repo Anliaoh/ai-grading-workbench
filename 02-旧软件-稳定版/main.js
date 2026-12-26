@@ -6689,6 +6689,33 @@ ipcMain.handle('recheck-batch-cancel', () => {
   return { ok: true };
 });
 
+// 老师手动“再次二评”：保留分数、原图、红框和抽检标记，只清掉上一轮复核的
+// 批次文件与逐卷复核状态，然后由页面走原来的建表/派活/收结果流程。
+// 不碰一评、不写网站、不清抽检；正在跑的新批次也应先由老师明确点击后才替换。
+ipcMain.handle('second-review-restart', () => {
+  const s = currentSession();
+  if (!s) return { ok: false, error: '没有进行中的会话' };
+  if (s.archived) return { ok: false, error: '这条任务已归档、成绩只读，不能再次二评' };
+  try { fs.rmSync(manifestFile('recheck'), { force: true }); } catch (e) {}
+  for (let k = 1; k <= LANE_MAX; k++) {
+    const f = laneFiles('recheck', k);
+    cleanDirFilesOnly(f.dir);
+  }
+  let cleared = 0;
+  for (const r of (s.records || [])) {
+    if (!r || r.offlineState === 'wait' || r.offlineState === 'sent') continue;
+    let touched = false;
+    for (const k of Object.keys(r)) {
+      if (/^recheck/i.test(k)) { delete r[k]; touched = true; }
+    }
+    if (r.thirdReview) { delete r.thirdReview; touched = true; }
+    if (touched) cleared++;
+  }
+  s.secondReviewRestartedAt = new Date().toISOString();
+  saveSession(s);
+  return { ok: true, cleared, view: buildView(s) };
+});
+
 // 收结果：读各路 result.json 里已经判好的，界面只应用新增的
 // 二评子代理实际写出的 result.json 有 JSON、{items,createdAt}、JSONL 三种形态。
 // 按当前 batch.createdAt 校验并通过批内卷号限制，既支持增量落盘又可拒绝旧批残留。
