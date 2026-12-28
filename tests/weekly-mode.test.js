@@ -69,7 +69,7 @@ test('周测看板按题独立统计已收、已判、待写回、已写回和�
   ];
   const out = W.summarizeWeekly(raw, recs);
   assert.equal(out.ok, true);
-  assert.deepEqual(out.lanes[0], { lane: 1, key: '17', no: '17', title: '第17题', collected: 2, read: 0, total: 3, keepTail: 1, target: 2, ready: true, tailReserved: 1, scored: 2, pending: 1, written: 1 });
+  assert.deepEqual(out.lanes[0], { lane: 1, key: '17', no: '17', title: '第17题', fullScore: null, collected: 2, read: 0, total: 3, keepTail: 1, target: 2, ready: true, tailReserved: 1, scored: 2, pending: 1, written: 1 });
   assert.equal(out.lanes[1].collected, 1);
   assert.equal(out.lanes[1].scored, 1);
   assert.equal(out.lanes[1].written, 0);

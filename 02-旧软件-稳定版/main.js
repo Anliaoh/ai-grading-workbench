@@ -11782,15 +11782,16 @@ ipcMain.handle('weekly-plan', (e, payload) => {
   // 只读预检：按题返回独立的收集目标/当前进度。周测主循环尚未接管前绝不返回可启动状态。
   const s = currentSession();
   const raw = payload && payload.weekly ? payload.weekly : (s && s.config && s.config.weekly) || readConfig().weekly;
-  const plan = WeeklyMode.buildWeeklyPlan(raw, s ? s.records : []);
+  const plan = WeeklyMode.summarizeWeekly(raw, s ? s.records : []);
   if (!plan.ok) return plan;
   if (!plan.enabled) return { ok: true, enabled: false, questions: [], lanes: [] };
   return {
     ok: true, enabled: true, ready: false, reason: 'weekly-runtime-not-wired',
+    overall: { ...plan.overall, allCollected: plan.allCollected },
     lanes: plan.lanes.map(x => ({
-      lane: x.lane, key: x.question.key, no: x.question.no, title: x.question.title,
-      fullScore: x.question.fullScore, totalPapers: x.total, keepTail: x.keepTail, target: x.target,
-      collected: x.collected, read: x.read, ready: x.ready
+      lane: x.lane, key: x.key, no: x.no, title: x.title, fullScore: x.fullScore,
+      totalPapers: x.total, keepTail: x.keepTail, target: x.target, collected: x.collected,
+      read: x.read, ready: x.ready, scored: x.scored, pending: x.pending, written: x.written, tailReserved: x.tailReserved
     }))
   };
 });

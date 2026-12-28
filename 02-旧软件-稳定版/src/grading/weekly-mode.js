@@ -116,7 +116,7 @@
       const scored = own.filter(r => (r.offlineState === 'graded' || r.offlineState === 'rescored') && Number.isFinite(Number(r.offlineScore))).length;
       const pending = own.filter(r => r.offlineState === 'graded').length;
       const tailReserved = own.filter(r => r.siteSubmitState !== 'submitted').length;
-      return { lane, key: question.key, no: question.no, title: question.title, ...state, tailReserved, scored, pending, written };
+      return { lane, key: question.key, no: question.no, title: question.title, fullScore: question.fullScore, ...state, tailReserved, scored, pending, written };
     });
     const overall = lanes.reduce((a, x) => ({
       target: a.target + x.target, collected: a.collected + x.collected, scored: a.scored + x.scored,
