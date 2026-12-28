@@ -11778,6 +11778,22 @@ ipcMain.handle('session-summary', () => {
   // 不再把 1000 份原图 base64 通过 IPC 推给界面；界面按卷号按需取图。
   return { ok: !!fresh, session: fresh ? sessionForDisk(fresh) : null, view: fresh ? buildView(fresh) : null };
 });
+ipcMain.handle('weekly-plan', (e, payload) => {
+  // 只读预检：按题返回独立的收集目标/当前进度。周测主循环尚未接管前绝不返回可启动状态。
+  const s = currentSession();
+  const raw = payload && payload.weekly ? payload.weekly : (s && s.config && s.config.weekly) || readConfig().weekly;
+  const plan = WeeklyMode.buildWeeklyPlan(raw, s ? s.records : []);
+  if (!plan.ok) return plan;
+  if (!plan.enabled) return { ok: true, enabled: false, questions: [], lanes: [] };
+  return {
+    ok: true, enabled: true, ready: false, reason: 'weekly-runtime-not-wired',
+    lanes: plan.lanes.map(x => ({
+      lane: x.lane, key: x.question.key, no: x.question.no, title: x.question.title,
+      fullScore: x.question.fullScore, totalPapers: x.total, keepTail: x.keepTail, target: x.target,
+      collected: x.collected, read: x.read, ready: x.ready
+    }))
+  };
+});
 ipcMain.handle('session-image', (e, p) => {
   const no = String((p && p.no) || '');
   const sid = String((p && p.sessionId) || (currentSession() && currentSession().id) || '');
