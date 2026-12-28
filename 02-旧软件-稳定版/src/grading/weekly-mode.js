@@ -125,5 +125,51 @@
     return { ok: true, enabled: true, lanes, overall, allCollected: lanes.every(x => x.ready) };
   }
 
-  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, admitPaper, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly };
+  // 进程内单写者路由器：界面/过卷循环只投递事实，它只把事实放进所属题的格子。
+  // 不直接碰 Electron、文件或网站；持久化和真站写回由后续适配层负责。
+  function createWeeklyRouter(raw) {
+    const cfg = normalizeWeeklyConfig(raw);
+    if (!cfg.ok) return cfg;
+    if (!cfg.enabled) return { ok: true, enabled: false, lanes: [] };
+    const boxes = new Map(cfg.questions.map(q => [questionKey(q.key), { question: q, papers: new Map(), results: new Map() }]));
+    function box(key) { return boxes.get(questionKey(key || '')) || null; }
+    return {
+      ok: true, enabled: true,
+      questions: cfg.questions.map(q => ({ ...q })),
+      register(key, record) {
+        const own = box(key);
+        if (!own) return { ok: false, code: 'unknown-question' };
+        const admitted = admitPaper(own.question, record);
+        if (!admitted.ok) return admitted;
+        if (!admitted.record.no) return { ok: false, code: 'missing-paper-no' };
+        if (own.papers.has(admitted.record.no)) return { ok: false, code: 'duplicate-paper' };
+        own.papers.set(admitted.record.no, admitted.record);
+        return { ok: true, questionKey: own.question.key, no: admitted.record.no };
+      },
+      applyResult(key, no, result) {
+        const own = box(key);
+        if (!own) return { ok: false, code: 'unknown-question' };
+        const record = own.papers.get(String(no || ''));
+        if (!record) return { ok: false, code: 'paper-not-in-question' };
+        const routed = toWriteback(own.question, record, result);
+        if (!routed.ok) return routed;
+        if (own.results.has(record.no)) return { ok: false, code: 'duplicate-result' };
+        own.results.set(record.no, { ...routed.payload });
+        return { ok: true, questionKey: routed.questionKey, questionNo: routed.questionNo, payload: { ...routed.payload } };
+      },
+      pendingWriteback(key) {
+        const own = box(key);
+        if (!own) return { ok: false, code: 'unknown-question' };
+        const list = [...own.results.entries()].filter(([no]) => own.papers.get(no) && own.papers.get(no).offlineState !== 'rescored').map(([no, r]) => ({ no, ...r }));
+        return { ok: true, questionKey: own.question.key, list };
+      },
+      snapshot() {
+        return { ok: true, enabled: true, lanes: [...boxes.values()].map((own, i) => ({
+          lane: i + 1, key: own.question.key, no: own.question.no, registered: own.papers.size, results: own.results.size
+        })) };
+      }
+    };
+  }
+
+  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, admitPaper, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, createWeeklyRouter };
 });

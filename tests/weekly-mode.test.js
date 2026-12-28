@@ -84,3 +84,19 @@ test('周测看板拒绝无题目标识的记录，不把未知卷算到任何�
   assert.equal(out.overall.collected, 0);
   assert.equal(out.allCollected, false);
 });
+
+test('周测内存单写者只接受所属题卷号的结果，重复或错题不覆盖', () => {
+  const router = W.createWeeklyRouter({ enabled: true, questions });
+  assert.equal(router.ok, true);
+  assert.deepEqual(router.register('17', { no: 'A1', paperTitle: '第17题' }), { ok: true, questionKey: '17', no: 'A1' });
+  assert.equal(router.register('17', { no: 'A1', paperTitle: '第17题' }).code, 'duplicate-paper');
+  assert.equal(router.register('17', { no: 'B1', paperTitle: '第18题' }).code, 'paper-title-missing-or-unknown');
+  assert.equal(router.register('18', { no: 'B1', paperTitle: '第18题' }).ok, true);
+  assert.equal(router.applyResult('17', 'B1', { no: 'B1', score: 2 }).code, 'paper-not-in-question');
+  const applied = router.applyResult('18', 'B1', { no: 'B1', score: 4 });
+  assert.equal(applied.questionKey, '18');
+  assert.equal(router.applyResult('18', 'B1', { no: 'B1', score: 5 }).code, 'duplicate-result');
+  assert.deepEqual(router.pendingWriteback('17').list, []);
+  assert.deepEqual(router.pendingWriteback('18').list, [{ no: 'B1', score: 4 }]);
+  assert.deepEqual(router.snapshot().lanes.map(x => [x.key, x.registered, x.results]), [['17', 1, 0], ['18', 1, 1]]);
+});
