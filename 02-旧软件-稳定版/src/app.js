@@ -642,7 +642,9 @@ function collectConfig() {
   };
   // 单题任务的手填题号与 selectedTaskNo 必须来自同一份选择；否则网站默认打开
   // 第17题时会拿着过期 selectedTaskNo 去开第19题，甚至把19覆盖成17。
-  return TaskSelection.normalizeConfig(out);
+  const normalized = TaskSelection.normalizeConfig(out);
+  normalized.weekly = cfg.weekly || { enabled: false, questions: [] };
+  return normalized;
 }
 
 function switchAiMode() {
@@ -12150,6 +12152,41 @@ function fillWorkspaceForm() {
   if ($('wsTeacher')) $('wsTeacher').value = cfg.teacher || '';
   if ($('wsTotal')) $('wsTotal').value = cfg.totalPapers || 0;
   if ($('wsMaxScore')) $('wsMaxScore').value = cfg.maxScore || 60;
+  fillWeeklyEditor();
+}
+
+function fillWeeklyEditor() {
+  if (!$('wsWeeklyOn') || !$('wsWeeklyJson')) return;
+  const raw = cfg.weekly || { enabled: false, questions: [] };
+  $('wsWeeklyOn').checked = !!raw.enabled;
+  $('wsWeeklyJson').value = JSON.stringify(Array.isArray(raw.questions) ? raw.questions : [], null, 2);
+  if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = raw.enabled ? '周测已启用' : '当前为普通单题模式';
+}
+
+function saveWeeklyEditor() {
+  let questions;
+  try { questions = JSON.parse($('wsWeeklyJson').value || '[]'); } catch (e) {
+    if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = 'JSON 格式错误：' + e.message;
+    return;
+  }
+  const checked = WeeklyMode.normalizeWeeklyConfig({ enabled: !!$('wsWeeklyOn').checked, questions });
+  if (!checked.ok) {
+    if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = checked.error;
+    return;
+  }
+  cfg.weekly = checked;
+  window.api.writeConfig(cfg);
+  if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = checked.enabled ? `已保存 ${checked.questions.length} 道周测题` : '已关闭周测模式';
+  renderWorkspace();
+}
+
+function weeklyWorkspaceState() {
+  if (!window.WeeklyMode) return { on: false, ok: false, error: '周测模块未加载' };
+  const norm = WeeklyMode.normalizeWeeklyConfig(cfg.weekly || { enabled: false, questions: [] });
+  if (!norm.ok) return { on: true, ok: false, error: norm.error, norm };
+  const has = m => !!(m && ((m.text || '').trim() || (Array.isArray(m.files) && m.files.length)));
+  const bad = norm.enabled ? norm.questions.find(q => !q.materials || !has(q.materials.rubric) || (!has(q.materials.original) && !has(q.materials.answer))) : null;
+  return { on: norm.enabled, ok: norm.ok && !bad, error: bad ? `第${bad.no}题还缺原题/答案或评分标准` : '', norm };
 }
 
 function collectWsAssignment() {
@@ -12598,7 +12635,15 @@ function renderWorkspace() {
   renderWsAssignment();
   renderWsFiles();
   renderAuditLevel();
-  const checks = [
+  const weekly = weeklyWorkspaceState();
+  if ($('weeklyBox')) $('weeklyBox').open = weekly.on || !!($('weeklyBox').open);
+  if ($('wsWeeklyHint') && weekly.on) $('wsWeeklyHint').textContent = weekly.ok ? `周测已启用（${weekly.norm.questions.length} 题，独立留尾）` : weekly.error;
+  const checks = weekly.on ? [
+    [wsLoggedIn, '登录阅卷网站'],
+    [wsInfoConfirmed, '确认信息（周测按各题份数独立收集）'],
+    [weekly.ok, weekly.error || '周测各题材料与留尾配置'],
+    [cfg.aiMode === 'wbproxy', 'WorkBuddy 代理模式']
+  ] : [
     [wsLoggedIn, '登录阅卷网站'],
     [wsInfoConfirmed, '确认信息'],
     [hasFiles, '上传原题 / 答案 / 评分标准'],
@@ -12610,6 +12655,7 @@ function renderWorkspace() {
   }
   wsMarkStep($('wsCard4'), $('wsReadyState'), ready, ready ? '可以开始' : '待完成前面步骤');
   if ($('btnWsStart')) $('btnWsStart').disabled = !ready;
+  if ($('btnWsStart')) $('btnWsStart').textContent = weekly.on ? '开始周测过卷（逐题独立留尾）' : '开始过卷';
   reportLiveProgress();
 }
 
@@ -13619,6 +13665,8 @@ async function workspaceReread() {
 }
 
 async function workspaceStart() {
+  const weekly = weeklyWorkspaceState();
+  if (weekly.on) return workspaceStartWeekly(weekly);
   if (!wsLoggedIn) { toast('请先登录阅卷网站', true); return; }
   if (!wsInfoConfirmed) { toast('请先确认信息', true); return; }
   const hasQuestion = ((materials.original?.files || []).length > 0 || !!(materials.original?.text || '').trim()) || ((materials.answer?.files || []).length > 0);
@@ -13674,6 +13722,53 @@ async function workspaceStart() {
   toast('第4步：正在过卷取卷（只下载不判分）；过完卷后点主按钮「收集完成·分8路」复制指令唤醒 WorkBuddy 判分', false, 12000);
   // 收集期不派活、不需要评分会话心跳——runGradingLoop 内部 collectFirstOn() 会跳过WB闸直接过卷。
   if (!running) runGradingLoop();
+}
+
+async function workspaceStartWeekly(weekly) {
+  if (!weekly || !weekly.ok) { toast((weekly && weekly.error) || '周测配置不完整', true); return; }
+  if (!(wsLoggedIn || wsLoginReachedTaskList)) { toast('请先登录阅卷网站', true); return; }
+  if (!wsInfoConfirmed) { toast('请先确认信息', true); return; }
+  if (cfg.aiMode !== 'wbproxy') { toast('周测当前使用 WorkBuddy 代理模式，请先切换评分方式', true); return; }
+  if (!window.api.sessionNew || !window.api.sessionOpen) { toast('当前安装版不支持周测执行器，请更新安装版', true); return; }
+  cfg = collectConfig();
+  cfg.weekly = weekly.norm;
+  cfg.totalPapers = weekly.norm.questions.reduce((n, q) => n + Number(q.totalPapers), 0);
+  cfg.offline = cfg.offline || {};
+  cfg.offline.enabled = true;
+  cfg.offline.collectFirst = true;
+  await window.api.writeConfig(cfg);
+  siteAwaitTeacherStart = false; siteRecovering = false; siteHardSilent = true;
+  try { await window.api.siteSetSilent(true); } catch (e) {}
+  try { await window.api.siteHideWindow(); } catch (e) {}
+  let parentId = '';
+  try {
+    const parent = await window.api.sessionNew({ config: cfg, rubric: cfg.rubric || '' });
+    if (!parent || !parent.ok) { toast((parent && parent.error) || '创建周测父任务失败', true); return; }
+    parentId = parent.session.id;
+    const out = await WeeklyMode.collectQuestionsInOrder({
+      raw: cfg.weekly, parentId, parentConfig: cfg,
+      createChild: async (childCfg, q) => {
+        const r = await window.api.sessionNew({ config: childCfg, rubric: childCfg.rubric || '' });
+        if (!r || !r.ok) return { ok: false, error: (r && r.error) || `创建第${q.no}题子会话失败` };
+        currentSession = r.session; currentView = r.view; cfg = childCfg; running = false;
+        switchView('dashboard'); renderSession();
+        toast(`周测：开始第${q.no}题过卷（目标 ${childCfg.totalPapers - childCfg.offline.keepTail} 份，留尾 ${childCfg.offline.keepTail} 份）`, false, 7000);
+        return { ok: true, childId: r.session.id };
+      },
+      runChild: async () => { await runGradingLoop(); return { ok: true }; },
+      readChild: async () => { const sm = await window.api.sessionSummary(); return (sm && sm.records) || (sm && sm.session && sm.session.records) || []; },
+      onLane: lane => { if (lane && lane.ready) toast(`周测第${lane.no}题已收满 ${lane.collected}/${lane.target} 份（留尾 ${lane.keepTail}）`, false, 6000); }
+    });
+    try {
+      const ro = await window.api.sessionOpen(parentId);
+      if (ro && ro.ok) { currentSession = ro.session; currentView = ro.view; cfg = ro.config || cfg; }
+      await refreshSession();
+    } catch (e) {}
+    if (out && out.ok) toast('周测逐题过卷已全部完成；下一步接入逐题评分与写回', false, 10000);
+    else toast((out && out.error) || '周测过卷未全部完成，已完成部分保留在各自子会话', true, 10000);
+  } catch (e) {
+    toast('周测过卷失败：' + ((e && e.message) || e), true, 10000);
+  }
 }
 
 function setupAnnotationDrawing() {
@@ -13758,6 +13853,7 @@ function bindAll() {
   };
   if ($('btnWsReread')) $('btnWsReread').onclick = workspaceRereadWithSite;
   if ($('btnWsStart')) $('btnWsStart').onclick = workspaceStart;
+  if ($('btnWeeklySave')) $('btnWeeklySave').onclick = saveWeeklyEditor;
   // v405/F132：第4步「使用 API 接入」入口——展开面板、回填/输入 key、保存走 writeConfig
   function wsApiRefreshBase() {
     const port = Number((cfg && cfg.apiPort) || ($('wsApiPort') && $('wsApiPort').value) || 8901);

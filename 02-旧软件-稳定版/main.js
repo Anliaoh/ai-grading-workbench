@@ -11505,7 +11505,7 @@ ipcMain.handle('session-new', (e, payload) => {
   // advisor 挂 wait_phase.sh 永远只能 SAME 空挂，会话一断哨兵就永久停。
   // 写 trial 给哨兵一个明确起点（阶段推进时再写 tail 等）。
   try { writeAdvisorPhase('trial', { at: now.toISOString() }); } catch (e) {}
-  if (!(cfg.weeklyParent && cfg.weeklyParent.parentId)) {
+  if (!(cfg.weekly && cfg.weekly.enabled) && !(cfg.weeklyParent && cfg.weeklyParent.parentId)) {
     try {
       const merged = mergeAbandonedSameQuestionSessions(s);
       if (merged) {
