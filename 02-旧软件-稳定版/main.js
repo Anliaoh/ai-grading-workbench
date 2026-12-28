@@ -11505,13 +11505,15 @@ ipcMain.handle('session-new', (e, payload) => {
   // advisor 挂 wait_phase.sh 永远只能 SAME 空挂，会话一断哨兵就永久停。
   // 写 trial 给哨兵一个明确起点（阶段推进时再写 tail 等）。
   try { writeAdvisorPhase('trial', { at: now.toISOString() }); } catch (e) {}
-  try {
-    const merged = mergeAbandonedSameQuestionSessions(s);
-    if (merged) {
-      s.autoMergedAt = new Date().toISOString();
-      s.autoMergedRecords = merged;
-    }
-  } catch (e) {}
+  if (!(cfg.weeklyParent && cfg.weeklyParent.parentId)) {
+    try {
+      const merged = mergeAbandonedSameQuestionSessions(s);
+      if (merged) {
+        s.autoMergedAt = new Date().toISOString();
+        s.autoMergedRecords = merged;
+      }
+    } catch (e) {}
+  }
   saveSession(s);
   return { ok: true, session: s, view: buildView(s) };
 });
@@ -11782,7 +11784,17 @@ ipcMain.handle('weekly-plan', (e, payload) => {
   // 只读预检：按题返回独立的收集目标/当前进度。周测主循环尚未接管前绝不返回可启动状态。
   const s = currentSession();
   const raw = payload && payload.weekly ? payload.weekly : (s && s.config && s.config.weekly) || readConfig().weekly;
-  const plan = WeeklyMode.summarizeWeekly(raw, s ? s.records : []);
+  let sessions = [];
+  try {
+    if (fs.existsSync(SESSIONS_DIR)) {
+      for (const fn of fs.readdirSync(SESSIONS_DIR)) {
+        if (fn.endsWith('.json')) { const child = readJson(path.join(SESSIONS_DIR, fn), null); if (child) sessions.push(child); }
+      }
+    }
+  } catch (e) {}
+  const plan = s && s.config && s.config.weekly && s.config.weekly.enabled
+    ? WeeklyMode.aggregateWeeklyProgress(raw, s.id, sessions)
+    : WeeklyMode.summarizeWeekly(raw, s ? s.records : []);
   if (!plan.ok) return plan;
   if (!plan.enabled) return { ok: true, enabled: false, questions: [], lanes: [] };
   return {
@@ -11791,7 +11803,8 @@ ipcMain.handle('weekly-plan', (e, payload) => {
     lanes: plan.lanes.map(x => ({
       lane: x.lane, key: x.key, no: x.no, title: x.title, fullScore: x.fullScore,
       totalPapers: x.total, keepTail: x.keepTail, target: x.target, collected: x.collected,
-      read: x.read, ready: x.ready, scored: x.scored, pending: x.pending, written: x.written, tailReserved: x.tailReserved
+      read: x.read, ready: x.ready, scored: x.scored, pending: x.pending, written: x.written, tailReserved: x.tailReserved,
+      children: Array.isArray(x.children) ? x.children : []
     }))
   };
 });

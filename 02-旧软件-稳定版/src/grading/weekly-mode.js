@@ -180,6 +180,38 @@
     return { ok: true, enabled: true, lanes, overall, allCollected: lanes.every(x => x.ready) };
   }
 
+  // 周测由一题一个子会话持久化：汇总时只认明确登记到本父任务、且题号匹配的子会话。
+  // 不能把旧单题会话或其他周测任务的卷混进当前题；子会话里的卷也不复制进父会话。
+  function aggregateWeeklyProgress(raw, parentId, sessions) {
+    const cfg = normalizeWeeklyConfig(raw);
+    if (!cfg.ok) return cfg;
+    if (!cfg.enabled) return cfg;
+    const owner = cleanText(parentId);
+    if (!owner) return { ok: false, error: '周测缺少父任务标识' };
+    const allSessions = Array.isArray(sessions) ? sessions : [];
+    const records = [];
+    const children = new Map(cfg.questions.map(q => [q.key, []]));
+    for (const s of allSessions) {
+      if (!s || s.archived === true || !Array.isArray(s.records)) continue;
+      const link = s.config && s.config.weeklyParent;
+      if (!link || cleanText(link.parentId) !== owner) continue;
+      const key = questionKey(link.questionKey || link.questionNo || '');
+      if (!children.has(key)) continue;
+      children.get(key).push(String(s.id || ''));
+      for (const r of s.records) {
+        if (!r) continue;
+        // 即使子会话记录里没写 paperKey，也只按它登记的题号归档；若写了不同题号则拒绝混入。
+        const tagged = questionKey(r.paperKey || '');
+        if (tagged && tagged !== key) continue;
+        records.push({ ...r, paperKey: key });
+      }
+    }
+    const summary = summarizeWeekly(raw, records);
+    if (!summary.ok) return summary;
+    const lanes = summary.lanes.map(x => ({ ...x, children: (children.get(questionKey(x.key)) || []).slice() }));
+    return { ...summary, lanes, children: Object.fromEntries(children) };
+  }
+
   // 进程内单写者路由器：界面/过卷循环只投递事实，它只把事实放进所属题的格子。
   // 不直接碰 Electron、文件或网站；持久化和真站写回由后续适配层负责。
   function createWeeklyRouter(raw) {
@@ -226,5 +258,5 @@
     };
   }
 
-  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, admitPaper, childConfigForQuestion, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, createWeeklyRouter };
+  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, admitPaper, childConfigForQuestion, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, aggregateWeeklyProgress, createWeeklyRouter };
 });

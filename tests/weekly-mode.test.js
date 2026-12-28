@@ -129,3 +129,37 @@ test('周测每道题生成独立的单题配置，题目/答案/标准、份数
   // 不能用上一题或父配置的标准补齐空题。
   assert.equal(W.childConfigForQuestion({ ...parent, totalPapers: 79 }, { no: '19', rubric: '19细则' }).ok, false);
 });
+
+test('父任务只汇总自己名下且题号匹配的子会话，不混入旧单题、归档或不符卷', () => {
+  const raw = { enabled: true, questions: [
+    { no: '17', title: '17题', totalPapers: 3, keepTail: 1 },
+    { no: '18', title: '18题', totalPapers: 2, keepTail: 1 }
+  ] };
+  const mk = (id, parentId, key, records, extra = {}) => ({
+    id, records, ...extra,
+    config: { weeklyParent: parentId ? { parentId, questionKey: key, questionNo: key } : undefined }
+  });
+  const sessions = [
+    mk('child-17', 'P1', '17', [
+      { no: 'A1', siteSubmitState: 'submitted', offlineState: 'graded', offlineScore: 2 },
+      { no: 'A2', siteSubmitState: 'submitted', offlineState: 'rescored', offlineScore: 1, offlineProof: { kind: 'writeback' } },
+      { no: 'B1', siteSubmitState: 'submitted', paperKey: '18', offlineState: 'graded', offlineScore: 3 }
+    ]),
+    mk('child-18', 'P1', '18', [{ no: 'B1', siteSubmitState: 'submitted', offlineState: 'graded', offlineScore: 1 }]),
+    mk('old-single', '', '', [{ no: 'Z1', siteSubmitState: 'submitted', offlineState: 'graded', offlineScore: 6 }]),
+    mk('other-parent', 'P2', '17', [{ no: 'X1', siteSubmitState: 'submitted', offlineState: 'graded', offlineScore: 6 }]),
+    mk('archived-child', 'P1', '17', [{ no: 'Y1', siteSubmitState: 'submitted', offlineState: 'graded', offlineScore: 6 }], { archived: true })
+  ];
+  const out = W.aggregateWeeklyProgress(raw, 'P1', sessions);
+  assert.equal(out.ok, true);
+  assert.equal(out.lanes[0].collected, 2);
+  assert.equal(out.lanes[0].scored, 2);
+  assert.equal(out.lanes[0].written, 1);
+  assert.deepEqual(out.lanes[0].children, ['child-17']);
+  assert.equal(out.lanes[1].collected, 1);
+  assert.deepEqual(out.lanes[1].children, ['child-18']);
+  assert.equal(out.overall.collected, 3);
+  assert.equal(out.overall.written, 1);
+  assert.equal(out.allCollected, true);
+  assert.equal(W.aggregateWeeklyProgress(raw, '', sessions).ok, false);
+});
