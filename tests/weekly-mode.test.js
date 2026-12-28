@@ -40,3 +40,21 @@ test('周测题号/标准缺失或重复不会静默回退到一题模式', () =
   const q = W.normalizeWeeklyConfig({ enabled: true, questions: [{ no: '第17题' }, { no: '18' }] }).questions[0];
   assert.equal(W.routeResult(q, { no: 'A1', paperKey: '17' }, { no: 'A1', score: 0 }).ok, true);
 });
+
+test('过卷按卷面题目标题归属，拒绝未知题或别题标签', () => {
+  const q = W.normalizeWeeklyConfig({ enabled: true, questions }).questions[0];
+  const ok = W.admitPaper(q, { no: 'A1', paperTitle: '第17题' });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.record.paperKey, '17');
+  assert.equal(W.admitPaper(q, { no: 'A1', paperTitle: '第19题' }).code, 'paper-title-missing-or-unknown');
+  assert.equal(W.admitPaper(q, { no: 'A1', paperTitle: '第18题', paperKey: '18' }).code, 'question-mismatch');
+});
+
+test('写回载荷只携带所属题号、卷号和分数，不携带别题数据', () => {
+  const q = W.normalizeWeeklyConfig({ enabled: true, questions }).questions[1];
+  const rec = { no: 'B7', paperTitle: '第18题', paperKey: '18' };
+  const routed = W.toWriteback(q, rec, { no: 'B7', score: 10, questionKey: '17' });
+  assert.deepEqual(routed, { ok: true, questionKey: '18', questionNo: '18', payload: { no: 'B7', score: 10 } });
+  assert.equal(W.toWriteback(q, rec, { no: 'B7', score: 10, questionKey: '17' }).questionKey, '18');
+  assert.equal(W.toWriteback(q, { ...rec, paperKey: '17' }, { no: 'B7', score: 10 }).code, 'question-mismatch');
+});

@@ -49,6 +49,26 @@
     return '';
   }
 
+  // 过卷接到一份新原卷时先落在所属题；没有可识别题目标题的卷不能塞进任意一路。
+  function admitPaper(question, record) {
+    if (!question || !record) return { ok: false, code: 'missing' };
+    const ownKey = questionKey(question.key);
+    const already = questionKey(record.paperKey || '');
+    if (already) {
+      if (already !== ownKey) return { ok: false, code: 'question-mismatch' };
+      return { ok: true, record: { ...record, paperKey: question.key } };
+    }
+    if (!paperQuestionKey(record, [question])) return { ok: false, code: 'paper-title-missing-or-unknown' };
+    return { ok: true, record: { ...record, paperKey: question.key } };
+  }
+
+  // 给写回层的最后一道纯校验：带着别题 key 的结果必须被拒绝，不能只靠队列分路。
+  function toWriteback(question, record, result) {
+    const routed = routeResult(question, record, result);
+    if (!routed.ok) return routed;
+    return { ok: true, questionKey: routed.questionKey, questionNo: question.no, payload: { no: routed.no, score: routed.score } };
+  }
+
   // 每道题必须有自己的已收总数和留尾线。不能拿五题合计套用单一 keepTail。
   function collectionState(question, records) {
     const list = (Array.isArray(records) ? records : []).filter(r => r && questionKey(r.paperKey || '') === questionKey(question.key));
@@ -85,5 +105,5 @@
     return { ok: true, enabled: true, lanes: cfg.questions.map((q, i) => ({ lane: i + 1, question: q, ...collectionState(q, records) })) };
   }
 
-  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, collectionState, routeResult, buildWeeklyPlan };
+  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, admitPaper, collectionState, routeResult, toWriteback, buildWeeklyPlan };
 });
