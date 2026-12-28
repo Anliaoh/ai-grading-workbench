@@ -131,3 +131,49 @@ test('真实新建任务向导传入空配置时仍接回28份，并恢复正式
     assert.equal(h.merge({ id: 'later-different', config: { siteUrl: 'https://www.sipd.cn/', subject: '化学', selectedTaskNo: '20（3-4）' }, records: [] }), 0);
   } finally { h.cleanup(); }
 });
+
+test('智学同师同科同份数、examId为空时按卷内实际题号接回最新同题历史，不接错题或别的老师', () => {
+  const h = harness();
+  try {
+    const cfg = { siteUrl: 'https://www.zhixue.com/', subject: '生物学', teacher: '教师D', totalPapers: 79 };
+    const old17 = {
+      id: 'old-zx-17', phase: 'trial', createdAt: '2026-12-24T11:00:50.831Z',
+      config: { ...cfg, selectedTaskNo: '18', examTaskId: 'old-zx-17' },
+      records: Array.from({ length: 79 }, (_, i) => ({ no: '17-' + i, paperTitle: '第17题', score: 3, offlineState: 'rescored' }))
+    };
+    const old18 = {
+      id: 'old-zx-18', phase: 'trial', createdAt: '2026-12-24T12:45:37.832Z',
+      config: { ...cfg, selectedTaskNo: '18', examTaskId: 'old-zx-17' },
+      records: Array.from({ length: 79 }, (_, i) => ({ no: '18-' + i, paperTitle: '第18题', score: 2, offlineState: 'rescored' }))
+    };
+    const wrongTeacher = {
+      id: 'other-teacher', phase: 'trial', createdAt: '2026-12-24T13:45:37.832Z',
+      config: { ...cfg, teacher: '教师E', selectedTaskNo: '17', examTaskId: 'other-teacher' },
+      records: [{ no: 'x-1', paperTitle: '第17题', score: 3 }]
+    };
+    h.put(old17); h.put(old18); h.put(wrongTeacher);
+    const next = fresh('new-zx-17', { ...cfg, selectedTaskNo: '17', assignment: [{ no: '17', fullScore: 0 }], siteReadCount: 0 });
+    assert.equal(h.merge(next), 79);
+    assert.ok(next.records.every(r => r.paperTitle === '第17题'));
+    assert.equal(next.examTaskId, 'old-zx-17');
+    assert.equal(next.config.examTaskId, 'old-zx-17');
+    const read = id => JSON.parse(fs.readFileSync(path.join(h.base, 'sessions', id + '.json'), 'utf8'));
+    assert.equal(read('old-zx-17').mergedInto, 'new-zx-17');
+    assert.equal(read('old-zx-17').archived, true);
+    assert.equal(read('old-zx-18').archived, undefined);
+    assert.equal(read('other-teacher').archived, undefined);
+  } finally { h.cleanup(); }
+});
+
+test('智学宽松补回只接最新一份同题候选，避免两轮同题记录重复相加', () => {
+  const h = harness();
+  try {
+    const cfg = { siteUrl: 'https://www.zhixue.com/', subject: '生物学', teacher: '教师D', totalPapers: 79, selectedTaskNo: '17', examTaskId: '' };
+    h.put({ id: 'older-same', phase: 'trial', createdAt: '2026-12-23T00:00:00.000Z', config: { ...cfg, examTaskId: 'exam-shared' }, records: [{ no: 'a', paperTitle: '第17题', score: 3 }] });
+    h.put({ id: 'newer-same', phase: 'trial', createdAt: '2026-12-24T00:00:00.000Z', config: { ...cfg, examTaskId: 'exam-shared' }, records: [{ no: 'b', paperTitle: '第17题', score: 4 }] });
+    const next = fresh('fresh-same', cfg);
+    assert.equal(h.merge(next), 1);
+    assert.equal(next.records[0].no, 'b');
+    assert.equal(next.examTaskId, 'exam-shared');
+  } finally { h.cleanup(); }
+});

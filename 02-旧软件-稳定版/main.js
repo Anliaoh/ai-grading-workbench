@@ -10538,6 +10538,17 @@ function currentSession() {
   const cur = readJson(CURRENT_FILE, null);
   if (!cur || !cur.id) return null;
   const s = hydrateSessionImages(readJson(sessionPath(cur.id), null));
+  if (s && !s.archived && !s.imported && !(Array.isArray(s.records) && s.records.length)) {
+    // 旧版新建会话时没认出同场智学历史；启动/恢复时再补一次，不要求老师重新建任务。
+    try {
+      const merged = mergeAbandonedSameQuestionSessions(s);
+      if (merged) {
+        s.autoMergedAt = new Date().toISOString();
+        s.autoMergedRecords = merged;
+        saveSession(s);
+      }
+    } catch (e) {}
+  }
   if (s && repairOfflineFlags(s)) writeJson(sessionPath(s.id), sessionForDisk(s));
   return s;
 }
@@ -11327,6 +11338,7 @@ function mergeAbandonedSameQuestionSessions(s) {
       const explicitCarry = o.carryoverPending === true && !o.carryoverConsumedAt;
       let acceptedTitles = null;
       let carry = null;
+      let looseZhixue = false;
       if (explicitCarry) {
         const oc = o.config || {};
         const cq = String(o.carryoverQuestion || oc.selectedTaskNo || '').trim();
@@ -11339,27 +11351,57 @@ function mergeAbandonedSameQuestionSessions(s) {
         carry = { oc, cq };
       } else {
         if (!q) continue;
-        if (!examId || String(oc.examTaskId || '').trim() !== examId) continue;
         if (o.archived || o.phase === 'done') continue;
+        const oldExamId = String(oc.examTaskId || '').trim();
+        if (!examId || oldExamId !== examId) {
+          // 智学历史补回：旧版本把题号写进了 config.selectedTaskNo，却把 examTaskId
+          // 留空/错绑；此时不能因为 examId 不相等就放弃接回，否则旧79份留在历史里、
+          // 新会话显示0份，老师会误以为还要重新过卷。只在同站、同科、同师、同总份数
+          // 全部一致时放宽，并仍以每份卷子的 paperTitle 严格核对实际题号；最终只接
+          // 最新一份匹配的活跃会话，绝不把不同老师/不同考试的卷混在一起。
+          const oldHost = siteHostOf(oc.siteUrl);
+          const curTeacher = String(s.config.teacher || s.config.teacherName || '').trim();
+          const oldTeacher = String(oc.teacher || oc.teacherName || '').trim();
+          const sameTotals = Number(s.config.totalPapers) > 0 && Number(oc.totalPapers) === Number(s.config.totalPapers);
+          if (curHost !== 'zhixue.com' || oldHost !== 'zhixue.com') continue;
+          if (!curSubject || String(oc.subject || '').trim() !== curSubject) continue;
+          if (!curTeacher || oldTeacher !== curTeacher) continue;
+          if (!sameTotals) continue;
+          looseZhixue = true;
+        }
         acceptedTitles = acceptedFor(q);
       }
       // 旧会话的 selectedTaskNo 可能被全局配置后来改写过，不能单独信它；
       // 以各卷保存的题目标题判断它究竟属于哪一题（第18题不能补进第19题）。
       const titles = new Set(o.records.map(r => String((r && r.paperTitle) || '').trim()).filter(Boolean));
       if (!titles.size || [...titles].some(t => !acceptedTitles.has(t))) continue;
-      candidates.push({ o, fn, explicitCarry, carry });
+      candidates.push({ o, fn, explicitCarry, carry, looseZhixue });
     }
     candidates.sort((a, b) => String(a.o.createdAt || '').localeCompare(String(b.o.createdAt || '')));
+    let selected = candidates;
+    if (!candidates.some(c => c.explicitCarry || !c.looseZhixue)) {
+      // 仅在没有任何同 examId 的严格候选时，采用最新一份同场同题旧会话。
+      const newest = candidates[candidates.length - 1];
+      selected = newest ? [newest] : [];
+    }
     let added = 0;
     let adoptedMeta = false;
     const have = new Set((s.records || []).map(r => String((r && r.no) || '')).filter(Boolean));
     const dstImgDir = sessionImagesDirFor(s.id);
-    for (const { o, fn, explicitCarry, carry } of candidates) {
+    for (const { o, fn, explicitCarry, carry, looseZhixue } of selected) {
       const eligible = explicitCarry
         ? o.records.filter(r => r && r.no && r.siteSubmitState === 'submitted' && r.offlineState === 'wait' && Number(r.score) === 0)
         : o.records.filter(r => r && r.no);
       const add = eligible.filter(r => !have.has(String(r.no)));
       if (!add.length) continue;
+      if (looseZhixue && !adoptedMeta) {
+        const oldExam = String((o.config && o.config.examTaskId) || '').trim();
+        if (oldExam) {
+          s.config.examTaskId = oldExam;
+          s.examTaskId = oldExam;
+        }
+        adoptedMeta = true;
+      }
       if (explicitCarry && curEmpty && !adoptedMeta) {
         // 只从明确交接的旧任务恢复正式新任务的题/科/老师/核对份数等上下文。
         // 成绩记录仍按上面的严格白名单复制；不清空账号配置，不把别的普通归档卷带进来。
@@ -11813,6 +11855,16 @@ ipcMain.handle('session-open', (e, id) => {
   if (!fs.existsSync(file)) return { ok: false, error: '这条历史记录不存在' };
   const s = readJson(file, null);
   if (!s || !s.id) return { ok: false, error: '历史记录已损坏' };
+  if (!s.archived && !s.imported && !(Array.isArray(s.records) && s.records.length)) {
+    try {
+      const merged = mergeAbandonedSameQuestionSessions(s);
+      if (merged) {
+        s.autoMergedAt = new Date().toISOString();
+        s.autoMergedRecords = merged;
+        saveSession(s);
+      }
+    } catch (e) {}
+  }
   writeJson(CURRENT_FILE, { id: s.id });
   // 配置跟着会话走（网址、科目、份数），否则切过去还是上一任务的配置
   writeJson(CONFIG_FILE, normalizeConfig(s.config || readConfig()));
