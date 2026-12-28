@@ -212,6 +212,37 @@
     return { ...summary, lanes, children: Object.fromEntries(children) };
   }
 
+  // 逐题启动独立子会话。依赖由渲染层注入；只有上一题确实收满自己的 target 才开下一题，
+  // 断线/暂停中途返回时保留已完成的子会话，不重开覆盖，也不把未完成说成成功。
+  async function collectQuestionsInOrder(opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const cfg = normalizeWeeklyConfig(o.raw);
+    if (!cfg.ok) return cfg;
+    if (!cfg.enabled) return cfg;
+    if (typeof o.createChild !== 'function' || typeof o.runChild !== 'function' || typeof o.readChild !== 'function') {
+      return { ok: false, error: '周测收集执行器缺少运行时接口' };
+    }
+    const lanes = [];
+    for (const q of cfg.questions) {
+      const built = childConfigForQuestion(o.parentConfig || {}, q, o.parentId);
+      if (!built.ok) return { ok: false, error: built.error, lanes };
+      let created;
+      try { created = await o.createChild(built.config, q); } catch (e) { created = { ok: false, error: String(e && e.message || e) }; }
+      if (!created || !created.ok) return { ok: false, reason: 'create-child-failed', error: (created && created.error) || '创建周测子会话失败', lanes };
+      const childId = created.childId || (created.session && created.session.id) || '';
+      let ran;
+      try { ran = await o.runChild(created, q); } catch (e) { ran = { ok: false, error: String(e && e.message || e) }; }
+      let records = [];
+      try { records = await o.readChild(created, q); } catch (e) { records = []; }
+      const own = collectionState(q, (Array.isArray(records) ? records : []).map(r => ({ ...r, paperKey: q.key })));
+      const lane = { lane: lanes.length + 1, key: q.key, no: q.no, childId, collected: own.collected, target: own.target, total: own.total, keepTail: own.keepTail, read: own.read, ready: own.ready, runOk: !ran || ran.ok !== false, error: (ran && ran.error) || '' };
+      lanes.push(lane);
+      if (typeof o.onLane === 'function') { try { await o.onLane(lane); } catch (e) {} }
+      if (!own.ready) return { ok: false, reason: own.collected > 0 ? 'collection-interrupted' : 'not-collected', error: lane.error || `第${q.no}题尚未收满`, lanes };
+    }
+    return { ok: true, allCollected: true, lanes };
+  }
+
   // 进程内单写者路由器：界面/过卷循环只投递事实，它只把事实放进所属题的格子。
   // 不直接碰 Electron、文件或网站；持久化和真站写回由后续适配层负责。
   function createWeeklyRouter(raw) {
@@ -258,5 +289,5 @@
     };
   }
 
-  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, admitPaper, childConfigForQuestion, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, aggregateWeeklyProgress, createWeeklyRouter };
+  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, admitPaper, childConfigForQuestion, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, aggregateWeeklyProgress, collectQuestionsInOrder, createWeeklyRouter };
 });

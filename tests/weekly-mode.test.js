@@ -163,3 +163,49 @@ test('父任务只汇总自己名下且题号匹配的子会话，不混入旧�
   assert.equal(out.allCollected, true);
   assert.equal(W.aggregateWeeklyProgress(raw, '', sessions).ok, false);
 });
+
+test('周测收集按题依次建立独立子会话，前题收满才开下一题，汇总各自留尾', async () => {
+  const raw = { enabled: true, questions: [
+    { no: '17', title: '17题', totalPapers: 4, keepTail: 1, rubric: '17标准' },
+    { no: '18', title: '18题', totalPapers: 3, keepTail: 1, rubric: '18标准' }
+  ] };
+  const parent = { teacher: '教师D', totalPapers: 99, offline: { keepTail: 9, lanes: 8 } };
+  const created = [];
+  const out = await W.collectQuestionsInOrder({
+    raw, parentId: 'P1', parentConfig: parent,
+    async createChild(config) {
+      const id = 'child-' + config.selectedTaskNo;
+      created.push({ id, config, records: [] });
+      return { ok: true, childId: id };
+    },
+    async runChild(child) {
+      const row = created.find(x => x.id === child.childId);
+      const n = row.config.totalPapers - row.config.offline.keepTail;
+      for (let i = 0; i < n; i++) row.records.push({ no: row.config.selectedTaskNo + '-' + i, siteSubmitState: 'submitted', collectCount: i + 1 });
+      return { ok: true };
+    },
+    async readChild(child) { return created.find(x => x.id === child.childId).records; }
+  });
+  assert.equal(out.ok, true);
+  assert.deepEqual(out.lanes.map(x => [x.key, x.childId, x.collected, x.target]), [['17', 'child-17', 3, 3], ['18', 'child-18', 2, 2]]);
+  assert.deepEqual(created.map(x => [x.config.selectedTaskNo, x.config.offline.keepTail, x.config.rubric]), [['17', 1, '17标准'], ['18', 1, '18标准']]);
+});
+
+test('周测收集遇断线未收满即停，不启动后面的题，也不报全部成功', async () => {
+  const raw = { enabled: true, questions: [
+    { no: '17', totalPapers: 4, keepTail: 1, rubric: '17标准' },
+    { no: '18', totalPapers: 3, keepTail: 1, rubric: '18标准' }
+  ] };
+  const calls = [];
+  const out = await W.collectQuestionsInOrder({
+    raw, parentId: 'P1', parentConfig: {},
+    async createChild(config) { calls.push(config.selectedTaskNo); return { ok: true, childId: 'c' + config.selectedTaskNo }; },
+    async runChild() { return { ok: false, error: '请重新连接阅卷网站' }; },
+    async readChild() { return [{ no: 'a', siteSubmitState: 'submitted' }]; }
+  });
+  assert.equal(out.ok, false);
+  assert.equal(out.reason, 'collection-interrupted');
+  assert.deepEqual(calls, ['17']);
+  assert.equal(out.lanes.length, 1);
+  assert.equal(out.lanes[0].ready, false);
+});
