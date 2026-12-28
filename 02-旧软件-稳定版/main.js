@@ -23,6 +23,7 @@ const RecheckResultReader = require('./src/grading/recheck-result-reader.js');
 const RecordsPackage = require('./src/records/package.js');
 const SiteAdapters = require('./src/site-adapters/index.js');
 const TaskSelection = require('./src/task-selection.js');
+const WeeklyMode = require('./src/grading/weekly-mode.js');
 const SiteOperationQueue = require('./src/site-operation-queue.js');
 
 // 回写、老师回评、尾卷直判共用同一个主进程队列；不能只依赖渲染层 TailLease。
@@ -1994,6 +1995,8 @@ const DEFAULT_CONFIG = {
   },
   assignment: [],
   assignmentConfirmed: false,
+  // 周测属于同一场考试内的多道独立题。默认关闭；每题的标准、总量、留尾独立保存。
+  weekly: { enabled: false, questions: [] },
   // 多通道：复核几路、离线批改几路（1~6）。默认 4：一份中位 34 秒，4 路并行才压得住网站换卷速度。
   recheckLanes: 4,
   // 离线并行批改（老师 2026-11-30 定：默认开启 8 路）
@@ -2289,6 +2292,10 @@ function normalizeConfig(raw) {
   const cfg = TaskSelection.normalizeConfig({ ...DEFAULT_CONFIG, ...(raw || {}) });
   // offline 是嵌套对象：老配置里没有或被写残（只有 enabled）时补齐，别让 lanes/batchSize 变 undefined
   cfg.offline = { ...DEFAULT_CONFIG.offline, ...((raw && raw.offline) || {}) };
+  const weekly = WeeklyMode.normalizeWeeklyConfig(raw && raw.weekly);
+  // 坏配置不能悄悄退回成普通单题去打分；保留开关为开并记录错误，启动前由界面/主进程拦截。
+  cfg.weekly = weekly.ok ? { enabled: !!weekly.enabled, questions: weekly.questions || [] }
+    : { enabled: true, questions: [], error: weekly.error };
   return cfg;
 }
 
