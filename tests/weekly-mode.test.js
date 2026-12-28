@@ -100,3 +100,32 @@ test('周测内存单写者只接受所属题卷号的结果，重复或错题�
   assert.deepEqual(router.pendingWriteback('18').list, [{ no: 'B1', score: 4 }]);
   assert.deepEqual(router.snapshot().lanes.map(x => [x.key, x.registered, x.results]), [['17', 1, 0], ['18', 1, 1]]);
 });
+
+test('周测每道题生成独立的单题配置，题目/答案/标准、份数和留尾不串题', () => {
+  const parent = {
+    teacher: '教师D', totalPapers: 400, keepTail: 99,
+    materials: { original: { text: '旧题目' }, answer: { text: '旧答案' }, rubric: { text: '旧标准' } },
+    offline: { enabled: true, lanes: 8, batchSize: 30, keepTail: 99, collectFirst: false }
+  };
+  const q17 = { no: '17', title: '17题', totalPapers: 79, keepTail: 2, fullScore: 6, rubric: '17细则', materials: { original: { text: '17原题', files: [{ name: '17题.png', path: 'D:/17.png', text: 'OCR17' }] }, answer: { text: '17答案' } } };
+  const q18 = { no: '18', title: '18题', totalPapers: 80, keepTail: 3, fullScore: 12, rubric: '18细则', materials: { original: { text: '18原题' }, answer: { text: '18答案' }, rubric: { files: [{ name: '18标准.pdf', path: 'D:/18.pdf', text: 'OCR18' }] } } };
+  for (const raw of [q17, q18]) assert.equal(W.normalizeWeeklyConfig({ enabled: true, questions: [q17, q18] }).ok, true);
+  const a = W.childConfigForQuestion(parent, q17, 'weekly-1');
+  const b = W.childConfigForQuestion(parent, q18, 'weekly-1');
+  assert.equal(a.ok, true); assert.equal(b.ok, true);
+  assert.equal(a.config.selectedTaskNo, '17'); assert.equal(b.config.selectedTaskNo, '18');
+  assert.equal(a.config.totalPapers, 79); assert.equal(b.config.totalPapers, 80);
+  assert.equal(a.config.offline.keepTail, 2); assert.equal(b.config.offline.keepTail, 3);
+  assert.equal(a.config.offline.collectFirst, true);
+  assert.equal(a.config.offline.lanes, 8); assert.equal(a.config.teacher, '教师D');
+  assert.equal(a.config.weekly.enabled, false);
+  assert.deepEqual(a.config.materials.original, { text: '17原题', files: [{ name: '17题.png', path: 'D:/17.png', text: 'OCR17' }] });
+  assert.equal(a.config.materials.rubric.text, '17细则'); assert.equal(b.config.materials.rubric.text, '18细则');
+  assert.equal(b.config.materials.rubric.files[0].text, 'OCR18');
+  assert.equal(a.config.rubric, '17细则'); assert.equal(b.config.rubric, '18细则');
+  assert.deepEqual(a.config.weeklyParent, { parentId: 'weekly-1', questionKey: '17', questionNo: '17' });
+  assert.equal(a.config.materials.original.files[0] !== q17.materials.original.files[0], true);
+  assert.notDeepEqual(a.config.materials, b.config.materials);
+  // 不能用上一题或父配置的标准补齐空题。
+  assert.equal(W.childConfigForQuestion({ ...parent, totalPapers: 79 }, { no: '19', rubric: '19细则' }).ok, false);
+});

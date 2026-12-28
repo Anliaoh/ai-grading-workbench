@@ -35,7 +35,8 @@
         original: cleanText(q.original),
         originalFiles: Array.isArray(q.originalFiles) ? q.originalFiles.slice() : [],
         answerFiles: Array.isArray(q.answerFiles) ? q.answerFiles.slice() : [],
-        rubricFiles: Array.isArray(q.rubricFiles) ? q.rubricFiles.slice() : []
+        rubricFiles: Array.isArray(q.rubricFiles) ? q.rubricFiles.slice() : [],
+        materials: cleanMaterials(q.materials)
       });
     }
     if (questions.length < 2) return { ok: false, error: '周测至少需要两道题' };
@@ -47,6 +48,60 @@
     const title = cleanText(record && record.paperTitle);
     for (const q of questions) if (title === q.title || questionKey(title) === questionKey(q.no)) return q.key;
     return '';
+  }
+
+  function textValue(value) { return typeof value === 'string' ? value : ''; }
+  function fileList(value) {
+    return Array.isArray(value) ? value.map(f => (typeof f === 'string' ? { name: f, path: f } : (f && typeof f === 'object' ? { ...f } : null))).filter(Boolean) : [];
+  }
+  // 每道题的题目、参考答案、评分细则分别复制到单题会话自己的 materials。
+  // 不能把周测总材料或上一题的 rubric 带进下一题；文件对象也按值复制，避免原对象被后续解析污染。
+  function materialSection(text, files) {
+    return { text: textValue(text), files: fileList(files) };
+  }
+  function cleanMaterials(value) {
+    const raw = value && typeof value === 'object' ? value : {};
+    return {
+      original: materialSection(raw.original && raw.original.text, raw.original && raw.original.files),
+      answer: materialSection(raw.answer && raw.answer.text, raw.answer && raw.answer.files),
+      rubric: materialSection(raw.rubric && raw.rubric.text, raw.rubric && raw.rubric.files)
+    };
+  }
+  function childConfigForQuestion(parentCfg, rawQuestion, parentId) {
+    const parent = parentCfg && typeof parentCfg === 'object' ? parentCfg : {};
+    const raw = rawQuestion && typeof rawQuestion === 'object' ? rawQuestion : {};
+    // 只校验这一题，允许配置里先保存一道题；运行完整周测仍由 normalizeWeeklyConfig 要求 >=2 题。
+    const probe = normalizeWeeklyConfig({ enabled: true, questions: [{ ...raw }, { no: '__weekly_probe__' }] });
+    if (!probe.ok) return probe;
+    const q = probe.questions[0];
+    const supplied = raw.materials && typeof raw.materials === 'object' ? raw.materials : {};
+    const original = materialSection(q.original || supplied.original && supplied.original.text, q.originalFiles.length ? q.originalFiles : supplied.original && supplied.original.files);
+    const answer = materialSection(q.answer || supplied.answer && supplied.answer.text, q.answerFiles.length ? q.answerFiles : supplied.answer && supplied.answer.files);
+    const rubric = materialSection(q.rubric || supplied.rubric && supplied.rubric.text, q.rubricFiles.length ? q.rubricFiles : supplied.rubric && supplied.rubric.files);
+    const allFiles = [...original.files, ...answer.files, ...rubric.files];
+    // 份数缺失不能继承主任务的合计份数（那会把五题合计当成这一题的份数）。
+    const total = q.totalPapers;
+    if (!(total > 0)) return { ok: false, error: `周测第${q.no}题缺少全卷份数` };
+    const keepTail = Math.min(total, Math.max(0, Number(q.keepTail) || 0));
+    return {
+      ok: true,
+      config: {
+        ...parent,
+        selectedTaskNo: q.no,
+        assignment: [{ no: q.no, title: q.title, fullScore: q.fullScore == null ? 0 : q.fullScore }],
+        assignmentConfirmed: true,
+        totalPapers: total,
+        totalPinned: total > 0,
+        materials: {
+          all: { text: '', files: allFiles },
+          original, answer, rubric
+        },
+        rubric: rubric.text,
+        offline: { ...(parent.offline && typeof parent.offline === 'object' ? parent.offline : {}), enabled: true, collectFirst: true, keepTail },
+        weekly: { enabled: false, questions: [] },
+        weeklyParent: { parentId: cleanText(parentId), questionKey: q.key, questionNo: q.no }
+      }
+    };
   }
 
   // 过卷接到一份新原卷时先落在所属题；没有可识别题目标题的卷不能塞进任意一路。
@@ -171,5 +226,5 @@
     };
   }
 
-  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, admitPaper, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, createWeeklyRouter };
+  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, admitPaper, childConfigForQuestion, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, createWeeklyRouter };
 });
