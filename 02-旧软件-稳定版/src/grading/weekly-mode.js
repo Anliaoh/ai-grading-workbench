@@ -105,5 +105,25 @@
     return { ok: true, enabled: true, lanes: cfg.questions.map((q, i) => ({ lane: i + 1, question: q, ...collectionState(q, records) })) };
   }
 
-  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, admitPaper, collectionState, routeResult, toWriteback, buildWeeklyPlan };
+  // 周测看板：进度只认带所属题 key 的记录；一题的评分/写回绝不能计入另一题。
+  function summarizeWeekly(raw, records) {
+    const plan = buildWeeklyPlan(raw, records);
+    if (!plan.ok || !plan.enabled) return plan;
+    const list = Array.isArray(records) ? records : [];
+    const lanes = plan.lanes.map(({ lane, question, ...state }) => {
+      const own = list.filter(r => r && questionKey(r.paperKey || '') === questionKey(question.key));
+      const written = own.filter(r => r.offlineState === 'rescored' && r.offlineProof && r.offlineProof.kind === 'writeback').length;
+      const scored = own.filter(r => (r.offlineState === 'graded' || r.offlineState === 'rescored') && Number.isFinite(Number(r.offlineScore))).length;
+      const pending = own.filter(r => r.offlineState === 'graded').length;
+      const tailReserved = own.filter(r => r.siteSubmitState !== 'submitted').length;
+      return { lane, key: question.key, no: question.no, title: question.title, ...state, tailReserved, scored, pending, written };
+    });
+    const overall = lanes.reduce((a, x) => ({
+      target: a.target + x.target, collected: a.collected + x.collected, scored: a.scored + x.scored,
+      pending: a.pending + x.pending, written: a.written + x.written, tailReserved: a.tailReserved + x.tailReserved
+    }), { target: 0, collected: 0, scored: 0, pending: 0, written: 0, tailReserved: 0 });
+    return { ok: true, enabled: true, lanes, overall, allCollected: lanes.every(x => x.ready) };
+  }
+
+  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, admitPaper, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly };
 });

@@ -58,3 +58,29 @@ test('写回载荷只携带所属题号、卷号和分数，不携带别题数�
   assert.equal(W.toWriteback(q, rec, { no: 'B7', score: 10, questionKey: '17' }).questionKey, '18');
   assert.equal(W.toWriteback(q, { ...rec, paperKey: '17' }, { no: 'B7', score: 10 }).code, 'question-mismatch');
 });
+
+test('周测看板按题独立统计已收、已判、待写回、已写回和留尾保留', () => {
+  const raw = { enabled: true, questions: [{ no: '17', totalPapers: 3, keepTail: 1 }, { no: '18', totalPapers: 2, keepTail: 1 }] };
+  const recs = [
+    { no: 'A1', paperKey: '17', siteSubmitState: 'submitted', offlineState: 'rescored', offlineScore: 2, offlineProof: { kind: 'writeback' } },
+    { no: 'A2', paperKey: '17', siteSubmitState: 'submitted', offlineState: 'graded', offlineScore: 3 },
+    { no: 'A3', paperKey: '17', siteSubmitState: 'collecting' },
+    { no: 'B1', paperKey: '18', siteSubmitState: 'submitted', offlineState: 'graded', offlineScore: 1 }
+  ];
+  const out = W.summarizeWeekly(raw, recs);
+  assert.equal(out.ok, true);
+  assert.deepEqual(out.lanes[0], { lane: 1, key: '17', no: '17', title: '第17题', collected: 2, read: 0, total: 3, keepTail: 1, target: 2, ready: true, tailReserved: 1, scored: 2, pending: 1, written: 1 });
+  assert.equal(out.lanes[1].collected, 1);
+  assert.equal(out.lanes[1].scored, 1);
+  assert.equal(out.lanes[1].written, 0);
+  assert.equal(out.overall.target, 3);
+  assert.equal(out.overall.collected, 3);
+  assert.equal(out.allCollected, true);
+});
+
+test('周测看板拒绝无题目标识的记录，不把未知卷算到任何题', () => {
+  const raw = { enabled: true, questions: [{ no: '17', totalPapers: 2, keepTail: 1 }, { no: '18', totalPapers: 2, keepTail: 1 }] };
+  const out = W.summarizeWeekly(raw, [{ no: 'A1', siteSubmitState: 'submitted', offlineState: 'graded', offlineScore: 2 }]);
+  assert.equal(out.overall.collected, 0);
+  assert.equal(out.allCollected, false);
+});
