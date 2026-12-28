@@ -5869,6 +5869,7 @@ function renderSession() {
       ? ((cfg && cfg.apiKey) ? '【二评已就绪】独立 AI 已配置：点主按钮开始二评，结果会自动收回来' : '【二评已就绪】请先配置独立 AI 的接口、密钥和模型，再点主按钮开始二评')
       : '【二评已就绪】请重开一个 WorkBuddy 会话 → 点主按钮复制复核指令 → 粘贴派新代理复核（不连 WB 也能点主按钮看提示）')
     : [sessionTaskLabel(currentSession), (apiModeNow() && !apiAutoMode && /判分中/.test(cv.statusLabel || '')) ? '独立 AI 待启动' : (cv.statusLabel || v.phaseLabel), progressText].filter(Boolean).join(' · ');
+  renderWeeklyParentSummary();
   // 归档横幅：明确告诉老师成绩只读、网站已断开、待办已清空
   if ($('archiveBanner')) {
     $('archiveBanner').hidden = !v.archived;
@@ -12657,6 +12658,33 @@ function renderWorkspace() {
   if ($('btnWsStart')) $('btnWsStart').disabled = !ready;
   if ($('btnWsStart')) $('btnWsStart').textContent = weekly.on ? '开始周测过卷（逐题独立留尾）' : '开始过卷';
   reportLiveProgress();
+}
+
+let _weeklySummarySeq = 0;
+async function renderWeeklyParentSummary() {
+  const box = $('weeklySummary');
+  if (!box) return;
+  const plan = cfg && cfg.weekly;
+  if (!currentSession || !plan || !plan.enabled || !window.api.weeklyPlan) { box.hidden = true; return; }
+  const seq = ++_weeklySummarySeq;
+  const sid = currentSession.id;
+  try {
+    const res = await window.api.weeklyPlan({ parentId: sid });
+    if (seq !== _weeklySummarySeq || !currentSession || currentSession.id !== sid) return;
+    if (!res || !res.ok || !res.enabled) { box.hidden = true; return; }
+    const lanes = Array.isArray(res.lanes) ? res.lanes : [];
+    box.hidden = false;
+    box.innerHTML = '';
+    const title = document.createElement('div');
+    title.innerHTML = '<b>周测各题独立进度</b>';
+    box.appendChild(title);
+    lanes.forEach(lane => {
+      const row = document.createElement('div');
+      const state = lane.ready ? '已收满' : (lane.collected > 0 ? '收集中/已中断' : '待过卷');
+      row.textContent = `第${lane.no}题（满分${lane.fullScore ?? '—'}）：已收 ${lane.collected}/${lane.target}，留尾 ${lane.keepTail} · ${state} · 已判 ${lane.scored}，待写回 ${lane.pending}，已写回 ${lane.written}`;
+      box.appendChild(row);
+    });
+  } catch (e) { if (seq === _weeklySummarySeq) box.hidden = true; }
 }
 
 function renderWsFiles() {
