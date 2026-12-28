@@ -379,7 +379,7 @@ function canonicalView(v) {
   const finalDone = ledger ? ledger.effectiveFinalDone : localFinalDone;
   const todo = ledger ? ledger.effectiveTodo : localTodo;
   const tailPending = ledger ? ledger.effectiveTailPending : localTailPending;
-  return {
+  const out = {
     total, passed: Number(o.passed) || 0,
     judged: offlineAny ? Math.max(0, Number(off.total || 0) - queued) : Number(o.done) || 0,
     localFinalDone, finalDone, todo, queued, awaitingRescore, awaitingTeacher, unscoredTeacher,
@@ -604,7 +604,7 @@ function collectConfig() {
   materials.answer.text = $('matAnswerText').value;
   materials.rubric.text = $('rubricText').value;
   assignment = collectAssignment();
-  return {
+  const out = {
     ...cfg,
     subject: $('profSubject').value.trim(),
     teacher: $('profTeacher').value.trim(),
@@ -640,6 +640,9 @@ function collectConfig() {
     assignment: JSON.parse(JSON.stringify(assignment)),
     assignmentConfirmed: $('assignmentConfirm').checked
   };
+  // 单题任务的手填题号与 selectedTaskNo 必须来自同一份选择；否则网站默认打开
+  // 第17题时会拿着过期 selectedTaskNo 去开第19题，甚至把19覆盖成17。
+  return TaskSelection.normalizeConfig(out);
 }
 
 function switchAiMode() {
@@ -1011,9 +1014,14 @@ async function readSiteAssignment(reuseOpenWindow = false) {
   // 锁住会让 task-info 的461永远同步不进 config（老师 23:08 实测「还是487」的根因）。
   const isTaskListRead = !!found.taskList;
   const freshTotal = Number(found.totalPapers) || 0;
+  const chosenQuestionNo = TaskSelection.canonicalSelectedTaskNo(cfg);
+  const siteQuestionNo = TaskSelection.cleanNo(((found.items || []).find(x => TaskSelection.cleanNo(x && x.no) && TaskSelection.cleanNo(x.no) !== '总分') || {}).no);
+  // 自动登录/窗口恢复会读回网站默认打开的第一题。单题任务已有老师明确选择时，
+  // 该默认页既不能覆盖题号/满分，也不能把它的进度/分发量算到另一道题头上。
+  const awaitingChosenQuestion = !isTaskListRead && TaskSelection.shouldPreserveChosenQuestion(cfg, found.items);
   // 只有智学网的单题阅卷页给出本题任务量。上进阅卷页的 totalPapers=0，
   // “计划量”只存在 planned，不可进入总份数；上进总份数只认任务表分发量。
-  const perQuestionTotal = currentSiteAdapter()?.id === 'zhixue' && !isTaskListRead && freshTotal > 0;
+  const perQuestionTotal = currentSiteAdapter()?.id === 'zhixue' && !isTaskListRead && !awaitingChosenQuestion && freshTotal > 0;
   // 任务列表页的分发量最权威，直接写；阅卷页的计划量只在没有任何值时兜底
   // 智学网单题：任务列表是整场合计（如 445），阅卷页顶栏才是当前单题任务量（如 89），
   // 进答题卡后必须用阅卷页的单题份数覆盖列表合计，否则留尾点/收集上限全错。
@@ -1038,7 +1046,7 @@ async function readSiteAssignment(reuseOpenWindow = false) {
   if (freshTeacher && $('wsTeacher')) { $('wsTeacher').value = freshTeacher; siteTeacherHint = freshTeacher; }
   else if (siteTeacherHint && $('wsTeacher')) $('wsTeacher').value = siteTeacherHint;
   const fs = (found.items || []).find(x => x.fullScore != null);
-  if (fs) $('maxScore').value = fs.fullScore;
+  if (fs && !awaitingChosenQuestion) $('maxScore').value = fs.fullScore;
   // F259：先读任务列表所有题目，让老师选题（不默认用当前打开的那道）
   // F292（老师真站截图「题目：未识别到」+「点对应题目的开始阅卷就是选了题」）：
   // 老师已点某题「开始阅卷」→ 页面在答题卡页（不在 /mark/），这就是选题动作。
@@ -1063,7 +1071,16 @@ async function readSiteAssignment(reuseOpenWindow = false) {
   renderSiteTaskPicker();
   // collectConfig 会从旧表格回读题目，必须在它之后再写入新读到的题目
   cfg = collectConfig();
-  if (onPaperSelected) {
+  if (onPaperSelected && awaitingChosenQuestion) {
+    // 老师在向导里明确改过题号（如周测第19题），网站自动登录却落在默认第17题。
+    // 保留老师的选择；开始过卷时 siteClickTaskForCurrent() 会按该题号切题。
+    assignment = (cfg.assignment || []).filter(a => TaskSelection.cleanNo(a && a.no)).map(a => ({
+      no: TaskSelection.cleanNo(a.no), title: a.title || '', fullScore: a.fullScore == null ? null : a.fullScore
+    }));
+    cfg.assignment = JSON.parse(JSON.stringify(assignment));
+    cfg.selectedTaskNo = chosenQuestionNo;
+    if ($('siteReadState')) $('siteReadState').textContent = `任务已选「${chosenQuestionNo}」，网站当前停在第「${siteQuestionNo}」题；开始过卷时会先切到所选题目`;
+  } else if (onPaperSelected) {
     // 老师点了某题的开始阅卷 = 已选这道题，用当前页读到的题号建 assignment
     const it = (found.items || []).find(x => String(x.no || '').trim() && x.no !== '总分');
     const fs0 = (found.items || []).find(x => x.fullScore != null);
@@ -5001,6 +5018,12 @@ async function openHistorySession(id, wantSimilar = false) {
   resetSecondProgressState();
   await refreshSession();
   switchView('dashboard');
+  // 历史会话不是只换本地文件：未归档任务必须把受控窗口重新绑到该会话自己的站点。
+  // 原来只 sessionOpen，上一站的页面（例如上进）会留着，智学任务用过卷就报未确认分发量。
+  if (!currentView.archived && cfg.siteUrl) {
+    if ($('wsSiteUrl')) $('wsSiteUrl').value = cfg.siteUrl;
+    try { await workspaceOpenSite('continue'); } catch (e) {}
+  }
   if (wantSimilar) {
     await openSimilar('');
     return;
@@ -10254,7 +10277,7 @@ async function syncSiteTaskList(force) {
   if (!stillSameSession()) return;
   // 读不到（没登录 / 掉线 / 超时 / 落到登录页）就静默退回本地推进，绝不能因此把批改停住。
   // 必须有 totalPapers 才算真的读到任务列表：登录页也能解析出 0/0，拿它对齐会把已阅量冲成 0。
-  if (!r || !r.ok || !r.taskList || !(Number(r.totalPapers) > 0)) return;
+  if (!r || !r.ok || !TaskSelection.adapterStatusIsAuthoritative(r) || !(Number(r.totalPapers) > 0)) return;
   // F169（老师 23:03「时不时要去任务列表页确认分发阅卷量有没有变」）：
   // 这个隐藏窗口本来就每2分钟读一次任务列表、r.totalPapers 就是分发量，
   // 原来只读已阅量、把分发量丢了。现在记下分发量，变化就提示老师——

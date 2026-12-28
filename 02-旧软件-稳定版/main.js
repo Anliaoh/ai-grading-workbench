@@ -22,6 +22,7 @@ const GradingPointVote = require('./src/grading/point-vote.js');
 const RecheckResultReader = require('./src/grading/recheck-result-reader.js');
 const RecordsPackage = require('./src/records/package.js');
 const SiteAdapters = require('./src/site-adapters/index.js');
+const TaskSelection = require('./src/task-selection.js');
 const SiteOperationQueue = require('./src/site-operation-queue.js');
 
 // 回写、老师回评、尾卷直判共用同一个主进程队列；不能只依赖渲染层 TailLease。
@@ -2285,7 +2286,7 @@ function readFormalProgress() {
 }
 
 function normalizeConfig(raw) {
-  const cfg = { ...DEFAULT_CONFIG, ...(raw || {}) };
+  const cfg = TaskSelection.normalizeConfig({ ...DEFAULT_CONFIG, ...(raw || {}) });
   // offline 是嵌套对象：老配置里没有或被写残（只有 enabled）时补齐，别让 lanes/batchSize 变 undefined
   cfg.offline = { ...DEFAULT_CONFIG.offline, ...((raw && raw.offline) || {}) };
   return cfg;
@@ -15039,6 +15040,29 @@ ipcMain.handle('site-sync-tasklist', async () => {
   const cfg = readConfig();
   const url = String(cfg.siteUrl || '').trim();
   if (!url) return { ok: false, error: '还没有设置阅卷网站地址' };
+  // 智学网等独立 SPA 不能套旧站「根地址或 /mark/」脚本：外壳/首页会返回0，
+  // 进而把可用任务误判为未确认分发量。适配器只看它自己的受控窗口和真实阅卷页。
+  if (gradingSiteAdapter()) {
+    try {
+      let r = await siteAdapterEval('status', null, 10000);
+      if (!r || r.ok === false) return { ok: false, error: (r && r.error) || '读取阅卷任务状态失败' };
+      const wantedNo = TaskSelection.canonicalSelectedTaskNo(cfg);
+      const siteNo = TaskSelection.cleanNo(r.currentQuestionNo);
+      if (wantedNo && siteNo && wantedNo !== siteNo && r.ready) {
+        const sw = await siteAdapterEval('ensureQuestion', { expectedQuestionNo: wantedNo }, 15000);
+        if (!sw || sw.ok === false) return { ok: false, code: 'question-mismatch', error: `网站当前第${siteNo}题，未能切到任务第${wantedNo}题` };
+        r = await siteAdapterEval('status', null, 10000);
+        if (!r || r.ok === false) return { ok: false, error: (r && r.error) || '切题后读取阅卷状态失败' };
+      }
+      if (r.taskList && Number(r.totalPapers) > 0) {
+        noteSiteReadCount(r.readCount);
+        if (r.avgScore > 0) noteSiteAvgScore(r.avgScore);
+      }
+      return { ...r, ok: true, source: 'adapter' };
+    } catch (err) {
+      return { ok: false, error: (err && err.message) || String(err) };
+    }
+  }
   bgTaskBusy = true;
   const taskToken = ++bgTaskSerial;
   const authEpoch = gradingAuthEpoch;
