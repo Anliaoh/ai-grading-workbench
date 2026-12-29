@@ -331,7 +331,7 @@
     const out = { ok: true, registered: 0, applied: 0, duplicates: 0, writtenSkipped: 0, ignored: 0, conflicts: [], rejected: [] };
     for (const s of sessions) {
       if (!s || s.archived === true) continue;
-      const link = s.config && s.config.weeklyParent;
+      const link = WeeklyMode.weeklyParentOf(s);
       if (!link || String(link.parentId || '').trim() !== owner) continue;
       const key = WeeklyMode.questionKey(link.questionKey || link.questionNo || '');
       const q = byKey.get(key);

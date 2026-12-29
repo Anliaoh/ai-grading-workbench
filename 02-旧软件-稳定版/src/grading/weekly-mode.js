@@ -6,6 +6,12 @@
 
   function cleanText(value) { return String(value == null ? '' : value).trim(); }
   function questionKey(value) { return cleanText(value).replace(/^第/, '').replace(/题$/, '').replace(/\s+/g, ''); }
+  // 子会话归属：childConfigForQuestion 把它写在 config.weeklyParent（session-new 只落 config），
+  // 老数据/测试夹具可能放在会话顶层，两处都认，避免真实子会话在聚合与恢复时被漏掉。
+  function weeklyParentOf(session) {
+    const pick = v => (v && typeof v === 'object' && cleanText(v.parentId)) ? v : null;
+    return pick(session && session.weeklyParent) || pick(session && session.config && session.config.weeklyParent);
+  }
 
   // 周测不是把同一场的多题压进一套标准，而是同场多道彼此独立的题。
   // 这里只保存调度必需的结构；材料原文仍由调用方按题保存，不能共用一份评分标准。
@@ -193,7 +199,7 @@
     const children = new Map(cfg.questions.map(q => [q.key, []]));
     for (const s of allSessions) {
       if (!s || s.archived === true || !Array.isArray(s.records)) continue;
-      const link = s.config && s.config.weeklyParent;
+      const link = weeklyParentOf(s);
       if (!link || cleanText(link.parentId) !== owner) continue;
       const key = questionKey(link.questionKey || link.questionNo || '');
       if (!children.has(key)) continue;
@@ -242,7 +248,7 @@
     const buckets = new Map(cfg.questions.map((q, i) => [q.key, { lane: i + 1, question: q, children: [] }]));
     for (const s of allSessions) {
       if (!s || s.archived === true) continue;
-      const link = s.config && s.config.weeklyParent;
+      const link = weeklyParentOf(s);
       if (!link || cleanText(link.parentId) !== owner) continue;
       const key = questionKey(link.questionKey || link.questionNo || '');
       const own = buckets.get(key);
@@ -376,5 +382,5 @@
     };
   }
 
-  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, admitPaper, childConfigForQuestion, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, aggregateWeeklyProgress, existingWeeklyChildren, collectQuestionsInOrder, createWeeklyRouter };
+  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, weeklyParentOf, admitPaper, childConfigForQuestion, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, aggregateWeeklyProgress, existingWeeklyChildren, collectQuestionsInOrder, createWeeklyRouter };
 });

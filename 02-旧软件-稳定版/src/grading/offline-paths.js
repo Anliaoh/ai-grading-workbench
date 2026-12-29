@@ -11,9 +11,14 @@
   // 单题旧会话继续使用 ~/.ai-grading-workbench/offline 等固定目录，路径与旧版逐字节一致。
   // 周测会话（父编排壳与每个子会话）各自落在 sessions/<id>/ 下，不再共享模块加载时固化的全局路径。
   // 子会话以自身 id 为键：同一父任务下的不同子会话、重新创建的子会话都不会互相串卷。
+  // 子会话身份由 childConfigForQuestion 写在 session.config.weeklyParent（session-new 只保存 config），
+  // 老数据/夹具也可能放在会话顶层 weeklyParent；两种位置都要认，否则真实子会话会被当成旧单题落回共享目录。
+  function weeklyParentOf(session) {
+    const pick = v => (v && typeof v === 'object' && String(v.parentId || '').trim()) ? v : null;
+    return pick(session && session.weeklyParent) || pick(session && session.config && session.config.weeklyParent);
+  }
   function isWeeklyChild(session) {
-    const wp = session && session.weeklyParent;
-    return !!(wp && typeof wp === 'object' && String(wp.parentId || '').trim());
+    return !!weeklyParentOf(session);
   }
   function isWeeklyParent(session) {
     const cfg = session && session.config;
@@ -53,7 +58,7 @@
     const classifyDir = join(root, 'classify');
     const hardDir = join(root, 'hard');
 
-    const wp = s && s.weeklyParent && typeof s.weeklyParent === 'object' ? s.weeklyParent : {};
+    const wp = weeklyParentOf(s) || {};
     return {
       scope, isolated, sessionId: sid,
       parentId: child ? String(wp.parentId || '').trim() : '',
@@ -96,5 +101,5 @@
     };
   }
 
-  return { resolveOfflinePaths, isWeeklyChild, isWeeklyParent, safeName };
+  return { resolveOfflinePaths, isWeeklyChild, isWeeklyParent, weeklyParentOf, safeName };
 });

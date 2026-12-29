@@ -10559,8 +10559,10 @@ function repairOfflineFlags(s) {
 // 周测身份持久化：子会话里的每一份卷都记住自己属于哪道题、来自哪个父任务。
 // 不能只在聚合时临时贴 paperKey——重启、导入、结果消费、写回对账都要靠卷自己的题目归属。
 function weeklyIdentityOf(s) {
-  const wp = s && s.weeklyParent && typeof s.weeklyParent === 'object' ? s.weeklyParent : null;
-  if (!wp || !wp.parentId || !wp.questionKey) return null;
+  // session-new 把每周测子会话的归属保存在 config.weeklyParent；老数据可能在会话顶层，两处都要认。
+  const pick = v => (v && typeof v === 'object' && v.parentId && v.questionKey ? v : null);
+  const wp = pick(s && s.weeklyParent) || pick(s && s.config && s.config.weeklyParent);
+  if (!wp) return null;
   return { parentId: String(wp.parentId), questionKey: String(wp.questionKey), questionNo: String(wp.questionNo || wp.questionKey) };
 }
 function stampWeeklyRecordIdentity(rec, identity) {
