@@ -25,6 +25,7 @@ const SiteAdapters = require('./src/site-adapters/index.js');
 const TaskSelection = require('./src/task-selection.js');
 const WeeklyMode = require('./src/grading/weekly-mode.js');
 const WeeklyLedger = require('./src/grading/weekly-ledger.js');
+const WeeklySiteBridge = require('./src/grading/weekly-site-bridge.js');
 const OfflinePaths = require('./src/grading/offline-paths.js');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const SiteOperationQueue = require('./src/site-operation-queue.js');
@@ -11955,6 +11956,74 @@ ipcMain.handle('weekly-ledger-sync', (e, payload) => {
     return { ...out, snapshot: led.snapshot(), file };
   } catch (err) {
     return { ok: false, code: 'ledger-sync-failed', error: String((err && err.message) || err) };
+  }
+});
+// 逐题写回前列出属于该父任务的周测子会话（只读会话文件，不落盘）。
+function collectWeeklyChildSessionsForWriteback(parentId) {
+  const out = [];
+  try {
+    if (fs.existsSync(SESSIONS_DIR)) {
+      for (const fn of fs.readdirSync(SESSIONS_DIR)) {
+        if (!fn.endsWith('.json')) continue;
+        const child = readJson(path.join(SESSIONS_DIR, fn), null);
+        if (!child || !child.id) continue;
+        const link = WeeklyMode.weeklyParentOf(child);
+        if (!link || String(link.parentId || '') !== String(parentId || '')) continue;
+        out.push(child);
+      }
+    }
+  } catch (err) {}
+  return out;
+}
+ipcMain.handle('weekly-ledger-writeback', async (e, payload) => {
+  // 把父任务账本里 pending 的结果逐题经现有单题回评通道写回网站；只处理智学网回评通道。
+  // 约束：只认当前周测父任务自己的账本和自己的子会话；写回前临时切到目标子会话，写完恢复父任务现场；
+  // 回执不明（提交后无确认/超时/回读分不符）转 unknown 不自动重发；提交前就能确定的拒绝回 pending。
+  try {
+    const s = currentSession();
+    if (!s) return { ok: false, code: 'no-session', error: '当前没有会话' };
+    const want = String((payload && payload.parentId) || '').trim();
+    if (want && want !== String(s.id || '')) return { ok: false, code: 'parent-mismatch', error: '账本写回的父任务与当前会话不一致' };
+    if (!(s.config && s.config.weekly && s.config.weekly.enabled === true) || WeeklyMode.weeklyParentOf(s)) {
+      return { ok: false, code: 'not-weekly-parent', error: '当前会话不是周测父任务' };
+    }
+    const file = offlinePaths(s).weeklyLedgerFile;
+    if (!file) return { ok: false, code: 'ledger-path-missing', error: '周测父任务缺少账本路径' };
+    const led = WeeklyLedger.createWeeklyLedger({ raw: s.config.weekly, file, parentId: s.id });
+    if (!led.ok) return led;
+    if (!led.enabled) return { ok: true, enabled: false };
+    if (!fs.existsSync(file)) return { ok: false, code: 'ledger-not-found', error: '还没有周测结果账本，没有可写回的结果' };
+    if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, code: 'site-window-closed', error: '受控窗口未打开，未写回任何分数' };
+    const adapter = gradingSiteAdapter();
+    if (!adapter || adapter.id !== 'zhixue') {
+      return { ok: false, code: 'weekly-site-unsupported', error: '当前站点不支持周测按题写回（仅智学网回评通道），未写回' };
+    }
+    const children = collectWeeklyChildSessionsForWriteback(s.id);
+    const parentConfig = s.config || {};
+    const restore = () => {
+      writeJson(CURRENT_FILE, { id: s.id });
+      writeJson(CONFIG_FILE, normalizeConfig(parentConfig || readConfig()));
+    };
+    const out = await WeeklySiteBridge.runWeeklySiteWriteback({
+      ledger: led, children,
+      openChild: async (childId) => {
+        const child = readJson(sessionPath(childId), null);
+        if (!child || String(child.id) !== String(childId)) throw new Error('周测子会话不存在或已损坏');
+        const link = WeeklyMode.weeklyParentOf(child);
+        if (!link || String(link.parentId || '') !== String(s.id || '')) throw new Error('该子会话不属于当前周测父任务');
+        writeJson(CURRENT_FILE, { id: child.id });
+        writeJson(CONFIG_FILE, normalizeConfig(child.config || readConfig()));
+      },
+      rescore: async (item) => zhixueReviewRescore({ no: String(item.no), score: item.score }),
+      restore,
+      questionKeys: payload && Array.isArray(payload.questionKeys) ? payload.questionKeys : undefined,
+      maxAttempts: payload && payload.maxAttempts
+    });
+    let snapshot = null;
+    try { snapshot = led.snapshot(); } catch (err) {}
+    return { ...out, snapshot, file };
+  } catch (err) {
+    return { ok: false, code: 'weekly-ledger-writeback-failed', error: String((err && err.message) || err) };
   }
 });
 ipcMain.handle('session-image', (e, p) => {
