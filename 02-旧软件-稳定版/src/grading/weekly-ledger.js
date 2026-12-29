@@ -1,0 +1,300 @@
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./weekly-mode.js'));
+  else root.WeeklyLedger = factory(root.WeeklyMode);
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (WeeklyMode) {
+  'use strict';
+
+  // 周测逐题评分结果的落盘账本（主进程/Node 侧，不碰 Electron 或网站）。
+  //
+  // 一条评分结果在账本里只有一个归属（题 key + 卷号），状态机：
+  //   pending  —— 已判分、待写回；只有这个状态允许发起写回
+  //   writing  —— 某次写回已发出（带 token）；进程在此时退出/重启，下次加载一律转 unknown
+  //   unknown  —— 写回结果未知（超时/没拿到回执/写回中重启）；绝不自动重发
+  //   written  —— 已拿到写回确认或回读确认
+  // 从 unknown 只能由人工/回读证据 reconcile：当场有分→written；确认没有→才回到 pending 安全重排。
+  // 账本文件损坏、属于别的父任务、或与当前题目配置对不上时拒绝加载，也不覆盖原文件。
+  function createWeeklyLedger(options) {
+    const o = options && typeof options === 'object' ? options : {};
+    const file = String(o.file || '').trim();
+    if (!file) return { ok: false, code: 'ledger-file-missing', error: '周测结果账本缺少文件路径' };
+    const fs = o.fs || require('fs');
+    const pathMod = o.path || require('path');
+    const cryptoMod = o.crypto || require('crypto');
+    const now = typeof o.now === 'function' ? o.now : () => Date.now();
+    const stamp = () => new Date(Number(now()) || Date.now()).toISOString();
+    const newToken = typeof o.newToken === 'function' ? o.newToken : () => cryptoMod.randomBytes(8).toString('hex');
+    const parentId = String(o.parentId || '').trim();
+
+    const router = WeeklyMode.createWeeklyRouter(o.raw);
+    if (!router.ok) return router;
+    if (!router.enabled) return { ok: true, enabled: false };
+
+    const boxes = new Map(router.questions.map(q => [WeeklyMode.questionKey(q.key), {
+      question: q, papers: new Map(), results: new Map()
+    }]));
+    const recovered = [];
+
+    function box(key) { return boxes.get(WeeklyMode.questionKey(key || '')) || null; }
+    function entryOf(key, no) {
+      const own = box(key);
+      if (!own) return { own: null, entry: null };
+      return { own, entry: own.results.get(String(no == null ? '' : no)) || null };
+    }
+
+    function serialise() {
+      return {
+        version: 1,
+        parentId: state.parentId,
+        updatedAt: state.updatedAt,
+        questions: [...boxes.values()].map(own => ({
+          key: own.question.key,
+          papers: [...own.papers.values()],
+          results: [...own.results.values()].map(e => ({
+            ...e,
+            proof: e.proof && typeof e.proof === 'object' ? { ...e.proof } : null
+          }))
+        }))
+      };
+    }
+    function save() {
+      state.updatedAt = stamp();
+      const text = JSON.stringify(serialise(), null, 2);
+      fs.mkdirSync(pathMod.dirname(file), { recursive: true });
+      const tmp = file + '.tmp';
+      fs.writeFileSync(tmp, text, 'utf8');
+      fs.renameSync(tmp, file);
+    }
+
+    const state = { parentId, updatedAt: '' };
+    const loaded = load();
+    if (!loaded.ok) return loaded;
+
+    function load() {
+      if (!fs.existsSync(file)) return { ok: true, loaded: false };
+      let parsed;
+      try {
+        parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      } catch (e) {
+        return { ok: false, code: 'ledger-corrupt', error: '周测结果账本无法解析：' + ((e && e.message) || e) };
+      }
+      if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.questions)) {
+        return { ok: false, code: 'ledger-corrupt', error: '周测结果账本格式不受支持' };
+      }
+      const fileParent = String(parsed.parentId || '').trim();
+      if (parentId && fileParent !== parentId) {
+        return {
+          ok: false, code: 'ledger-parent-mismatch',
+          error: fileParent ? `周测结果账本属于另一个父任务（${fileParent}），拒绝加载` : '周测结果账本缺少父任务标识，拒绝加载'
+        };
+      }
+      state.parentId = parentId || fileParent;
+      state.updatedAt = String(parsed.updatedAt || '');
+      let dirty = false;
+      for (const qs of parsed.questions) {
+        const key = WeeklyMode.questionKey(qs && qs.key);
+        const own = boxes.get(key);
+        const papers = Array.isArray(qs && qs.papers) ? qs.papers : [];
+        const results = Array.isArray(qs && qs.results) ? qs.results : [];
+        if (!own) {
+          if (papers.length || results.length) {
+            return { ok: false, code: 'ledger-inconsistent', error: `周测结果账本含配置里已不存在的题目：${qs && qs.key}` };
+          }
+          continue;
+        }
+        for (const paper of papers) {
+          const admitted = WeeklyMode.admitPaper(own.question, paper);
+          if (!admitted.ok || !admitted.record.no) {
+            return { ok: false, code: 'ledger-inconsistent', error: `周测结果账本里的试卷无法归回第${own.question.no}题：${(admitted && admitted.code) || 'invalid'}` };
+          }
+          const reg = router.register(key, admitted.record);
+          if (!reg.ok) {
+            return { ok: false, code: 'ledger-inconsistent', error: `周测结果账本里的试卷登记失败：${reg.code || 'invalid'}` };
+          }
+          own.papers.set(reg.no, admitted.record);
+        }
+        for (const entry of results) {
+          if (!entry || entry.no == null) {
+            return { ok: false, code: 'ledger-inconsistent', error: '周测结果账本含无卷号的结果' };
+          }
+          const no = String(entry.no);
+          if (!own.papers.has(no)) {
+            return { ok: false, code: 'ledger-inconsistent', error: `周测结果账本含未登记试卷的结果：第${own.question.no}题 ${no}` };
+          }
+          const applied = router.applyResult(key, no, { no, score: entry.score });
+          if (!applied.ok) {
+            return { ok: false, code: 'ledger-inconsistent', error: `周测结果账本里的结果无法复验（第${own.question.no}题 ${no}）：${applied.code || 'invalid'}` };
+          }
+          let status = String(entry.status || '');
+          if (!['pending', 'writing', 'unknown', 'written'].includes(status)) {
+            return { ok: false, code: 'ledger-inconsistent', error: `周测结果账本含未知状态：${status || '(空)'}` };
+          }
+          const record = {
+            questionKey: own.question.key, no, score: applied.payload.score,
+            status, attempt: Math.max(0, Math.floor(Number(entry.attempt) || 0)),
+            token: String(entry.token || ''), startedAt: String(entry.startedAt || ''),
+            updatedAt: String(entry.updatedAt || ''), reason: String(entry.reason || ''),
+            proof: entry.proof && typeof entry.proof === 'object' ? { ...entry.proof } : null
+          };
+          // 写回发出后进程退出/重启：这次写回到底到没到账不知道，一律转 unknown，绝不自动重发。
+          if (status === 'writing') {
+            record.status = 'unknown';
+            record.token = '';
+            record.reason = 'restart-during-writeback';
+            record.updatedAt = stamp();
+            recovered.push({ questionKey: own.question.key, no, attempt: record.attempt });
+            dirty = true;
+          }
+          own.results.set(no, record);
+        }
+      }
+      if (dirty) save();
+      return { ok: true, loaded: true };
+    }
+
+    function register(key, record) {
+      const own = box(key);
+      if (!own) return { ok: false, code: 'unknown-question' };
+      const admitted = WeeklyMode.admitPaper(own.question, record);
+      if (!admitted.ok) return admitted;
+      if (!admitted.record.no) return { ok: false, code: 'missing-paper-no' };
+      const res = router.register(key, admitted.record);
+      if (!res.ok) return res;
+      own.papers.set(res.no, admitted.record);
+      save();
+      return { ok: true, questionKey: own.question.key, no: res.no };
+    }
+
+    function applyResult(key, no, result) {
+      const own = box(key);
+      if (!own) return { ok: false, code: 'unknown-question' };
+      const res = router.applyResult(key, no, result);
+      if (!res.ok) return res;
+      const at = stamp();
+      own.results.set(res.payload.no, {
+        questionKey: own.question.key, no: res.payload.no, score: res.payload.score,
+        status: 'pending', attempt: 0, token: '', startedAt: '', updatedAt: at, reason: '', proof: null
+      });
+      save();
+      return res;
+    }
+
+    function beginWriteback(key, no) {
+      const { own, entry } = entryOf(key, no);
+      if (!own) return { ok: false, code: 'unknown-question' };
+      if (!entry) return { ok: false, code: 'result-not-found' };
+      if (entry.status !== 'pending') {
+        return { ok: false, code: 'not-pending', status: entry.status, error: entry.status === 'writing' ? '这份结果正在写回中，不能重复发出' : (entry.status === 'unknown' ? '上次写回结果未知，未对账前不能自动重发' : '这份结果已经写回确认') };
+      }
+      entry.status = 'writing';
+      entry.attempt += 1;
+      entry.token = String(newToken() || '');
+      entry.startedAt = stamp();
+      entry.updatedAt = entry.startedAt;
+      entry.reason = '';
+      entry.proof = null;
+      save();
+      return { ok: true, questionKey: own.question.key, no: entry.no, score: entry.score, token: entry.token, attempt: entry.attempt };
+    }
+
+    function confirmWriteback(key, no, token, proof) {
+      const { own, entry } = entryOf(key, no);
+      if (!own) return { ok: false, code: 'unknown-question' };
+      if (!entry) return { ok: false, code: 'result-not-found' };
+      if (entry.status !== 'writing') return { ok: false, code: 'not-writing', status: entry.status };
+      if (!entry.token || String(token || '') !== entry.token) return { ok: false, code: 'token-mismatch' };
+      entry.status = 'written';
+      entry.token = '';
+      entry.updatedAt = stamp();
+      entry.reason = '';
+      entry.proof = proof && typeof proof === 'object' ? { ...proof } : { kind: 'writeback' };
+      save();
+      return { ok: true, questionKey: own.question.key, no: entry.no, status: 'written', proof: { ...entry.proof } };
+    }
+
+    function markUnknown(key, no, token, reason) {
+      const { own, entry } = entryOf(key, no);
+      if (!own) return { ok: false, code: 'unknown-question' };
+      if (!entry) return { ok: false, code: 'result-not-found' };
+      if (entry.status !== 'writing') return { ok: false, code: 'not-writing', status: entry.status };
+      if (!entry.token || String(token || '') !== entry.token) return { ok: false, code: 'token-mismatch' };
+      entry.status = 'unknown';
+      entry.token = '';
+      entry.updatedAt = stamp();
+      entry.reason = String(reason || '').trim() || 'writeback-unconfirmed';
+      save();
+      return { ok: true, questionKey: own.question.key, no: entry.no, status: 'unknown' };
+    }
+
+    // 只对 unknown 的结果接受回读证据：现场确实有分→written；确认没有→才回到 pending 安全重排。
+    function reconcile(key, no, evidence) {
+      const { own, entry } = entryOf(key, no);
+      if (!own) return { ok: false, code: 'unknown-question' };
+      if (!entry) return { ok: false, code: 'result-not-found' };
+      if (entry.status !== 'unknown') return { ok: false, code: 'not-unknown', status: entry.status };
+      const ev = evidence && typeof evidence === 'object' ? evidence : {};
+      if (ev.present === true) {
+        entry.status = 'written';
+        entry.updatedAt = stamp();
+        entry.reason = '';
+        entry.proof = { kind: 'readback', present: true, ...(ev.score != null ? { score: ev.score } : {}), ...(ev.note ? { note: String(ev.note) } : {}) };
+        save();
+        return { ok: true, questionKey: own.question.key, no: entry.no, status: 'written', proof: { ...entry.proof } };
+      }
+      if (ev.present === false) {
+        entry.status = 'pending';
+        entry.updatedAt = stamp();
+        entry.reason = 'readback-missing';
+        entry.proof = { kind: 'readback-missing', present: false, ...(ev.note ? { note: String(ev.note) } : {}) };
+        save();
+        return { ok: true, questionKey: own.question.key, no: entry.no, status: 'pending' };
+      }
+      return { ok: false, code: 'evidence-required' };
+    }
+
+    function pending(key) {
+      const own = box(key);
+      if (!own) return { ok: false, code: 'unknown-question' };
+      const list = [...own.results.values()].filter(e => e.status !== 'written')
+        .map(e => ({ no: e.no, score: e.score, status: e.status, attempt: e.attempt, reason: e.reason }));
+      return { ok: true, questionKey: own.question.key, list };
+    }
+
+    function nextPending(key) {
+      const own = box(key);
+      if (!own) return { ok: false, code: 'unknown-question' };
+      const entry = [...own.results.values()].find(e => e.status === 'pending');
+      return { ok: true, questionKey: own.question.key, item: entry ? { no: entry.no, score: entry.score } : null };
+    }
+
+    function status(key, no) {
+      const { own, entry } = entryOf(key, no);
+      if (!own) return { ok: false, code: 'unknown-question' };
+      if (!entry) return { ok: false, code: 'result-not-found' };
+      return { ok: true, questionKey: own.question.key, entry: { ...entry, proof: entry.proof ? { ...entry.proof } : null } };
+    }
+
+    function snapshot() {
+      const base = router.snapshot();
+      const lanes = base.lanes.map(l => {
+        const own = box(l.key);
+        const list = [...own.results.values()];
+        return {
+          ...l, pending: list.filter(e => e.status === 'pending').length,
+          writing: list.filter(e => e.status === 'writing').length,
+          unknown: list.filter(e => e.status === 'unknown').length,
+          written: list.filter(e => e.status === 'written').length
+        };
+      });
+      return { ok: true, enabled: true, parentId: state.parentId, lanes, recovered: recovered.map(r => ({ ...r })) };
+    }
+
+    return {
+      ok: true, enabled: true, file,
+      recovered: recovered.map(r => ({ ...r })),
+      register, applyResult, beginWriteback, confirmWriteback, markUnknown, reconcile,
+      pending, nextPending, status, snapshot
+    };
+  }
+
+  return { createWeeklyLedger };
+});
