@@ -42,6 +42,7 @@ let currentSession = null;
 let currentView = null;
 let running = false;
 const COLLECT_ACTION_KINDS = ['collected', 'collect-feeding', 'collect-running', 'collect-ready'];
+const WEEKLY_ACTION_KINDS = ['weekly-loading', 'weekly-error', 'weekly-collecting', 'weekly-dispatch'];
 let collectActionBusy = false;
 // 阶段主控：所有会动站点/会话状态的后台模块统一登记，由一个 tick 按当前阶段放行。
 // 解决历史问题：多个独立 setInterval 各自判断条件，在尾卷/回评/收集交界处同时抢同一张阅卷页。
@@ -7480,8 +7481,45 @@ function allWorkDone(v) {
 // 判不了的要老师给分（那是唯一没人能替的一步）；复核要在同步之前（复核会改分）；
 // 同步要在继续批改之前（否则老师以为页面上是最终分）。
 // 例外是尾卷暂停期：那一段固定走 tailQueueAction()（核对卷 → 难卷 → 尾卷）。
+// ===== 周测父任务的主按钮：分发 N 路子代理改卷 =====
+// 只有周测父任务（config.weekly.enabled===true 且自己不是 weeklyParent 子会话）走这一条；
+// 普通单题会话的 nextAction/主按钮逻辑完全不受影响。计划来自 weekly-plan（只读）。
+let weeklyParentPlan = null;
+let _weeklyParentPlanFor = '';
+function weeklyParentNow() {
+  if (!currentSession || !currentSession.config) return null;
+  const w = currentSession.config.weekly;
+  if (!w || w.enabled !== true) return null;
+  if (currentSession.config.weeklyParent && currentSession.config.weeklyParent.parentId) return null;
+  try { if (typeof WeeklyMode === 'object' && WeeklyMode && WeeklyMode.weeklyParentOf && WeeklyMode.weeklyParentOf(currentSession)) return null; } catch (e) {}
+  return w;
+}
+function weeklyParentAct() {
+  if (!weeklyParentNow()) return null;
+  const sid = String(currentSession.id || '');
+  if (_weeklyParentPlanFor !== sid || !weeklyParentPlan) return { kind: 'weekly-loading', n: 0 };
+  const p = weeklyParentPlan;
+  if (p.ok === false) return { kind: 'weekly-error', n: 0, error: p.error || '周测进度读取失败' };
+  if (!p.enabled) return null;
+  const lanes = Array.isArray(p.lanes) ? p.lanes : [];
+  if (!lanes.length) return { kind: 'weekly-loading', n: 0 };
+  const waiting = lanes.filter(l => l.ready !== true);
+  if (waiting.length) return { kind: 'weekly-collecting', n: lanes.length, waiting: waiting.length, nos: waiting.map(l => l.no) };
+  return { kind: 'weekly-dispatch', n: lanes.length };
+}
+async function refreshWeeklyParentPlan() {
+  if (!currentSession || !window.api.weeklyPlan) return null;
+  const sid = currentSession.id;
+  let res = null;
+  try { res = await window.api.weeklyPlan({ parentId: sid }); } catch (e) { res = { ok: false, error: (e && e.message) || String(e) }; }
+  if (currentSession && currentSession.id === sid) { weeklyParentPlan = res; _weeklyParentPlanFor = sid; }
+  return res;
+}
+
 function nextAction() {
   const v = currentView || {};
+  const wAct = weeklyParentAct();
+  if (wAct) return wAct;
   // 网站记录已经超出本机可归属的范围：两本账没核清之前，不继续按“本机还剩 N 份尾卷”催录。
   const ledgerIssue = ledgerIssueOf(v);
   if (ledgerIssue) return { kind: 'ledger-blocked', n: ledgerIssue.unattributedSite, siteRemaining: ledgerIssue.siteRemaining };
@@ -8029,6 +8067,10 @@ function mainButtonText(act) {
       : (act.tailRun
         ? `直接判尾卷（剩 ${act.n} 份，看原卷填分；AI 同步画框分类）`
         : (apiModeNow() ? 'API 批改中（无需 WorkBuddy）' : '复制指令（开新会话续批）'));
+    case 'weekly-loading': return '读取周测进度…';
+    case 'weekly-error': return '周测进度读取失败（点此重试）';
+    case 'weekly-collecting': return `周测过卷中（已收齐 ${act.n - act.waiting}/${act.n} 题）`;
+    case 'weekly-dispatch': return `分发 ${act.n} 路子代理改卷`;
     // F148：API 模式全程没有 WB 主控任务，不显示「复制指令开新会话续批」
     default: return apiModeNow()
       ? 'API 批改中（核对页确认即可，无需 WorkBuddy）'
@@ -8077,6 +8119,10 @@ function mainButtonTip(act) {
         ? '这一份你已经确认过了，只是还没交到网站（上一轮被同步/复核打断）。点这里先交掉它，交完接着判下一份'
         : '尾卷是网站最后留的那几份，AI 还没看；点这里让软件逐份判，判好一份就开一份核对，你确认后才写回网站')
       : (apiModeNow() ? 'API 内置 AI 批改中；尾卷会在核对页逐份出现，你确认即可，全程不用 WorkBuddy。若 AI 尾卷卡住，点工具栏「直接判尾卷」自己看原卷填分、直接交网站' : '复制本次改卷指令并打开 WorkBuddy，粘贴发送、回复「开始」后新会话接着判下一批（每批 500 份）');
+    case 'weekly-loading': return '正在读取周测各题的过卷与判分进度，稍等';
+    case 'weekly-error': return '周测进度读取失败，点这里重试；不会改任何数据';
+    case 'weekly-collecting': return `周测还有第${(act.nos || []).join('、')}题没到留尾点：点这里只刷新进度，不判分。周测过卷按题逐道来，先逐题过卷收齐`;
+    case 'weekly-dispatch': return `所有题都已收齐：点这里为每道题生成子代理指令并复制总控口令，去 WorkBuddy 新会话粘贴发送，主控会并行派 ${act.n} 个子代理各判各题；只有 WB 回复「开始」后子代理才开始判`;
     // F148：API 模式不提示复制主控指令
     default: return apiModeNow()
       ? 'API 内置 AI 批改中，无需复制指令或重开 WorkBuddy；用工作台的暂停/结束按钮控制'
@@ -8239,7 +8285,7 @@ async function mainAction() {
     // F286（200份全时序实测）：收集模式三态（collected/collect-running/collect-ready）在 running=true 时也要放行——
     // 判满后主循环仍 running，老师点"切尾卷"被这句拦掉=卡在判满态进不了尾卷。
     if (!tailGrade && !['judge', 'blocker', 'review', 'tail', 'grade', 'agentdown', 'reconcile', 'second-enter', 'second-again', 'continue-exam',
-      ...COLLECT_ACTION_KINDS].includes(_act && _act.kind)) {
+      ...COLLECT_ACTION_KINDS, ...WEEKLY_ACTION_KINDS].includes(_act && _act.kind)) {
       toast('正在批改中，不用重复点'); return;
     }
   }
@@ -8248,7 +8294,7 @@ async function mainAction() {
   // 否则按钮看起来可点、点下去却被这句拦死。收集状态本身不写回评，放行是安全的。
   if (syncing) {
     const _syncAct = nextAction();
-    if (!COLLECT_ACTION_KINDS.includes(_syncAct && _syncAct.kind)) {
+    if (![...COLLECT_ACTION_KINDS, ...WEEKLY_ACTION_KINDS].includes(_syncAct && _syncAct.kind)) {
       toast('正在同步回评，等这一批走完再操作', true); return;
     }
   }
@@ -8260,6 +8306,41 @@ async function mainAction() {
     return;
   }
   try { window.api.tailDiagWrite('main-action-after-refresh', { actKind: act && act.kind, running: !!running, syncing: !!syncing, recheckRunning: !!recheckRunning }); } catch (e) {}
+  // ===== 周测父任务主按钮：只刷新进度 / 生成各题子代理指令并复制总控口令 =====
+  if (act.kind === 'weekly-loading' || act.kind === 'weekly-error') {
+    await refreshWeeklyParentPlan();
+    updateStartButton();
+    toast(act.kind === 'weekly-error' ? '周测进度读取失败：' + (act.error || '未知错误') : '已刷新周测进度', act.kind === 'weekly-error', 4000);
+    return;
+  }
+  if (act.kind === 'weekly-collecting') {
+    await refreshWeeklyParentPlan();
+    updateStartButton();
+    toast(`周测还没收齐：第${(act.nos || []).join('、')}题没到留尾点。周测过卷按题逐道来，当前不会派子代理、不判分`, true, 6000);
+    return;
+  }
+  if (act.kind === 'weekly-dispatch') {
+    if (collectActionBusy) return;
+    collectActionBusy = true;
+    try {
+      toast('正在为周测各题生成子代理清单并复制总控口令…', false, 4000);
+      const r = await window.api.weeklyDispatch({ parentId: currentSession && currentSession.id }).catch((e) => ({ ok: false, error: e && e.message ? e.message : String(e) }));
+      if (!r || !r.ok) {
+        toast('周测分发准备失败：' + ((r && r.error) || '未知错误'), true, 12000);
+        if (r && ['weekly-rubric-missing', 'weekly-not-collected', 'weekly-children-missing', 'weekly-prepare-failed'].includes(r.code)) {
+          await refreshWeeklyParentPlan();
+        }
+        return;
+      }
+      const c = await window.api.copyText(r.clipboard).catch(() => ({ ok: false }));
+      toast((c && c.ok ? '已复制周测总控口令' : '已备好清单，但复制口令失败；点主按钮重试')
+        + `：${r.laneCount} 道题各一路子代理（${(r.names || []).join(' / ')}）。去 WorkBuddy 新会话粘贴发送，主控会并行派 ${r.laneCount} 个子代理各判各题`, !(c && c.ok), 15000);
+    } finally {
+      collectActionBusy = false;
+      updateStartButton();
+    }
+    return;
+  }
   // 核对/难卷只是打开本地已收到的卷，绝不能顺手 wakeWorkbuddy：
   // wake 会删 start.flag/hello、重发总控指令，还可能刷新 rubric-source；
   // 2026-12-23 实测：AI 已验收第21题并回写84份，点“判37份AI判不了的”却触发这里，
@@ -8283,7 +8364,7 @@ async function mainAction() {
   }
   // F249：reconcile/second-enter 是「一评结束后的表单期」入口，日常复核(recheckRunning)是判卷期后台活，
   // 两者不冲突——表单该建就建、二评入口该给就给，不能被后台日常复核挡掉。
-  if (recheckRunning && !['review', 'judge', 'tail', 'grade', 'reconcile', 'second-enter', ...COLLECT_ACTION_KINDS].includes(act.kind)) {
+  if (recheckRunning && !['review', 'judge', 'tail', 'grade', 'reconcile', 'second-enter', ...COLLECT_ACTION_KINDS, ...WEEKLY_ACTION_KINDS].includes(act.kind)) {
     toast('复核正在逐份判，等这一批判完再操作', true); return;
   }
   // F278（老师 09:28「二评判完切回核对页逐份定17份」）：二评result判满时，主按钮不再建表单/进二评，
@@ -8679,7 +8760,7 @@ function updateStartButton() {
     // 旧名单没有 done → secondRunning=true → 按钮禁用、卡在"正在二评200/200"、老师点不动也进不了归档。
     const secondRunning = !!(currentView && currentView.secondRecheck && !currentView.archived
       && currentView.phase !== 'done'
-      && !['review', 'judge', 'blocker', 'relearn', 'reconcile', 'second-enter', 'done', 'continue-exam', 'resume-task', ...COLLECT_ACTION_KINDS].includes(act.kind));
+      && !['review', 'judge', 'blocker', 'relearn', 'reconcile', 'second-enter', 'done', 'continue-exam', 'resume-task', ...COLLECT_ACTION_KINDS, ...WEEKLY_ACTION_KINDS].includes(act.kind));
     if (secondRunning) {
       b.dataset.act = 'second';
       b.disabled = true;
@@ -8715,7 +8796,7 @@ function updateStartButton() {
     // F249：reconcile/second-enter（表单期）加入豁免——后台日常复核/主循环残留都不该禁用
     // 二评表单入口（一评已结束，没有判卷主线可保护）。
     const formPhase = act.kind === 'reconcile' || act.kind === 'second-enter';
-    const recheckBlocking = !!recheckRunning && !['review', 'judge', 'tail', 'grade', 'reconcile', 'second-enter', 'continue-exam', 'resume-task', ...COLLECT_ACTION_KINDS].includes(act.kind);
+    const recheckBlocking = !!recheckRunning && !['review', 'judge', 'tail', 'grade', 'reconcile', 'second-enter', 'continue-exam', 'resume-task', ...COLLECT_ACTION_KINDS, ...WEEKLY_ACTION_KINDS].includes(act.kind);
     // 老师 2026-12-04 01:56：尾卷期按钮始终显示时序表的下一步动作（判 N 份尾卷 / 核对尾卷），
     // 不显示"正在判下一份尾卷…"这种进度态、也不禁用——尾卷判卷是后台的，
     // 老师点按钮是进核对页（尾卷页准备好才能跳转），两者不冲突。
@@ -8724,7 +8805,7 @@ function updateStartButton() {
     const ledgerBlocked = act.kind === 'ledger-blocked';
     // F328：收集四态（收集中/待派8路/8路判分中/判满待切尾卷）必须始终可点——
     // 主循环running、后台复核、同步都不能把主按钮锁成「批改中…」；点击由mainAction按真实阶段恢复。
-    const collectAction = COLLECT_ACTION_KINDS.includes(act.kind);
+    const collectAction = COLLECT_ACTION_KINDS.includes(act.kind) || WEEKLY_ACTION_KINDS.includes(act.kind);
     // F249：表单期(reconcile/second-enter)不被 running 残留禁用——一评已结束，
     // 主循环若还没退干净也不该挡住老师建表单/进二评。
     b.disabled = formPhase || collectAction || ledgerBlocked ? false
@@ -12665,13 +12746,18 @@ async function renderWeeklyParentSummary() {
   const box = $('weeklySummary');
   if (!box) return;
   const plan = cfg && cfg.weekly;
-  if (!currentSession || !plan || !plan.enabled || !window.api.weeklyPlan) { box.hidden = true; return; }
+  if (!currentSession || !plan || !plan.enabled || !window.api.weeklyPlan) {
+    weeklyParentPlan = null; _weeklyParentPlanFor = '';
+    if (box) box.hidden = true;
+    return;
+  }
   const seq = ++_weeklySummarySeq;
   const sid = currentSession.id;
   try {
     const res = await window.api.weeklyPlan({ parentId: sid });
     if (seq !== _weeklySummarySeq || !currentSession || currentSession.id !== sid) return;
-    if (!res || !res.ok || !res.enabled) { box.hidden = true; return; }
+    weeklyParentPlan = res; _weeklyParentPlanFor = sid;
+    if (!res || !res.ok || !res.enabled) { box.hidden = true; updateStartButton(); return; }
     const lanes = Array.isArray(res.lanes) ? res.lanes : [];
     box.hidden = false;
     box.innerHTML = '';
@@ -12684,7 +12770,8 @@ async function renderWeeklyParentSummary() {
       row.textContent = `第${lane.no}题（满分${lane.fullScore ?? '—'}）：已收 ${lane.collected}/${lane.target}，留尾 ${lane.keepTail} · ${state} · 已判 ${lane.scored}，待写回 ${lane.pending}，已写回 ${lane.written}`;
       box.appendChild(row);
     });
-  } catch (e) { if (seq === _weeklySummarySeq) box.hidden = true; }
+    updateStartButton();
+  } catch (e) { if (seq === _weeklySummarySeq) { weeklyParentPlan = { ok: false, error: (e && e.message) || String(e) }; _weeklyParentPlanFor = sid; box.hidden = true; updateStartButton(); } }
 }
 
 function renderWsFiles() {

@@ -29,6 +29,7 @@ const WeeklySiteBridge = require('./src/grading/weekly-site-bridge.js');
 const WeeklySiteCycle = require('./src/grading/weekly-site-cycle.js');
 const WeeklyLedgerTicker = require('./src/grading/weekly-ledger-ticker.js');
 const WeeklyWbproxyManifest = require('./src/grading/weekly-wbproxy-manifest.js');
+const WeeklyDispatch = require('./src/grading/weekly-dispatch.js');
 const OfflinePaths = require('./src/grading/offline-paths.js');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const SiteOperationQueue = require('./src/site-operation-queue.js');
@@ -11973,6 +11974,110 @@ async function weeklyWbproxyManifestForCurrentSession(payload) {
   }
 }
 ipcMain.handle('weekly-wbproxy-manifest', (e, payload) => weeklyLedgerExclusive(() => weeklyWbproxyManifestForCurrentSession(payload)));
+// ===== 周测主按钮→分发 N 路子代理（每题一个子代理）=====
+// 老师点周测父任务的主按钮后：校验每题都已过卷收齐、每题恰有一个子会话；在子会话自己的隔离
+// offline 目录里备好静态判分清单（每题固定 1 路 = 一个子代理，整题所有卷在这 1 路的 batch.json 里）；
+// 把「总控主控短句 + 每题子代理指令原文」写进 sessions/<parentId>/weekly/weekly-dispatch-<N>.md，
+// 返回短句供界面复制到剪贴板。WB 主控读文件后并行派 N 个子代理、各判各题；
+// 子代理写出的 result.jsonl 仍由现有 weekly-pool-poll 节拍器录入，本函数不改 records、不写分数。
+function loadWeeklySessionsForDispatch() {
+  const sessions = [];
+  try {
+    if (fs.existsSync(SESSIONS_DIR)) {
+      for (const fn of fs.readdirSync(SESSIONS_DIR)) {
+        if (fn.endsWith('.json')) { const one = readJson(path.join(SESSIONS_DIR, fn), null); if (one) { backfillWeeklyIdentity(one); sessions.push(one); } }
+      }
+    }
+  } catch (e) {}
+  return sessions;
+}
+
+// 给子会话落盘但不改 CURRENT_FILE（saveSessionScoped 会把当前会话切到子会话，这里绝不能调它）。
+function saveWeeklyChildScoped(child) {
+  child.updatedAt = new Date().toISOString();
+  try { backupSessionBeforeSave(child); } catch (e) {}
+  try { storeSessionImages(child); } catch (e) {}
+  writeJson(sessionPath(child.id), sessionForDisk(child));
+}
+
+// 必须在 withOfflinePaths(child, ...) 里调用：所有 offlinePaths() 都落在子会话自己的 offline 目录。
+function prepareWeeklyChildStaticBatch(child) {
+  const cfg0 = child.config || {};
+  const off0 = (cfg0.offline && typeof cfg0.offline === 'object') ? cfg0.offline : {};
+  let changed = false;
+  if (Number(off0.lanes) !== 1) { child.config = { ...cfg0, offline: { ...off0, lanes: 1 } }; changed = true; }
+  const recs = Array.isArray(child.records) ? child.records : [];
+  const havePool = recs.some(r => r && r.offlineLane) && fs.existsSync(offlinePaths().indexFile);
+  if (!havePool) {
+    const prep = collectPrepareDispatchForSession(child, { save: (c) => saveWeeklyChildScoped(c || child) });
+    if (!prep || !prep.ok) return { ok: false, code: 'weekly-prepare-failed', error: (prep && prep.error) || '周测子会话建离线清单失败' };
+    changed = false;   // prepare 内部已经用 save 回调保存过
+  }
+  if (changed) saveWeeklyChildScoped(child);
+  const bb = buildStaticGradeBatches(child);
+  if (!bb || !bb.ok) {
+    if (bb && bb.waitingRubric) return { ok: false, code: 'weekly-rubric-missing', waitingRubric: true, error: bb.error || '等待验收标准答案' };
+    return { ok: false, code: 'weekly-batch-failed', error: (bb && bb.error) || '生成本题静态清单失败' };
+  }
+  const prompt = buildStaticGradeInstruction(child.config, 1);
+  return { ok: true, prompt, total: bb.total, part: offlinePartDir(1) };
+}
+
+async function weeklyDispatchForCurrentSession(payload) {
+  try {
+    const s = currentSession();
+    if (!s) return { ok: false, code: 'no-session', error: '当前没有会话' };
+    const want = String((payload && payload.parentId) || '').trim();
+    if (want && want !== String(s.id || '')) return { ok: false, code: 'parent-mismatch', error: '周测分发请求的父任务与当前会话不一致' };
+    if (!(s.config && s.config.weekly && s.config.weekly.enabled === true) || WeeklyMode.weeklyParentOf(s)) {
+      return { ok: false, code: 'not-weekly-parent', error: '当前会话不是周测父任务，不能分发周测子代理' };
+    }
+    const weeklyDir = offlinePaths(s).weeklyDir;
+    if (!weeklyDir) return { ok: false, code: 'weekly-dir-missing', error: '周测父任务缺少 weekly 目录' };
+    const sessions = loadWeeklySessionsForDispatch();
+    const plan = WeeklyMode.aggregateWeeklyProgress(s.config.weekly, s.id, sessions);
+    if (!plan.ok) return { ok: false, code: 'weekly-plan-failed', error: plan.error || '周测进度读取失败' };
+    if (!plan.enabled) return { ok: false, code: 'weekly-disabled', error: '周测配置未启用' };
+    const lanes = Array.isArray(plan.lanes) ? plan.lanes : [];
+    if (lanes.length < 2) return { ok: false, code: 'weekly-too-few', error: '周测至少需要两道题' };
+    const notReady = lanes.filter(l => l.ready !== true);
+    if (notReady.length) return {
+      ok: false, code: 'weekly-not-collected',
+      error: `还有 ${notReady.length} 道题没到留尾点（${notReady.map(l => '第' + l.no + '题').join('、')}），先点主按钮继续过卷`,
+      notReady: notReady.map(l => l.no)
+    };
+    const bad = lanes.filter(l => !Array.isArray(l.children) || l.children.length !== 1);
+    if (bad.length) return { ok: false, code: 'weekly-children-missing', error: `这些题没有唯一子会话：${bad.map(l => '第' + l.no + '题').join('、')}`, lanes: bad.map(l => l.no) };
+    const items = [];
+    const missingRubric = [];
+    for (const lane of lanes) {
+      const childId = String(lane.children[0] || '');
+      const child = sessions.find(x => String(x.id || '') === childId);
+      if (!child) return { ok: false, code: 'weekly-child-missing', error: `第${lane.no}题的子会话不存在` };
+      let res = null;
+      try { res = withOfflinePaths(child, () => prepareWeeklyChildStaticBatch(child)); } catch (err) { res = { ok: false, error: String((err && err.message) || err) }; }
+      if (!res || !res.ok) {
+        if (res && res.waitingRubric) { missingRubric.push(lane.no); continue; }
+        return { ok: false, code: (res && res.code) || 'weekly-prepare-failed', error: `第${lane.no}题：${(res && res.error) || '准备静态清单失败'}` };
+      }
+      items.push({ no: lane.no, title: lane.title || '', childId: child.id, prompt: res.prompt });
+    }
+    if (missingRubric.length) {
+      return { ok: false, code: 'weekly-rubric-missing', waiting: missingRubric, error: `第${missingRubric.join('、')}题还没验收标准答案（AI 主控核对原始答案并提交 rubric.ai.json 后自动生成判分清单），暂不能分发` };
+    }
+    fs.mkdirSync(weeklyDir, { recursive: true });
+    const file = path.join(weeklyDir, `weekly-dispatch-${items.length}.md`);
+    const out = WeeklyDispatch.buildWeeklyDispatchInstruction({ parentId: s.id, file, lanes: items });
+    if (!out.ok) return out;
+    const tmp = file + '.tmp';
+    fs.writeFileSync(tmp, out.text, 'utf8');
+    fs.renameSync(tmp, file);
+    return { ok: true, laneCount: out.laneCount, names: out.names, lanes: out.lanes, file, clipboard: out.clipboard };
+  } catch (err) {
+    return { ok: false, code: 'weekly-dispatch-failed', error: String((err && err.message) || err) };
+  }
+}
+ipcMain.handle('weekly-dispatch', (e, payload) => weeklyLedgerExclusive(() => weeklyDispatchForCurrentSession(payload)));
 ipcMain.handle('weekly-ledger', (e, payload) => {
   // 只读账本快照；没有任何写文件动作。parentId 一旦给了就必须等于当前会话。
   try {
@@ -12559,9 +12664,8 @@ function evaluateGates(s, rec, opts) {
 // F284（一评重构2期）：从1期收集的会话记录补建一评派活索引（pK图 + pool/index.jsonl + rubric）。
 // 完成后前端调 wakeWorkbuddy() 复制"8路评分+红框+分类"指令，老师开WB会话派活。
 // 复用 writePartImage 的图落盘方式，格式与现有 offlineDispatch 完全一致，后续录入链路不用改。
-ipcMain.handle('collect-prepare-dispatch', () => {
+function collectPrepareDispatchForSession(s, opts) {
   try {
-    const s = currentSession();
     if (!s) return { ok: false, error: '没有进行中的会话' };
     const cfg = s.config || readConfig() || {};
     const lanes = offlineLanes(cfg);
@@ -12595,7 +12699,8 @@ ipcMain.handle('collect-prepare-dispatch', () => {
       if (!r.offlineState) GradingMachine.apply(r, { type: 'init', state: OFFLINE_WAIT, at });
       r.offlineLane = part; r.offlineSentAt = at;
     }
-    saveSession(s);
+    const persistSave = (opts && typeof opts.save === 'function') ? opts.save : saveSession;
+    persistSave(s);
     // F288（老师 12-15「红框和分类单独派一路一直跑」）：2期派活指令必须齐全——
     // 红框路(annotate/instruction.md) + 分类路(classify/instruction.md) 各自单独一路常驻。
     // 原来只有 wakeWorkbuddy 会写这两个指令，collect-prepare-dispatch 绕过它时指令缺失、
@@ -12605,7 +12710,8 @@ ipcMain.handle('collect-prepare-dispatch', () => {
     try { appendJsonl(path.join(USER_DIR, 'nav-log.jsonl'), { at, event: 'collect-prepare-dispatch', total: seq, lanes, noImage }); } catch (e) {}
     return { ok: true, total: seq, lanes, noImage, note: '已建pK图+pool索引+红框/分类指令；老师派8路评分+红框路+分类路' };
   } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
-});
+}
+ipcMain.handle('collect-prepare-dispatch', () => collectPrepareDispatchForSession(currentSession()));
 
 ipcMain.handle('collect-mark-complete', () => {
   try {
