@@ -111,3 +111,14 @@ test('周测父任务不被每秒单题统计快照覆盖（防止 237↔79 与 
   assert.ok(inner.includes('if (weeklyParentNow()) { updateStartButton(); return st; }'));
   assert.ok(inner.indexOf('if (weeklyParentNow()) { updateStartButton(); return st; }') < inner.indexOf("set('mTotal', st.total)"));
 });
+
+test('周测父任务不显示旧单题 ETA 红字（AI 批改已结束 · 待批改 N 份），定时刷新也拦住', () => {
+  const at = app.indexOf('function renderEta(status) {');
+  assert.ok(at > 0, '找不到 renderEta');
+  const body = app.slice(at, at + 700);
+  // 最早的分支就要拦住周测父任务，不能先走 offlineOn()/renderEtaLegacy 再改文案。
+  assert.match(body, /function renderEta\(status\) \{\s*\/\/[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*if \(weeklyParentNow\(\)\) \{\s*const chip = \$\('etaChip'\), line = \$\('offlineEta'\);\s*if \(chip\) chip\.hidden = true;\s*if \(line\) line\.hidden = true;\s*return;\s*\}/);
+  const fn = app.slice(app.indexOf('function paintWeeklyParentChrome()'), app.indexOf('async function mainAction()'));
+  assert.ok(fn.includes("if ($('etaChip')) $('etaChip').hidden = true;"));
+  assert.ok(fn.includes("if ($('offlineEta')) $('offlineEta').hidden = true;"));
+});

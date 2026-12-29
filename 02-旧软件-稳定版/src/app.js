@@ -888,7 +888,14 @@ async function pickMaterials(kind) {
   const firstText = r.files.find(f => f.type === 'text' && (f.text || '').trim());
   if (firstText) {
     const target = kind === 'rubric' ? $('rubricText') : $(kind === 'answer' ? 'matAnswerText' : 'matOriginalText');
-    if (!target.value.trim()) target.value = firstText.text;
+    if (kind === 'rubric') {
+      // 换题/换账号重新上传评分标准时，输入的往往就是新答案全文；旧实现只在输入框为空时才填，
+      // 结果新答案 PDF 的文字只进了 materials.rubric.files[].text，config.rubric 还留着旧题答案。
+      // 上传动作本身就是要换标准，所以直接替换并把新文本写进配置（随后续保存继续生效）。
+      target.value = firstText.text;
+      cfg = collectConfig();
+      await window.api.writeConfig(cfg);
+    } else if (!target.value.trim()) target.value = firstText.text;
   }
   toast(`已添加 ${r.files.length} 个文件`);
 }
@@ -5556,6 +5563,14 @@ function renderEtaLegacy(status) {
 }
 // 离线模式预计完成时间只拥抱实测：没有两笔真实写入就不报时间；AI 还在判的份数单独列明、不假装能预测。
 function renderEta(status) {
+  // 周测父任务本身不判卷，旧单题 ETA「AI 批改已结束 · 待批改 N 份」不能盖到周测进度下面；
+  // refreshEta 定时回来时会重新走这里，所以在这里拦，而不是只在 paintWeeklyParentChrome 里藏一次。
+  if (weeklyParentNow()) {
+    const chip = $('etaChip'), line = $('offlineEta');
+    if (chip) chip.hidden = true;
+    if (line) line.hidden = true;
+    return;
+  }
   if (!offlineOn()) { renderEtaLegacy(status); return; }
   const chip = $('etaChip'), line = $('offlineEta');
   if (!chip && !line) return;
@@ -7569,6 +7584,7 @@ function paintWeeklyParentChrome() {
     setT('dashSub', badPlan ? (sessionTaskLabel(currentSession) + ' · 周测进度读取失败') : (sessionTaskLabel(currentSession) + ' · 正在读取周测进度…'));
     setT('progressTxt', badPlan ? ('周测进度读取失败：' + (plan.error || '未知错误') + '（点主按钮重试）') : '正在读取周测各题进度…');
     if ($('etaChip')) $('etaChip').hidden = true;
+    if ($('offlineEta')) $('offlineEta').hidden = true;
     const none = $('todoNone');
     if (none) { none.hidden = false; none.textContent = badPlan ? '周测进度读取失败：点右边主按钮重试，不会改任何数据' : '正在读取周测各题进度…'; }
     const offline = $('todoOffline');
@@ -7633,6 +7649,7 @@ function paintWeeklyParentChrome() {
   if ($('progressBar')) $('progressBar').style.width = (sumTarget > 0 ? Math.max(0, Math.min(100, Math.round(sumCol / sumTarget * 100))) : 0) + '%';
   setT('progressTxt', `周测共 ${total} 题 · 已收齐 ${readyN}/${total} 题 · 评分标准已验收 ${accepted}/${total} 题 · 已判 ${Number(overall.scored) || 0} 份 · 待写回 ${Number(overall.pending) || 0} 份 · 已写回 ${Number(overall.written) || 0} 份`);
   if ($('etaChip')) $('etaChip').hidden = true;
+  if ($('offlineEta')) $('offlineEta').hidden = true;
   const none = $('todoNone');
   if (none) {
     none.hidden = false;
