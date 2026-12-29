@@ -42,7 +42,10 @@
         originalFiles: Array.isArray(q.originalFiles) ? q.originalFiles.slice() : [],
         answerFiles: Array.isArray(q.answerFiles) ? q.answerFiles.slice() : [],
         rubricFiles: Array.isArray(q.rubricFiles) ? q.rubricFiles.slice() : [],
-        materials: cleanMaterials(q.materials)
+        materials: cleanMaterials(q.materials),
+        // 材料/标准版本号：可选的空串表示“未登记版本”，老配置和旧数据不受影响。
+        materialsVersion: cleanText(q.materialsVersion),
+        standardVersion: cleanText(q.standardVersion)
       });
     }
     if (questions.length < 2) return { ok: false, error: '周测至少需要两道题' };
@@ -105,9 +108,18 @@
         rubric: rubric.text,
         offline: { ...(parent.offline && typeof parent.offline === 'object' ? parent.offline : {}), enabled: true, collectFirst: true, keepTail },
         weekly: { enabled: false, questions: [] },
-        weeklyParent: { parentId: cleanText(parentId), questionKey: q.key, questionNo: q.no }
+        weeklyParent: childWeeklyParent(q, parentId)
       }
     };
+  }
+
+  // 子会话出生时把本题的材料/标准版本快照写进归属链接；没登记版本的题不写这两个键，
+  // 保持旧子会话 weeklyParent 三项形状不变（既有导出包/测试的 JSON 口径）。
+  function childWeeklyParent(question, parentId) {
+    const link = { parentId: cleanText(parentId), questionKey: question.key, questionNo: question.no };
+    if (cleanText(question.materialsVersion)) link.materialsVersion = cleanText(question.materialsVersion);
+    if (cleanText(question.standardVersion)) link.standardVersion = cleanText(question.standardVersion);
+    return link;
   }
 
   // 过卷接到一份新原卷时先落在所属题；没有可识别题目标题的卷不能塞进任意一路。
@@ -177,7 +189,11 @@
       const scored = own.filter(r => (r.offlineState === 'graded' || r.offlineState === 'rescored') && Number.isFinite(Number(r.offlineScore))).length;
       const pending = own.filter(r => r.offlineState === 'graded').length;
       const tailReserved = own.filter(r => r.siteSubmitState !== 'submitted').length;
-      return { lane, key: question.key, no: question.no, title: question.title, fullScore: question.fullScore, ...state, tailReserved, scored, pending, written };
+      const laneOut = { lane, key: question.key, no: question.no, title: question.title, fullScore: question.fullScore, ...state, tailReserved, scored, pending, written };
+      // 材料/标准版本号只在登记过时透出；老配置的 lane 形状保持原样。
+      if (question.materialsVersion) laneOut.materialsVersion = question.materialsVersion;
+      if (question.standardVersion) laneOut.standardVersion = question.standardVersion;
+      return laneOut;
     });
     const overall = lanes.reduce((a, x) => ({
       target: a.target + x.target, collected: a.collected + x.collected, scored: a.scored + x.scored,

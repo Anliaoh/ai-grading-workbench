@@ -10566,13 +10566,25 @@ function weeklyIdentityOf(s) {
   const pick = v => (v && typeof v === 'object' && v.parentId && v.questionKey ? v : null);
   const wp = pick(s && s.weeklyParent) || pick(s && s.config && s.config.weeklyParent);
   if (!wp) return null;
-  return { parentId: String(wp.parentId), questionKey: String(wp.questionKey), questionNo: String(wp.questionNo || wp.questionKey) };
+  const identity = { parentId: String(wp.parentId), questionKey: String(wp.questionKey), questionNo: String(wp.questionNo || wp.questionKey) };
+  // 子会话出生时登记的材料/标准版本快照：只在有值时带上，老数据仍是三项身份形状。
+  const mv = wp.materialsVersion == null ? '' : String(wp.materialsVersion).trim();
+  const sv = wp.standardVersion == null ? '' : String(wp.standardVersion).trim();
+  if (mv) identity.materialsVersion = mv;
+  if (sv) identity.standardVersion = sv;
+  return identity;
 }
 function stampWeeklyRecordIdentity(rec, identity) {
   if (!rec || !identity) return false;
   const key = identity.questionKey, pid = identity.parentId, qno = identity.questionNo;
-  if (rec.paperKey === key && rec.weeklyParentId === pid && rec.weeklyQuestionNo === qno) return false;
+  const mv = identity.materialsVersion == null ? '' : String(identity.materialsVersion).trim();
+  const sv = identity.standardVersion == null ? '' : String(identity.standardVersion).trim();
+  if (rec.paperKey === key && rec.weeklyParentId === pid && rec.weeklyQuestionNo === qno
+    && (rec.weeklyMaterialsVersion || '') === mv && (rec.weeklyStandardVersion || '') === sv) return false;
   rec.paperKey = key; rec.weeklyParentId = pid; rec.weeklyQuestionNo = qno;
+  // 版本号跟着卷一起落盘：之后改材料/标准，旧卷仍能说明自己按哪一版判的。
+  if (mv) rec.weeklyMaterialsVersion = mv; else delete rec.weeklyMaterialsVersion;
+  if (sv) rec.weeklyStandardVersion = sv; else delete rec.weeklyStandardVersion;
   return true;
 }
 function backfillWeeklyIdentity(s) {
@@ -11914,7 +11926,9 @@ ipcMain.handle('weekly-plan', (e, payload) => {
       lane: x.lane, key: x.key, no: x.no, title: x.title, fullScore: x.fullScore,
       totalPapers: x.total, keepTail: x.keepTail, target: x.target, collected: x.collected,
       read: x.read, ready: x.ready, scored: x.scored, pending: x.pending, written: x.written, tailReserved: x.tailReserved,
-      children: Array.isArray(x.children) ? x.children : []
+      children: Array.isArray(x.children) ? x.children : [],
+      ...(x.materialsVersion ? { materialsVersion: x.materialsVersion } : {}),
+      ...(x.standardVersion ? { standardVersion: x.standardVersion } : {})
     }))
   };
 });
@@ -16766,7 +16780,7 @@ function recordPackageSafeConfig(raw) {
       for (const q of (Array.isArray(c.weekly.questions) ? c.weekly.questions : [])) {
         if (!q || typeof q !== 'object') continue;
         const outQ = {};
-        for (const k of ['key', 'no', 'selectedTaskNo', 'title', 'totalPapers', 'keepTail', 'fullScore', 'rubric', 'answer', 'original']) {
+        for (const k of ['key', 'no', 'selectedTaskNo', 'title', 'totalPapers', 'keepTail', 'fullScore', 'rubric', 'answer', 'original', 'materialsVersion', 'standardVersion']) {
           if (q[k] !== undefined) outQ[k] = q[k];
         }
         for (const k of ['originalFiles', 'answerFiles', 'rubricFiles']) outQ[k] = strip(q[k]);
@@ -16788,6 +16802,11 @@ function recordPackageSafeConfig(raw) {
       questionKey: String(c.weeklyParent.questionKey == null ? '' : c.weeklyParent.questionKey),
       questionNo: c.weeklyParent.questionNo == null ? '' : String(c.weeklyParent.questionNo)
     };
+    // 归属链接上的材料/标准版本快照随包迁移；未登记版本的旧子会话仍是三项。
+    for (const k of ['materialsVersion', 'standardVersion']) {
+      const v = String(c.weeklyParent[k] == null ? '' : c.weeklyParent[k]).trim();
+      if (v) safe.weeklyParent[k] = v;
+    }
   }
   const out = normalizeConfig(safe);
   // 分享包只带展示/评分所需的配置；接口地址与密钥绝不离开本机。
