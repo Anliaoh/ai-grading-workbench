@@ -26,6 +26,7 @@ const TaskSelection = require('./src/task-selection.js');
 const WeeklyMode = require('./src/grading/weekly-mode.js');
 const WeeklyLedger = require('./src/grading/weekly-ledger.js');
 const WeeklySiteBridge = require('./src/grading/weekly-site-bridge.js');
+const WeeklySiteCycle = require('./src/grading/weekly-site-cycle.js');
 const OfflinePaths = require('./src/grading/offline-paths.js');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const SiteOperationQueue = require('./src/site-operation-queue.js');
@@ -11975,7 +11976,15 @@ function collectWeeklyChildSessionsForWriteback(parentId) {
   } catch (err) {}
   return out;
 }
-ipcMain.handle('weekly-ledger-writeback', async (e, payload) => {
+// 周测账本的写回、回读对账、维护周期共用一把进程内单飞锁：同一时刻只允许一轮在跑，
+// 避免两次 IPC 同时切子会话/读写同一份 ledger，导致写回与对账互相踩现场。
+let weeklyLedgerOpBusy = false;
+async function weeklyLedgerExclusive(fn) {
+  if (weeklyLedgerOpBusy) return { ok: false, code: 'weekly-ledger-busy', error: '已有周测账本写回或对账任务在运行，请等待本轮结束' };
+  weeklyLedgerOpBusy = true;
+  try { return await fn(); } finally { weeklyLedgerOpBusy = false; }
+}
+async function weeklyLedgerWritebackForCurrentSession(payload) {
   // 把父任务账本里 pending 的结果逐题经现有单题回评通道写回网站；只处理智学网回评通道。
   // 约束：只认当前周测父任务自己的账本和自己的子会话；写回前临时切到目标子会话，写完恢复父任务现场；
   // 回执不明（提交后无确认/超时/回读分不符）转 unknown 不自动重发；提交前就能确定的拒绝回 pending。
@@ -12025,9 +12034,10 @@ ipcMain.handle('weekly-ledger-writeback', async (e, payload) => {
   } catch (err) {
     return { ok: false, code: 'weekly-ledger-writeback-failed', error: String((err && err.message) || err) };
   }
-});
+}
+ipcMain.handle('weekly-ledger-writeback', (e, payload) => weeklyLedgerExclusive(() => weeklyLedgerWritebackForCurrentSession(payload)));
 // 周测 unknown 条目的只读回读对账：只读智学网阅卷记录表，绝不提交任何分数。
-ipcMain.handle('weekly-ledger-reconcile', async (e, payload) => {
+async function weeklyLedgerReconcileForCurrentSession(payload) {
   try {
     const s = currentSession();
     if (!s) return { ok: false, code: 'no-session', error: '当前没有会话' };
@@ -12087,7 +12097,21 @@ ipcMain.handle('weekly-ledger-reconcile', async (e, payload) => {
   } catch (err) {
     return { ok: false, code: 'weekly-ledger-reconcile-failed', error: String((err && err.message) || err) };
   }
-});
+}
+ipcMain.handle('weekly-ledger-reconcile', (e, payload) => weeklyLedgerExclusive(() => weeklyLedgerReconcileForCurrentSession(payload)));
+// 周测维护周期：同一把单飞锁内先只读回读对账（unknown→written/pending），再逐题写回（仅 pending）。
+// 两步各自做完整预检，互不信任对方的中间结果；对账失败不阻止待写回项继续写回。
+async function weeklyLedgerCycleForCurrentSession(payload) {
+  try {
+    return await WeeklySiteCycle.runWeeklySiteCycle({
+      reconcile: () => weeklyLedgerReconcileForCurrentSession(payload),
+      writeback: () => weeklyLedgerWritebackForCurrentSession(payload)
+    });
+  } catch (err) {
+    return { ok: false, code: 'weekly-ledger-cycle-failed', error: String((err && err.message) || err) };
+  }
+}
+ipcMain.handle('weekly-ledger-cycle', (e, payload) => weeklyLedgerExclusive(() => weeklyLedgerCycleForCurrentSession(payload)));
 ipcMain.handle('session-image', (e, p) => {
   const no = String((p && p.no) || '');
   const sid = String((p && p.sessionId) || (currentSession() && currentSession().id) || '');
