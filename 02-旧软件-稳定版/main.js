@@ -24,6 +24,8 @@ const RecordsPackage = require('./src/records/package.js');
 const SiteAdapters = require('./src/site-adapters/index.js');
 const TaskSelection = require('./src/task-selection.js');
 const WeeklyMode = require('./src/grading/weekly-mode.js');
+const OfflinePaths = require('./src/grading/offline-paths.js');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const SiteOperationQueue = require('./src/site-operation-queue.js');
 
 // 回写、老师回评、尾卷直判共用同一个主进程队列；不能只依赖渲染层 TailLease。
@@ -272,49 +274,78 @@ function adaptSiteCode(code) {
 }
 ipcMain.handle('site-profile', () => ({ ok: true, profile: currentSiteProfile() }));
 const CURRENT_FILE = path.join(USER_DIR, 'current-session.json');
+
+// ---------- 评分池按会话解析（周测隔离） ----------
+// 旧单题会话继续用 USER_DIR/offline 等旧目录（路径逐字节兼容）；周测父/子会话各自落在
+// sessions/<id>/offline、wbproxy、wbproxy-recheck 下。offlinePaths() 每次调用时解析：
+// AsyncLocalStorage 显式作用域优先，否则跟随当前会话（current-session.json）。
+const _offlinePathScope = new AsyncLocalStorage();
+let _offlinePathsCache = { key: '', paths: null };
+function offlinePathsForSession(session) {
+  return OfflinePaths.resolveOfflinePaths(session, { userDir: USER_DIR, sessionsDir: SESSIONS_DIR });
+}
+function offlinePaths(session) {
+  if (session && typeof session === 'object' && session.id != null) return offlinePathsForSession(session);
+  const scoped = _offlinePathScope.getStore();
+  if (scoped) return scoped;
+  return activeOfflinePaths();
+}
+function withOfflinePaths(session, fn) {
+  return _offlinePathScope.run(offlinePathsForSession(session), fn);
+}
+function activeOfflinePaths() {
+  try {
+    const cur = readJson(CURRENT_FILE, null);
+    const id = cur && cur.id != null ? String(cur.id) : '';
+    if (!id) return offlinePathsForSession(null);
+    const file = sessionPath(id);
+    let st = null;
+    try { st = fs.statSync(file); } catch (e) {}
+    const key = id + '|' + (st ? st.mtimeMs + '|' + st.size : 'missing');
+    if (_offlinePathsCache.key === key && _offlinePathsCache.paths) return _offlinePathsCache.paths;
+    const s = st ? readJson(file, null) : null;
+    const paths = offlinePathsForSession(s);
+    _offlinePathsCache = { key, paths };
+    return paths;
+  } catch (e) {
+    return offlinePathsForSession(null);
+  }
+}
 const SHORTCUT_FLAG = path.join(USER_DIR, 'desktop-shortcut-created.flag');
 const SITES_FILE = path.join(USER_DIR, 'sites.json');
 const CRED_FILE = path.join(USER_DIR, 'site-credentials.json');
-const WBPROXY_DIR = path.join(USER_DIR, 'wbproxy');
-const WBPROXY_TASK = path.join(WBPROXY_DIR, 'task.json');
-const WBPROXY_RESULT = path.join(WBPROXY_DIR, 'result.json');
 // 图片指纹 → 上次结果。同一张答卷被重复投放时直接复用，不再写一遍 task.json。
-const WBPROXY_CACHE = path.join(WBPROXY_DIR, 'result-cache.json');
 const WBPROXY_CACHE_MAX = 800;
 // WorkBuddy 收到老师说「开始」后写这个旗标，软件立刻启动评分循环，不再等老师点按钮。
-const WBPROXY_START = path.join(WBPROXY_DIR, 'start.flag');
 // 老师 13:48：常驻后台心跳命令按 token 认自己的 stop 文件。
 // 每轮唤醒写新 token，旧 stop 文件留着当墓碑，避免新一轮清掉 stop 后旧心跳命令复活。
-const WBPROXY_HEARTBEAT_TOKEN = path.join(WBPROXY_DIR, 'heartbeat.token');
-function heartbeatStopFile(token) { return path.join(WBPROXY_DIR, 'heartbeat-' + String(token || 'none').replace(/[^A-Za-z0-9_-]/g, '') + '.stop'); }
+function heartbeatStopFile(token) { return path.join(offlinePaths().wbproxyDir, 'heartbeat-' + String(token || 'none').replace(/[^A-Za-z0-9_-]/g, '') + '.stop'); }
 function stopHeartbeatLoop(reason) {
   try {
-    const t = readJson(WBPROXY_HEARTBEAT_TOKEN, null);
+    const t = readJson(offlinePaths().wbproxyHeartbeatToken, null);
     const token = t && t.token;
     if (!token) return false;
-    fs.mkdirSync(WBPROXY_DIR, { recursive: true });
+    fs.mkdirSync(offlinePaths().wbproxyDir, { recursive: true });
     writeJson(heartbeatStopFile(token), { at: new Date().toISOString(), token, reason: String(reason || '本轮结束') });
     return true;
   } catch (e) { return false; }
 }
 function newHeartbeatToken() {
   const token = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
-  try { writeJson(WBPROXY_HEARTBEAT_TOKEN, { token, at: new Date().toISOString() }); } catch (e) {}
+  try { writeJson(offlinePaths().wbproxyHeartbeatToken, { token, at: new Date().toISOString() }); } catch (e) {}
   return token;
 }
 // 给 WorkBuddy 总控的一条 PowerShell 常驻命令：只发一次，循环写 hello，看到本轮 stop 文件就退出。
 function heartbeatLoopCommand(token) {
-  const h = path.join(WBPROXY_DIR, 'hello.json').replace(/\\/g, '/');
+  const h = path.join(offlinePaths().wbproxyDir, 'hello.json').replace(/\\/g, '/');
   const s = heartbeatStopFile(token).replace(/\\/g, '/');
   // PowerShell 单引号字符串里直接写双引号；不能再加反斜杠，否则 hello.json 变成非法 JSON。
   return `powershell -NoProfile -Command "\$h='${h}'; \$s='${s}'; while(-not (Test-Path -LiteralPath \$s)){ [IO.File]::WriteAllText(\$h,'{"role":"grade","at":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + '}'); Start-Sleep -Seconds 15 }"`;
 }
 // WorkBuddy 根据教师新批改意见筛出的「需要按新意见复核」卷号清单
-const WBPROXY_FEEDBACK = path.join(WBPROXY_DIR, 'feedback.json');
 // 复核子代理走**独立通道**，而且是「整批」而不是一份一份：
 // 软件把这一批要复核的卷（原卷图 + 原判 + 老师意见）连同判例一次性写成 batch.json，
 // 子代理直接读本地文件判，判完把结果写回 result.json；全程不碰阅卷网站。
-const RECHECK_DIR = path.join(USER_DIR, 'wbproxy-recheck');
 
 // 多通道（lane）：一个子代理一条通道，各写各的 batch.json / result.json，才不会互相覆盖。
 // 单目录的老做法只能挂一个复核子代理，判 35 份要 35 份的时间；拆成 4 路才是真的并行。
@@ -322,7 +353,6 @@ const RECHECK_DIR = path.join(USER_DIR, 'wbproxy-recheck');
 //   <root>/manifest.json       这一轮通道清单 {createdAt,total,lanes:[{lane,total}]}
 //   <root>/lane-N/batch.json   这一路要判的这几份
 //   <root>/lane-N/result.json  这一路的判读结果
-const OFFLINE_ROOT = path.join(USER_DIR, 'offline');
 // 老师 2026-12-06 13:37 接力换路：路数动态增长（旧路判满80退出、新路顶替），上限 32
 // （988/80≈13 波次 × 8 路，实际活跃路数约 8+13=21，32 留余量）
 const LANE_MAX = 32;
@@ -374,7 +404,7 @@ ipcMain.handle = (channel, listener) => _ipcHandle(channel, (e, ...args) => {
   return listener(e, ...args);
 });
 
-function channelRoot(kind) { return kind === 'offline' ? OFFLINE_ROOT : RECHECK_DIR; }
+function channelRoot(kind) { return kind === 'offline' ? offlinePaths().root : offlinePaths().recheckDir; }
 function manifestFile(kind) { return path.join(channelRoot(kind), 'manifest.json'); }
 function laneDirOf(kind, n) {
   const k = Math.max(1, Math.min(LANE_MAX, Math.floor(Number(n) || 1)));
@@ -393,15 +423,6 @@ function laneFiles(kind, n) {
 //   offline/pK/result.jsonl   第 K 路把结论追加成行（幂等：没写就是没判）
 //   offline/pK/heartbeat.json 子代理每轮写一次，软件据此判断这一路在不在
 // 好处：只追加、无竞态、天然均衡（part = 序号 % 路数）、断点续跑不用认领。
-const OFFLINE_POOL_DIR = path.join(OFFLINE_ROOT, 'pool');
-const OFFLINE_INDEX = path.join(OFFLINE_POOL_DIR, 'index.jsonl');
-const OFFLINE_RUBRIC_FILE = path.join(OFFLINE_ROOT, 'rubric.json');
-const OFFLINE_RUBRIC_AI_FILE = path.join(OFFLINE_ROOT, 'rubric.ai.json');
-const OFFLINE_RUBRIC_ACCEPTED_FILE = path.join(OFFLINE_ROOT, 'rubric-accepted.json');
-const OFFLINE_RUBRIC_ERROR_FILE = path.join(OFFLINE_ROOT, 'rubric-error.json');
-const OFFLINE_RUBRIC_SOURCE_FILE = path.join(OFFLINE_ROOT, 'rubric-source.json');
-const OFFLINE_RUBRIC_OCR_FILE = path.join(OFFLINE_ROOT, 'rubric-ocr.txt');
-const OFFLINE_RUBRIC_ASSETS_DIR = path.join(OFFLINE_ROOT, 'rubric-assets');
 const OFFLINE_RUBRIC_MAX_IMAGE_BYTES = 6 * 1024 * 1024;
 const OFFLINE_RUBRIC_MAX_TOTAL_BYTES = 20 * 1024 * 1024;
 const OFFLINE_RUBRIC_IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp']);
@@ -434,7 +455,7 @@ function writeOfflineRubricSource(cfg, s, opts) {
     materials: sourceMaterials,
     note: '请以 materials 中 exists=true 的原始答案文件为准（PDF/图片看原版，文字 OCR 仅索引）。只提取当前题的标准答案/评分要点，不抄题干；仅当答案本身包含需要画图的图形时，从原答案裁剪对应图片。'
   };
-  const oldMeta = readJson(OFFLINE_RUBRIC_SOURCE_FILE, null);
+  const oldMeta = readJson(offlinePaths().rubricSourceFile, null);
   const sourceKey = JSON.stringify({ sid, questionNo, maxScore: meta.maxScore, step: meta.scoreStep, materials: sourceMaterials });
   // OCR 文本长度等派生字段会随配置保存变化，不能仅凭它把老师已经验收的答案删掉。
   // 将“材料是否真的变了”和“source 元数据是否落后于当前任务”分开判断。
@@ -450,7 +471,7 @@ function writeOfflineRubricSource(cfg, s, opts) {
   const sameSemantic = !!oldKeyObj && semantic(oldKeyObj) === semantic({ sid, questionNo, maxScore: meta.maxScore, step: meta.scoreStep, materials: sourceMaterials });
   const staleSourceFile = !!oldMeta && oldMeta.sourceKey !== sourceKey && !sameSemantic;
   if (!oldMeta || oldMeta.sourceKey !== sourceKey) {
-    writeJson(OFFLINE_RUBRIC_SOURCE_FILE, { ...meta, sourceKey, at: new Date().toISOString() });
+    writeJson(offlinePaths().rubricSourceFile, { ...meta, sourceKey, at: new Date().toISOString() });
     // 只有原始材料确实换了、且当前任务没有一份已验收的答案时才清缓存。
     // ① AI 刚提交并验收的答案（opts.accepted）要保留，用它把旧题号的 source 对齐；
     // ② source 还停在旧任务/旧会话，但 rubric.json 已通过当前任务严格校验，也要保留。
@@ -463,21 +484,21 @@ function writeOfflineRubricSource(cfg, s, opts) {
       const preserveAccepted = !!(opts && opts.accepted) || (!!acceptedForCurrent && !sameTaskAsOldSource);
       if (!preserveAccepted) {
         // 切题/换答案了：只清评分标准缓存，绝不清学生卷或历史。
-        for (const f of [OFFLINE_RUBRIC_AI_FILE, OFFLINE_RUBRIC_ACCEPTED_FILE, OFFLINE_RUBRIC_ERROR_FILE, OFFLINE_RUBRIC_FILE, OFFLINE_RUBRIC_OCR_FILE]) {
+        for (const f of [offlinePaths().rubricAiFile, offlinePaths().rubricAcceptedFile, offlinePaths().rubricErrorFile, offlinePaths().rubricFile, offlinePaths().rubricOcrFile]) {
           try { fs.rmSync(f, { force: true }); } catch (e) {}
         }
-        try { fs.rmSync(OFFLINE_RUBRIC_ASSETS_DIR, { recursive: true, force: true }); } catch (e) {}
+        try { fs.rmSync(offlinePaths().rubricAssetsDir, { recursive: true, force: true }); } catch (e) {}
         _rubricAiErrorKey = '';
       }
     }
   }
-  try { fs.mkdirSync(OFFLINE_RUBRIC_ASSETS_DIR, { recursive: true }); } catch (e) {}
+  try { fs.mkdirSync(offlinePaths().rubricAssetsDir, { recursive: true }); } catch (e) {}
   return meta;
 }
 
 function readAcceptedRubric(sessionId, cfg) {
   try {
-    const d = readJson(OFFLINE_RUBRIC_FILE, null);
+    const d = readJson(offlinePaths().rubricFile, null);
     if (!d || d.source !== 'workbuddy-ai' || d.status !== 'ai-ready') return null;
     if (!GradeScoreContract.isAcceptedScale(d, cfg)) return null;
     if (!sessionId || String(d.sessionId || '') !== String(sessionId)) return null;
@@ -507,9 +528,9 @@ function validateAiRubricDraft(draft, s) {
   const rawImages = draft.images == null ? [] : draft.images;
   if (!Array.isArray(rawImages)) return { ok: false, error: 'images 必须是数组（没有图形答案就写 []）' };
   if (rawImages.length > 8) return { ok: false, error: 'images 最多 8 张，只放答案里确实涉及画图的裁图' };
-  try { fs.mkdirSync(OFFLINE_RUBRIC_ASSETS_DIR, { recursive: true }); } catch (e) { return { ok: false, error: '无法创建 rubric-assets' }; }
+  try { fs.mkdirSync(offlinePaths().rubricAssetsDir, { recursive: true }); } catch (e) { return { ok: false, error: '无法创建 rubric-assets' }; }
   let rootReal = '';
-  try { rootReal = fs.realpathSync(OFFLINE_RUBRIC_ASSETS_DIR); } catch (e) { return { ok: false, error: 'rubric-assets 不可用' }; }
+  try { rootReal = fs.realpathSync(offlinePaths().rubricAssetsDir); } catch (e) { return { ok: false, error: 'rubric-assets 不可用' }; }
   const images = [];
   let total = 0;
   for (let i = 0; i < rawImages.length; i++) {
@@ -517,8 +538,8 @@ function validateAiRubricDraft(draft, s) {
     const obj = typeof raw === 'string' ? { file: raw } : (raw && typeof raw === 'object' ? raw : {});
     const rel = String(obj.file || obj.path || '').replace(/\\/g, '/').replace(/^\.\//, '');
     if (!rel || path.posix.isAbsolute(rel) || rel.split('/').includes('..') || rel.includes('\0')) return { ok: false, error: `images[${i}] 必须用 rubric-assets/ 下的相对路径` };
-    const abs = path.resolve(OFFLINE_ROOT, rel);
-    const base = path.resolve(OFFLINE_ROOT, 'rubric-assets') + path.sep;
+    const abs = path.resolve(offlinePaths().root, rel);
+    const base = path.resolve(offlinePaths().root, 'rubric-assets') + path.sep;
     if (!abs.startsWith(base)) return { ok: false, error: `images[${i}] 只能引用 rubric-assets/ 里的文件` };
     let real = ''; let st = null;
     try { real = fs.realpathSync(abs); st = fs.statSync(abs); } catch (e) { return { ok: false, error: `images[${i}] 文件不存在：${rel}` }; }
@@ -550,26 +571,26 @@ function validateAiRubricDraft(draft, s) {
 let _rubricAiErrorKey = '';
 function ingestAiRubric(s) {
   if (!s || !s.config) return { ok: false, pending: true };
-  if (!fs.existsSync(OFFLINE_RUBRIC_AI_FILE)) return { ok: false, pending: true };
+  if (!fs.existsSync(offlinePaths().rubricAiFile)) return { ok: false, pending: true };
   let raw = ''; let draft = null;
-  try { raw = fs.readFileSync(OFFLINE_RUBRIC_AI_FILE, 'utf8'); draft = JSON.parse(raw.replace(/^\uFEFF/, '')); }
+  try { raw = fs.readFileSync(offlinePaths().rubricAiFile, 'utf8'); draft = JSON.parse(raw.replace(/^\uFEFF/, '')); }
   catch (e) {
     const key = 'parse:' + String(raw.length) + ':' + raw.slice(-32);
     if (key !== _rubricAiErrorKey) {
       _rubricAiErrorKey = key;
-      try { writeJson(OFFLINE_RUBRIC_ERROR_FILE, { ok: false, stage: 'json', error: 'rubric.ai.json 不是完整合法 JSON：' + String(e.message || e), sessionId: s.id, at: new Date().toISOString() }); } catch (e2) {}
+      try { writeJson(offlinePaths().rubricErrorFile, { ok: false, stage: 'json', error: 'rubric.ai.json 不是完整合法 JSON：' + String(e.message || e), sessionId: s.id, at: new Date().toISOString() }); } catch (e2) {}
     }
     return { ok: false, error: 'rubric.ai.json JSON 格式错误' };
   }
   const checked = validateAiRubricDraft(draft, s);
   if (!checked.ok) {
     // 旧版可能留下过“已接收”回执和被折算的 rubric.json；它们不再有资格驱动判分。
-    try { fs.rmSync(OFFLINE_RUBRIC_ACCEPTED_FILE, { force: true }); } catch (e) {}
-    try { fs.rmSync(OFFLINE_RUBRIC_FILE, { force: true }); } catch (e) {}
+    try { fs.rmSync(offlinePaths().rubricAcceptedFile, { force: true }); } catch (e) {}
+    try { fs.rmSync(offlinePaths().rubricFile, { force: true }); } catch (e) {}
     const key = 'invalid:' + checked.error;
     if (key !== _rubricAiErrorKey) {
       _rubricAiErrorKey = key;
-      try { writeJson(OFFLINE_RUBRIC_ERROR_FILE, { ok: false, stage: 'validate', error: checked.error, sessionId: s.id, at: new Date().toISOString() }); } catch (e) {}
+      try { writeJson(offlinePaths().rubricErrorFile, { ok: false, stage: 'validate', error: checked.error, sessionId: s.id, at: new Date().toISOString() }); } catch (e) {}
     }
     return { ok: false, error: checked.error };
   }
@@ -577,10 +598,10 @@ function ingestAiRubric(s) {
   const old = readAcceptedRubric(s.id, s.config);
   // 只有“已验收回执”也存在，才可跳过。若上次已写入 rubric.json 但重建批次失败，
   // 下次轮询必须重试，不能把没有回执的半成品误认成已接收。
-  if (old && old.aiRubricVersion === v.aiRubricVersion && fs.existsSync(OFFLINE_RUBRIC_ACCEPTED_FILE)) {
+  if (old && old.aiRubricVersion === v.aiRubricVersion && fs.existsSync(offlinePaths().rubricAcceptedFile)) {
     return { ok: true, already: true, version: v.aiRubricVersion };
   }
-  try { writeJson(OFFLINE_RUBRIC_FILE, { ...v, at: new Date().toISOString() }); } catch (e) { return { ok: false, error: '写入 rubric.json 失败：' + String(e.message || e) }; }
+  try { writeJson(offlinePaths().rubricFile, { ...v, at: new Date().toISOString() }); } catch (e) { return { ok: false, error: '写入 rubric.json 失败：' + String(e.message || e) }; }
   let bb = null;
   try { bb = buildStaticGradeBatches(s); } catch (e) { bb = { ok: false, error: String(e.message || e) }; }
   if (!bb || !bb.ok) {
@@ -588,7 +609,7 @@ function ingestAiRubric(s) {
     const key = 'batch:' + v.aiRubricVersion + ':' + error;
     if (key !== _rubricAiErrorKey) {
       _rubricAiErrorKey = key;
-      try { writeJson(OFFLINE_RUBRIC_ERROR_FILE, { ok: false, stage: 'batch', error, version: v.aiRubricVersion, sessionId: s.id, at: new Date().toISOString() }); } catch (e) {}
+      try { writeJson(offlinePaths().rubricErrorFile, { ok: false, stage: 'batch', error, version: v.aiRubricVersion, sessionId: s.id, at: new Date().toISOString() }); } catch (e) {}
     }
     return { ok: false, error };
   }
@@ -597,11 +618,11 @@ function ingestAiRubric(s) {
     ok: true, sessionId: s.id, version: v.aiRubricVersion, questionNo: v.questionNo, maxScore: v.maxScore,
     images: v.images.map(x => x.file), lanes: bb.lanes, total: bb.total, at: new Date().toISOString()
   };
-  try { writeJson(OFFLINE_RUBRIC_ACCEPTED_FILE, receipt); } catch (e) {}
+  try { writeJson(offlinePaths().rubricAcceptedFile, receipt); } catch (e) {}
   // 验收成功即把 source 元数据同步到当前题。否则新题首次验收后 source 仍可能停在旧题，
   // 下次任何唤醒调用都会把“题号变了”误判成换题并清掉刚验收的答案。
   try { writeOfflineRubricSource(s.config || readConfig(), s, { accepted: true }); } catch (e) {}
-  try { fs.rmSync(OFFLINE_RUBRIC_ERROR_FILE, { force: true }); } catch (e) {}
+  try { fs.rmSync(offlinePaths().rubricErrorFile, { force: true }); } catch (e) {}
   return { ...receipt, accepted: true };
 }
 
@@ -619,7 +640,7 @@ function startRubricAiDaemon() {
     } catch (e) { console.error('[AI答案接收]', e && e.message || e); }
   }, 1000);
 }
-function offlinePartDir(k) { return path.join(OFFLINE_ROOT, 'p' + Math.max(1, Math.min(LANE_MAX, Number(k) || 1))); } // 接力换路：p1~p32 动态目录
+function offlinePartDir(k) { return path.join(offlinePaths().root, 'p' + Math.max(1, Math.min(LANE_MAX, Number(k) || 1))); } // 接力换路：p1~p32 动态目录
 function offlineResultFile(k) { return path.join(offlinePartDir(k), 'result.jsonl'); }
 function offlineHeartbeatFile(k) { return path.join(offlinePartDir(k), 'heartbeat.json'); }
 function offlineStopFile(k) { return path.join(offlinePartDir(k), 'stop.txt'); }
@@ -636,7 +657,7 @@ function wakeLane(k, why) {
   try { writeJson(offlineLaneWakeFile(k), { at: now, why: String(why || '') }); } catch (e) {}
 }
 // 挂起等待脚本：子代理只跑它，不用每个回合自己 sleep 轮询。
-function offlineWaitScriptFile() { return path.join(OFFLINE_ROOT, 'wait_awake.sh'); }
+function offlineWaitScriptFile() { return path.join(offlinePaths().root, 'wait_awake.sh'); }
 function ensureWaitScript() {
   const f = offlineWaitScriptFile();
   const body = `#!/bin/sh
@@ -650,7 +671,7 @@ function ensureWaitScript() {
 #       ">=6 路心跳"永远不成立 -> start.flag 不写 -> 不过卷 -> 子代理空挂，整轮 done=0（20261204 卡死根因）。
 k=$1
 limit=\${2:-45}
-dir="${OFFLINE_ROOT.replace(/\\/g, '/')}/p$k"
+dir="${offlinePaths().root.replace(/\\/g, '/')}/p$k"
 hb="$dir/heartbeat.json"
 i=0
 while [ $i -lt $limit ]; do
@@ -674,35 +695,33 @@ echo TIMEOUT
 }
 // 软件发现某路该换班/早停时写请求，主控每次工具结果回来就照单派活；
 // 派完往 relay-done.jsonl 写同一个 key，避免重复派（老师 18:45 要求修上一轮空窗）。
-function offlineRelayRequestFile() { return path.join(OFFLINE_ROOT, 'relay-request.jsonl'); }
-function offlineRelayDoneFile() { return path.join(OFFLINE_ROOT, 'relay-done.jsonl'); }
+function offlineRelayRequestFile() { return path.join(offlinePaths().root, 'relay-request.jsonl'); }
+function offlineRelayDoneFile() { return path.join(offlinePaths().root, 'relay-done.jsonl'); }
 // 给主控看的汇总：哪些路现在等着接班/早停了，一次读完，不用逐行解析 jsonl。
-function offlineRelayNeedFile() { return path.join(OFFLINE_ROOT, 'relay-need.json'); }
+function offlineRelayNeedFile() { return path.join(offlinePaths().root, 'relay-need.json'); }
 // 老师 2026-12-02 22:30：主控自己也会因为长跑被压缩（压缩后它会忘掉"要轮询"而停住，老师那边只看到进度不动）。
 // 主控每轮 sleep 前 touch 这个文件；软件据此在状态页显示主控心跳，超过 3 分钟提示老师重启主控会话。
-function offlineMasterHeartbeatFile() { return path.join(OFFLINE_ROOT, 'master-heartbeat.json'); }
+function offlineMasterHeartbeatFile() { return path.join(offlinePaths().root, 'master-heartbeat.json'); }
 let relaySleepSec = 30;   // 软件算给主控的等待秒数，写进 relay-need.json，主控照它 sleep（别硬轮询 30 秒）
 // 老师 2026-11-30：红框标注改由专门子代理负责，评卷子代理只判分。
 // 标注子代理单独一个目录、单独写 result.jsonl，绝不和 pK/result.jsonl 混在一起。
 // 阶段闹钟 advisor 的私有目录——只读 phase.json、阶段回报叫醒主控（2026-12-06 收敛），
 // 不参与批卷、不读软件诊断文件。收工信号和其他路一样走 stop.txt。
-const OFFLINE_ADVISOR_DIR = path.join(OFFLINE_ROOT, 'advisor');
 // v368：通用化——软件目录/数据目录在运行时推导，不写死任何盘符。
 // advisor 指令模板里用 {{APP_ROOT}} / {{DATA_ROOT}} 占位，启动时生成一份当前机器可用的
 // offline/advisor/instruction.md；主控 prompt 指向生成物，换机不用改任何文件。
 const APP_ROOT = __dirname.replace(/\\/g, '/');
 const ADVISOR_TEMPLATE_FILE = path.join(__dirname, '_兜底观察代理.md');
-const ADVISOR_INSTRUCTION_FILE = path.join(OFFLINE_ADVISOR_DIR, 'instruction.md');
 function ensureAdvisorInstruction() {
   try {
     if (!fs.existsSync(ADVISOR_TEMPLATE_FILE)) return '';
     let t = fs.readFileSync(ADVISOR_TEMPLATE_FILE, 'utf-8');
     t = t.replace(/\{\{APP_ROOT\}\}/g, APP_ROOT).replace(/\{\{DATA_ROOT\}\}/g, USER_DIR.replace(/\\/g, '/'));
-    fs.mkdirSync(OFFLINE_ADVISOR_DIR, { recursive: true });
-    if (!fs.existsSync(ADVISOR_INSTRUCTION_FILE) || fs.readFileSync(ADVISOR_INSTRUCTION_FILE, 'utf-8') !== t) {
-      fs.writeFileSync(ADVISOR_INSTRUCTION_FILE, t, 'utf-8');
+    fs.mkdirSync(offlinePaths().advisorDir, { recursive: true });
+    if (!fs.existsSync(offlinePaths().advisorInstructionFile) || fs.readFileSync(offlinePaths().advisorInstructionFile, 'utf-8') !== t) {
+      fs.writeFileSync(offlinePaths().advisorInstructionFile, t, 'utf-8');
     }
-    return ADVISOR_INSTRUCTION_FILE.replace(/\\/g, '/');
+    return offlinePaths().advisorInstructionFile.replace(/\\/g, '/');
   } catch (e) { return ''; }
 }
 // v368：wait_phase.sh 也改为按当前数据目录生成，换机不再指向旧盘。
@@ -711,14 +730,14 @@ function ensureWaitPhaseScript() {
   // 否则打包后写不进去、advisor 永远找不到 wait_phase.sh（测试版在磁盘上所以没暴露）。
   // v375：旧机是全新数据目录时 advisor/ 还不存在，writeFileSync 会静默失败（被 catch 吞掉）
   // → 哨兵脚本缺失。这里先建目录，保证任何机器第一次启动都能生成。
-  try { fs.mkdirSync(OFFLINE_ADVISOR_DIR, { recursive: true }); } catch (e) {}
-  const f = path.join(OFFLINE_ADVISOR_DIR, 'wait_phase.sh');
+  try { fs.mkdirSync(offlinePaths().advisorDir, { recursive: true }); } catch (e) {}
+  const f = path.join(offlinePaths().advisorDir, 'wait_phase.sh');
   const body = `#!/bin/sh
 # 阶段闹钟挂起脚本（v368：路径由软件按当前数据目录生成）
 # 用法: sh wait_phase.sh <上次看到的phase> [最长秒数，默认300]
 # 输出: <新phase> | STOP（软件整轮收工） | SAME（超时阶段没变：静默再挂一轮）
-phase_file="${OFFLINE_ROOT.replace(/\\/g, '/')}/advisor/phase.json"
-stop_file="${OFFLINE_ROOT.replace(/\\/g, '/')}/advisor/stop.txt"
+phase_file="${offlinePaths().root.replace(/\\/g, '/')}/advisor/phase.json"
+stop_file="${offlinePaths().root.replace(/\\/g, '/')}/advisor/stop.txt"
 last="$1"
 limit=\${2:-300}
 i=0
@@ -740,7 +759,7 @@ echo SAME
   } catch (e) {}
 }
 
-function offlineAdvisorStopFile() { return path.join(OFFLINE_ADVISOR_DIR, 'stop.txt'); }
+function offlineAdvisorStopFile() { return path.join(offlinePaths().advisorDir, 'stop.txt'); }
 // 老师 2026-12-04 14:36 阶段闹钟方案：软件每推进一个阶段就写 offline/advisor/phase.json，
 // advisor 只轮询这一个文件（不碰其它诊断文件）——阶段变化就回报"请主控做X"并结束回合，
 // 它的完成回报是后台完成通知、能叫醒已结束回合的主控。主控醒来按阶段重新派子代理（重派不转岗）。
@@ -748,8 +767,8 @@ function offlineAdvisorStopFile() { return path.join(OFFLINE_ADVISOR_DIR, 'stop.
 const ADVISOR_PHASE_ORDER = { trial: 0, tail: 1, recheck: 2, finish: 3 };
 function writeAdvisorPhase(phase, extra) {
   try {
-    fs.mkdirSync(OFFLINE_ADVISOR_DIR, { recursive: true });
-    const fp = path.join(OFFLINE_ADVISOR_DIR, 'phase.json');
+    fs.mkdirSync(offlinePaths().advisorDir, { recursive: true });
+    const fp = path.join(offlinePaths().advisorDir, 'phase.json');
     // 老师 2026-12-04 14:48 时序表审查漏洞3：phase 只能前进不能倒退。
     // 一评 finish 若抢在二评 recheck 之前写， advisor 会看到 finish→recheck 的倒退误报。
     const old = readJson(fp, null);
@@ -771,16 +790,16 @@ function writeAdvisorPhase(phase, extra) {
 // 老师 2026-12-03 23:57：前端检测 advisor 是否已被派（主控常漏派，文件叫不醒它）
 ipcMain.handle('advisor-state', () => {
   try {
-    const exists = fs.existsSync(OFFLINE_ADVISOR_DIR);
-    const files = exists ? fs.readdirSync(OFFLINE_ADVISOR_DIR).filter(f => /^report-.*\.md$/.test(f)) : [];
+    const exists = fs.existsSync(offlinePaths().advisorDir);
+    const files = exists ? fs.readdirSync(offlinePaths().advisorDir).filter(f => /^report-.*\.md$/.test(f)) : [];
     let lastReportAt = 0;
     for (const f of files) {
-      try { const m = fs.statSync(path.join(OFFLINE_ADVISOR_DIR, f)).mtimeMs; if (m > lastReportAt) lastReportAt = m; } catch (e) {}
+      try { const m = fs.statSync(path.join(offlinePaths().advisorDir, f)).mtimeMs; if (m > lastReportAt) lastReportAt = m; } catch (e) {}
     }
     // v399：停跳待命态——all-lanes-down 时主进程写了 offline/pause-state.json，
     // 顺带返回给前端显示「等待子代理接管」，不用新增 IPC 通道。
     let pauseState = null;
-    try { const pf = path.join(OFFLINE_ROOT, 'pause-state.json'); if (fs.existsSync(pf)) pauseState = readJson(pf, null); } catch (e) {}
+    try { const pf = path.join(offlinePaths().root, 'pause-state.json'); if (fs.existsSync(pf)) pauseState = readJson(pf, null); } catch (e) {}
     return { ok: true, exists, reports: files.length, lastReportAt, pauseState };
   } catch (e) { return { ok: false, exists: false, reports: 0, lastReportAt: 0, pauseState: null }; }
 });
@@ -789,28 +808,26 @@ ipcMain.handle('start-flag-state', () => {
   try {
     const cur = readJson(CURRENT_FILE, null);
     const sid = cur && cur.id ? String(cur.id) : '';
-    return { ok: true, exists: fs.existsSync(WBPROXY_START), session: !!sid };
+    return { ok: true, exists: fs.existsSync(offlinePaths().wbproxyStart), session: !!sid };
   } catch (e) { return { ok: false, exists: false, session: false }; }
 });
 // F119（2026-12-07 22:06）：第三批唤醒闸门——老师点核对按钮后写 batch3-start.flag，
 // 软件到尾卷点只有看到这个 flag 才开尾卷循环（否则等老师唤醒，不自动进）。
-const BATCH3_START = path.join(WBPROXY_DIR, 'batch3-start.flag');
-ipcMain.handle('batch3-start-state', () => ({ ok: true, exists: fs.existsSync(BATCH3_START) }));
+ipcMain.handle('batch3-start-state', () => ({ ok: true, exists: fs.existsSync(offlinePaths().batch3Start) }));
 ipcMain.handle('batch3-mark-start', () => {
-  try { fs.mkdirSync(WBPROXY_DIR, { recursive: true }); writeJson(BATCH3_START, { at: new Date().toISOString() }); return { ok: true }; }
+  try { fs.mkdirSync(offlinePaths().wbproxyDir, { recursive: true }); writeJson(offlinePaths().batch3Start, { at: new Date().toISOString() }); return { ok: true }; }
   catch (e) { return { ok: false, error: String(e && e.message || e) }; }
 });
 ipcMain.handle('batch3-clear-start', () => {
-  try { fs.rmSync(BATCH3_START, { force: true }); return { ok: true }; }
+  try { fs.rmSync(offlinePaths().batch3Start, { force: true }); return { ok: true }; }
   catch (e) { return { ok: false, error: String(e && e.message || e) }; }
 });
 // F144（2026-12-08，老师要测「软件重启后自动续跑」）：持久化 API 批改运行状态。
 // apiAutoMode 是前端内存变量、重启即丢；记到数据目录，启动时据此恢复 worker + 主循环。
 // 带 sessionId：旧 flag 配新会话时不能误恢复。
-const API_RUN_FLAG = path.join(WBPROXY_DIR, 'api-run.flag');
 ipcMain.handle('api-run-state', () => {
   try {
-    const f = readJson(API_RUN_FLAG, null);
+    const f = readJson(offlinePaths().apiRunFlag, null);
     const cur = readJson(CURRENT_FILE, null);
     return { ok: true, active: !!f, sessionId: f ? String(f.sessionId || '') : '',
       aiMode: f ? String(f.aiMode || '') : '', at: f ? f.at : '',
@@ -819,13 +836,13 @@ ipcMain.handle('api-run-state', () => {
 });
 ipcMain.handle('api-run-mark', (e, p) => {
   try {
-    fs.mkdirSync(WBPROXY_DIR, { recursive: true });
-    writeJson(API_RUN_FLAG, { at: new Date().toISOString(), sessionId: String((p && p.sessionId) || ''), aiMode: String((p && p.aiMode) || '') });
+    fs.mkdirSync(offlinePaths().wbproxyDir, { recursive: true });
+    writeJson(offlinePaths().apiRunFlag, { at: new Date().toISOString(), sessionId: String((p && p.sessionId) || ''), aiMode: String((p && p.aiMode) || '') });
     return { ok: true };
   } catch (err) { return { ok: false, error: String(err && err.message || err) }; }
 });
 ipcMain.handle('api-run-clear', () => {
-  try { fs.rmSync(API_RUN_FLAG, { force: true }); return { ok: true }; }
+  try { fs.rmSync(offlinePaths().apiRunFlag, { force: true }); return { ok: true }; }
   catch (e) { return { ok: false, error: String(e && e.message || e) }; }
 });
 
@@ -880,23 +897,22 @@ ipcMain.handle('api-reason-backfill', () => {
   return { ok: true, fixed };
 });
 
-const OFFLINE_ANNOTATE_DIR = path.join(OFFLINE_ROOT, 'annotate');
-function offlineAnnotateResultFile() { return path.join(OFFLINE_ANNOTATE_DIR, 'result.jsonl'); }
+function offlineAnnotateResultFile() { return path.join(offlinePaths().annotateDir, 'result.jsonl'); }
 // 统一派单队列（老师 2026-12-06 定）：进尾卷时软件把所有非零分卷建成一个队列，
 // 分片给红框路(lane0)+转岗评分路(1~N)，每份唯一 owner、做完一份领一份、不重复不漏。
 // 路径全在数据目录（通用化）。
-function offlineAnnotateDispatchFile() { return path.join(OFFLINE_ANNOTATE_DIR, 'dispatch.json'); }
+function offlineAnnotateDispatchFile() { return path.join(offlinePaths().annotateDir, 'dispatch.json'); }
 // 老师 09:50：复核改分/旧框作废后要给红框路一份重画队列；它和 result.jsonl 分开，
 // 避免把「已经画过」的旧结论当成新任务。画好后仍写回 result.jsonl，软件按最后一行覆盖。
-function offlineAnnotateRedrawFile() { return path.join(OFFLINE_ANNOTATE_DIR, 'redraw.jsonl'); }
-function offlineAnnotateHeartbeatFile() { return path.join(OFFLINE_ANNOTATE_DIR, 'heartbeat.json'); }
-function offlineAnnotateStopFile() { return path.join(OFFLINE_ANNOTATE_DIR, 'stop.txt'); }
+function offlineAnnotateRedrawFile() { return path.join(offlinePaths().annotateDir, 'redraw.jsonl'); }
+function offlineAnnotateHeartbeatFile() { return path.join(offlinePaths().annotateDir, 'heartbeat.json'); }
+function offlineAnnotateStopFile() { return path.join(offlinePaths().annotateDir, 'stop.txt'); }
 // 复核改分后旧框会和分数对不上，软件写一条重画任务，红框路/转岗评分路都要认它。
 // 尾卷不在离线 pool/index.jsonl 里，红框路看不到它们。
 // 软件每落一份尾卷就往这里写一条任务，红框路画完照常 append 到 annotate/result.jsonl，
 // 软件按 no 认领（见 applyOfflineAnnotationResult 的 tailConfirm 分支）。
-function offlineAnnotateTailTasksFile() { return path.join(OFFLINE_ANNOTATE_DIR, 'tail-tasks.jsonl'); }
-function offlineAnnotateTailImageDir() { return path.join(OFFLINE_ANNOTATE_DIR, 'tail-images'); }
+function offlineAnnotateTailTasksFile() { return path.join(offlinePaths().annotateDir, 'tail-tasks.jsonl'); }
+function offlineAnnotateTailImageDir() { return path.join(offlinePaths().annotateDir, 'tail-images'); }
 // 统一派单队列：读所有 pK/annotate.jsonl 的坐标，按 no 建索引。
 function readAnnotateCoordIndex(s) {
   const idx = new Map();
@@ -943,14 +959,14 @@ function buildAnnotateDispatchQueue(s) {
     // 改成：没判出来就一直是 pending（谁都能领），按 result.jsonl 的 no 去重保证不重复判。
     // 卷号 → part/image 从 pool/index.jsonl 查（records 没 part/image 字段，只有 imageFile）
     const loc = new Map();
-    for (const x of readJsonl(path.join(OFFLINE_ROOT, 'pool', 'index.jsonl'))) {
+    for (const x of readJsonl(path.join(offlinePaths().root, 'pool', 'index.jsonl'))) {
       const no = String((x && x.no) || '');
       if (no && !loc.has(no)) loc.set(no, { part: Number(x.part) || 0, image: String(x.image || '') });
     }
     // 进尾卷了？（判活用 pause-state.phase，不依赖 handoff.txt）
     let tailNow = false;
     try {
-      const ps = readJson(path.join(WBPROXY_DIR, 'pause-state.json'), null);
+      const ps = readJson(path.join(offlinePaths().wbproxyDir, 'pause-state.json'), null);
       tailNow = !!(ps && (/tail/.test(String(ps.phase || '')) || String(ps.reason || '').includes('尾卷')));
     } catch (e) {}
     const handedOff = new Set();
@@ -1131,7 +1147,7 @@ function queueTailAnnotate(rec, reason) {
     // 红框路子代理标满 40 份后已结束回合，光写 tail-tasks.jsonl 叫不醒它。
     // 写 wake-main.flag 叫醒主控，让主控安排红框路（原代理转岗、不需新派）接手画框。
     try {
-      writeJson(path.join(WBPROXY_DIR, 'wake-main.flag'), {
+      writeJson(path.join(offlinePaths().wbproxyDir, 'wake-main.flag'), {
         at: new Date().toISOString(), reason: '尾卷红框任务已就绪', no,
         hint: '读 offline/annotate/tail-tasks.jsonl，让红框路子代理逐份画框写 annotate/result.jsonl'
       });
@@ -1145,7 +1161,7 @@ function queueAnnotateRedraw(rec, reason) {
   const drawPoints = recPoints(rec).filter(p => Number(p.got) > 0);
   if (Number(rec.score) <= 0 || !drawPoints.length) return false;
   try {
-    fs.mkdirSync(OFFLINE_ANNOTATE_DIR, { recursive: true });
+    fs.mkdirSync(offlinePaths().annotateDir, { recursive: true });
     return appendJsonl(offlineAnnotateRedrawFile(), {
       at: new Date().toISOString(),
       no: String(rec.no),
@@ -1167,26 +1183,25 @@ function scheduleAnnotateRedraw(rec, reason) {
 }
 // 老师 2026-12-01 00:40「把同类卷子代理进来」：软件本地文本相似度不准，
 // 改由独立分类子代理看图 + 老师意见 + 逐得分点状态分组。软件只读它的结果展示。
-const OFFLINE_CLASSIFY_DIR = path.join(OFFLINE_ROOT, 'classify');
-function offlineClassifyTasksFile() { return path.join(OFFLINE_CLASSIFY_DIR, 'tasks.json'); }
-function offlineClassifyResultFile() { return path.join(OFFLINE_CLASSIFY_DIR, 'result.jsonl'); }
+function offlineClassifyTasksFile() { return path.join(offlinePaths().classifyDir, 'tasks.json'); }
+function offlineClassifyResultFile() { return path.join(offlinePaths().classifyDir, 'result.jsonl'); }
 // 老师 13:56：分类子代理先给出 AI 暂定口径，评分路马上复用；老师后面抽检/同类卷改口径时再快速更正。
-function offlineClassifyRulesFile() { return path.join(OFFLINE_CLASSIFY_DIR, 'rules.jsonl'); }
+function offlineClassifyRulesFile() { return path.join(offlinePaths().classifyDir, 'rules.jsonl'); }
 // 老师 09:40「发现矛盾时顺便复核」：分类子代理看到同一写法同一得分点却不同分，
 // 就再看原卷把结论写到这里；软件自动应用（只改本地记录并标待同步，绝不碰网站）。
-function offlineClassifyRecheckFile() { return path.join(OFFLINE_CLASSIFY_DIR, 'recheck.jsonl'); }
-function offlineClassifyHeartbeatFile() { return path.join(OFFLINE_CLASSIFY_DIR, 'heartbeat.json'); }
-function offlineClassifyStopFile() { return path.join(OFFLINE_CLASSIFY_DIR, 'stop.txt'); }
+function offlineClassifyRecheckFile() { return path.join(offlinePaths().classifyDir, 'recheck.jsonl'); }
+function offlineClassifyHeartbeatFile() { return path.join(offlinePaths().classifyDir, 'heartbeat.json'); }
+function offlineClassifyStopFile() { return path.join(offlinePaths().classifyDir, 'stop.txt'); }
 // 同类卷分类任务：软件只负责把「已录入真分 + 逐得分点 + 老师意见」快照写出去，
 // 真正的「是不是同一根因」由子代理看原卷图判定。快照每次回评后重写，子代理每轮读最新版。
 // 老师 10:09「统一口径 + 更快判断」：把老师核定过的判例压成评分口径卡。
 // 评分子代理先看卡：卷号直接命中/写法命中就按卡给分，不再每份从头推一遍。
-const OFFLINE_RULES_FILE = path.join(OFFLINE_ROOT, 'rules.json');
-const OFFLINE_RULES_HISTORY = path.join(OFFLINE_ROOT, 'rules.history.jsonl');
 function ruleKeyOf(pointId, match) {
   return String(pointId || '') + '|' + String(match || '').replace(/\s+/g, '').slice(0, 80);
 }
 function writeOfflineRules(s) {
+  const OFFLINE_RULES_FILE = offlinePaths(s).rulesFile;
+  const OFFLINE_RULES_HISTORY = offlinePaths(s).rulesHistoryFile;
   if (!s || !Array.isArray(s.records)) return 0;
   try {
     const prev = readJson(OFFLINE_RULES_FILE, null);
@@ -1320,14 +1335,14 @@ function writeOfflineRules(s) {
   } catch (e) { return 0; }
 }
 function offlineClassifyImagePath(no) {
-  const row = readJsonl(OFFLINE_INDEX).find(x => String(x && x.no) === String(no));
+  const row = readJsonl(offlinePaths().indexFile).find(x => String(x && x.no) === String(no));
   if (!row || !row.image) return '';
   return path.join(offlinePartDir(row.part), row.image);
 }
 function writeOfflineClassifyTasks(s) {
   if (!s || !Array.isArray(s.records)) return 0;
   try {
-    fs.mkdirSync(OFFLINE_CLASSIFY_DIR, { recursive: true });
+    fs.mkdirSync(offlinePaths().classifyDir, { recursive: true });
     writeOfflineRules(s);   // 老师判例变了，评分口径卡跟着刷新
     // 老师 2026-12-03 22:47：本地粗分做**预处理**——把"得分点+写法+该点得分"的粗分组
     // 作为建议喂给分类子代理，子代理看图确认/修正（归属错了就改），保证每卷都被处理、也更快。
@@ -1379,9 +1394,9 @@ function writeOfflineClassifyTasks(s) {
     if (diff.length) appendJsonl(offlineClassifyTasksDiffFile(), { at, tasksAt: at, items: diff.slice(0, 400) });
     // 分类节点制：每累计 50 份新卷写一个节点信号（F110 2026-12-07 20:45 老师定，原 200 份太稀、
     // 分类严重滞后于评分；50 份一节点让分类跟上批次完成判据）。主控自查 node.json 通知分类子代理做集中校验。
-    // 路径用现成 OFFLINE_CLASSIFY_DIR（数据目录，换机通用化）。
+    // 路径用现成 offlinePaths().classifyDir（数据目录，换机通用化）。
     try {
-      const nodeFile = path.join(OFFLINE_CLASSIFY_DIR, 'node.json');
+      const nodeFile = path.join(offlinePaths().classifyDir, 'node.json');
       const prevNode = readJson(nodeFile, null);
       const doneSince = Number(prevNode && prevNode.atCount) || 0;
       // 每累计 50 份才写节点（F110，原 200）
@@ -1530,10 +1545,9 @@ function offlineHandoffFile(k) { return path.join(offlinePartDir(k), 'handoff.tx
 function offlineLaneAnnotateFile(k) { return path.join(offlinePartDir(k), 'annotate.jsonl'); }
 // 老师 15:51：每路只读自己的小队列，不再扫大 index.jsonl。
 function offlineLaneQueueFile(k) { return path.join(offlinePartDir(k), 'queue.json'); }
-function offlineClassifyTasksDiffFile() { return path.join(OFFLINE_CLASSIFY_DIR, 'tasks.diff.jsonl'); }
+function offlineClassifyTasksDiffFile() { return path.join(offlinePaths().classifyDir, 'tasks.diff.jsonl'); }
 // 老师 16:10：难卷不专设代理；哪一路遇到就转给最多 2 个动态难卷路，不重判整份。
-const OFFLINE_HARD_DIR = path.join(OFFLINE_ROOT, 'hard');
-function offlineHardQueueFile() { return path.join(OFFLINE_HARD_DIR, 'queue.jsonl'); }
+function offlineHardQueueFile() { return path.join(offlinePaths().hardDir, 'queue.jsonl'); }
 function offlineHardLaneFile(k) { return path.join(offlinePartDir(k), 'hard-queue.json'); }
 // 难卷卡去重表：no|pointId → 已写过。清场（offline-reset）或归档时必须重置，
 // 否则新一轮同样的卷会被误判成「已经写过卡」而漏派。
@@ -1541,7 +1555,7 @@ let _hardCardSeen = new Set();
 function resetHardCardSeen() { _hardCardSeen = new Set(); }
 function writeHardCard(r, why, at) {
   try {
-    fs.mkdirSync(OFFLINE_HARD_DIR, { recursive: true });
+    fs.mkdirSync(offlinePaths().hardDir, { recursive: true });
     const pt = (recPoints(r)[0] || {});
     // 同一份卷、同一个空只留一张卡：以前每次 poll 重读同一条 decidable:false 就再 append 一次，
     // 实测单卷重复 1115 次、文件涨到上万行（守卫只挡 RESCORED）。看规模必须按卷号去重，
@@ -1566,9 +1580,9 @@ function writeHardCard(r, why, at) {
 // 把这一路当前在判的卷写成小队列，子代理只读它，不再扫整份 index.jsonl。
 function writeLaneQueue(k, s, cfg) {
   try {
-    const rules = readJson(OFFLINE_RULES_FILE, null);
+    const rules = readJson(offlinePaths().rulesFile, null);
     const cards = (rules && rules.cards) || [];
-    const indexRows = readJsonl(OFFLINE_INDEX);
+    const indexRows = readJsonl(offlinePaths().indexFile);
   const tasks = (s.records || []).filter(r => r && !r.bindingRecheckHeld && r.offlineState === OFFLINE_SENT
       && Number(r.offlineLane) === Number(k)).map(r => {
       const row = indexRows.find(x => String(x && x.no) === String(r.no));
@@ -1597,9 +1611,8 @@ function offlineLaneClassifyRecheckFile(k) { return path.join(offlinePartDir(k),
 function offlineLaneClassifyRulesFile(k) { return path.join(offlinePartDir(k), 'classify-rules.jsonl'); }
 // 本轮批改的收工状态：{phase:'running'|'finished', at, reason}
 // 单独记一份，是为了让界面一眼看出「已经发过收工信号」，不用去猜 stop.txt 是哪一轮写的。
-const OFFLINE_ROUND_FILE = path.join(OFFLINE_ROOT, 'round.json');
 function readOfflineRound() {
-  const r = readJson(OFFLINE_ROUND_FILE, null);
+  const r = readJson(offlinePaths().roundFile, null);
   return (r && typeof r === 'object') ? r : {};
 }
 // 收工信号：老师 2026-11-30 说的「子代理改卷的收工信号」。
@@ -1635,7 +1648,7 @@ function offlineStopLanes(reason, keepAnnotation, handoffToLanes) {
   if (!keepAnnotation && !handoffToLanes) {
     // 只有"整轮真结束"（非转岗）才停红框路
     try {
-      fs.mkdirSync(OFFLINE_ANNOTATE_DIR, { recursive: true });
+      fs.mkdirSync(offlinePaths().annotateDir, { recursive: true });
       fs.writeFileSync(offlineAnnotateStopFile(), JSON.stringify({ at, reason: why }), 'utf-8');
       annotationStopped = true;
     } catch (e) {}
@@ -1644,7 +1657,7 @@ function offlineStopLanes(reason, keepAnnotation, handoffToLanes) {
   if (!handoffToLanes) {
     // 转岗时分类路待命，不收工；整轮真结束才停
     try {
-      fs.mkdirSync(OFFLINE_CLASSIFY_DIR, { recursive: true });
+      fs.mkdirSync(offlinePaths().classifyDir, { recursive: true });
       fs.writeFileSync(offlineClassifyStopFile(), JSON.stringify({ at, reason: why }), 'utf-8');
       classifyStopped = true;
     } catch (e) {}
@@ -1652,11 +1665,11 @@ function offlineStopLanes(reason, keepAnnotation, handoffToLanes) {
   // 老师 2026-12-03 21:29：兜底观察代理也按同一机制收工（整轮真结束才停，转岗期继续观察尾卷）
   if (!handoffToLanes) {
     try {
-      fs.mkdirSync(OFFLINE_ADVISOR_DIR, { recursive: true });
+      fs.mkdirSync(offlinePaths().advisorDir, { recursive: true });
       fs.writeFileSync(offlineAdvisorStopFile(), JSON.stringify({ at, reason: why }), 'utf-8');
     } catch (e) {}
   }
-  try { writeJson(OFFLINE_ROUND_FILE, { phase: handoffToLanes ? 'tail-handoff' : (keepAnnotation ? 'tail' : 'finished'), at, reason: why }); } catch (e) {}
+  try { writeJson(offlinePaths().roundFile, { phase: handoffToLanes ? 'tail-handoff' : (keepAnnotation ? 'tail' : 'finished'), at, reason: why }); } catch (e) {}
   return { ok: true, stopped, annotationStopped, classifyStopped, handoffToLanes: !!handoffToLanes, at, reason: why };
 }
 // 开跑/派新活前把收工信号撤掉（撤不干净就会出现「心跳在线但 judged 全 0」的老坑）
@@ -1678,8 +1691,8 @@ function clearAllLaneStops() {
   try { fs.rmSync(offlineAnnotateStopFile(), { force: true }); } catch (e) {}
   try { fs.rmSync(offlineAnnotateRedrawFile(), { force: true }); } catch (e) {}
   try { fs.rmSync(offlineHardQueueFile(), { force: true }); } catch (e) {}
-  try { fs.rmSync(OFFLINE_RULES_HISTORY, { force: true }); } catch (e) {}
-  try { fs.rmSync(OFFLINE_ROOT + '/auto-fix.jsonl', { force: true }); } catch (e) {}
+  try { fs.rmSync(offlinePaths().rulesHistoryFile, { force: true }); } catch (e) {}
+  try { fs.rmSync(offlinePaths().root + '/auto-fix.jsonl', { force: true }); } catch (e) {}
   try { fs.rmSync(offlineClassifyStopFile(), { force: true }); } catch (e) {}
   try { fs.rmSync(offlineClassifyHeartbeatFile(), { force: true }); } catch (e) {}
   try { fs.rmSync(offlineClassifyResultFile(), { force: true }); } catch (e) {}
@@ -1693,7 +1706,7 @@ function clearAllLaneStops() {
   // 又不重写 trial → advisor 挂 wait_phase.sh 永久读不到 phase、尾卷/二评到点叫不醒主控（advisor report-2 P1）。
   // phase.json 只由 writeAdvisorPhase 按阶段管理（一评写 trial、进尾卷 tail、二评 recheck、收工 finish），
   // 清场无权删；新一轮的旧 phase 覆盖由"建任务时写 trial"（7925 行）负责，不需要删。
-  try { writeJson(OFFLINE_ROUND_FILE, { phase: 'running', at: new Date().toISOString() }); } catch (e) {}
+  try { writeJson(offlinePaths().roundFile, { phase: 'running', at: new Date().toISOString() }); } catch (e) {}
 }
 
 // 追加一行 JSON。跨进程共享（子代理在另一个进程里读），必须只追加不改写：
@@ -1890,9 +1903,9 @@ function ensureOfflineRubric(cfg, lanes) {
   const current = currentSession();
   const accepted = readAcceptedRubric(current && current.id, cfg);
   if (accepted) {
-    const saved = readJson(OFFLINE_RUBRIC_FILE, null);
+    const saved = readJson(offlinePaths().rubricFile, null);
     if (!saved || saved.aiRubricVersion !== accepted.aiRubricVersion || String(saved.sessionId || '') !== String(accepted.sessionId || '')) {
-      writeJson(OFFLINE_RUBRIC_FILE, accepted);
+      writeJson(offlinePaths().rubricFile, accepted);
     }
     return accepted;
   }
@@ -1932,13 +1945,13 @@ function ensureOfflineRubric(cfg, lanes) {
       + '红框标注已交给独立的标注子代理：评分结果里不要再写 annotations，也不要为了画框多跑工具。'
       + '判不了就 decidable=false + doubt 写清卡在哪 —— 软件会把这份交回老师，绝不替你猜。'
   };
-  const old = readJson(OFFLINE_RUBRIC_FILE, null);
+  const old = readJson(offlinePaths().rubricFile, null);
   const same = old && old.rubric === want.rubric && old.maxScore === want.maxScore
     && old.scoreStep === want.scoreStep && Number(old.lanes) === Number(want.lanes)
     && String(old.taskLabel || '') === String(want.taskLabel || '')
     && !!old.unfocused === !!want.unfocused
     && String(old.annotationMode || '') === String(want.annotationMode);
-  if (!same) writeJson(OFFLINE_RUBRIC_FILE, { ...want, at: new Date().toISOString() });
+  if (!same) writeJson(offlinePaths().rubricFile, { ...want, at: new Date().toISOString() });
   return want;
 }
 // 通道数：复核 / 离线各配一份，取 1~LANE_MAX
@@ -1962,10 +1975,8 @@ const STUCK_TASK_SEC = 300;
 const STUCK_HINT_SEC = 90;
 const STUCK_REPORT_KEEP = 30;
 // 卡住时的现场快照：助手在本会话里收到「修复」两个字，就读这个文件自己修，不用老师复制任何东西
-const STUCK_FILE = path.join(WBPROXY_DIR, 'stuck.json');
 // 复核结束的交接信号：复核子代理看到它就退出复核轮询、回到评分循环；
 // 避免同一个 WorkBuddy 会话判完复核后还停在 batch.json 上，task.json 没人接。
-const GRADE_RESUME_FILE = path.join(WBPROXY_DIR, 'grade-resume.flag');
 
 const DEFAULT_CONFIG = {
   // 默认沿用原来的 WorkBuddy 代理；老师也可显式选独立 AI。读取配置时不得擅自改掉老师的选择。
@@ -2017,7 +2028,7 @@ const GATE_TITLES = {
 };
 
 function ensureDirs() {
-  [USER_DIR, PROFILES_DIR, SESSIONS_DIR, WBPROXY_DIR, OFFLINE_ROOT].forEach(d => fs.mkdirSync(d, { recursive: true }));
+  [USER_DIR, PROFILES_DIR, SESSIONS_DIR, offlinePaths().wbproxyDir, offlinePaths().root].forEach(d => fs.mkdirSync(d, { recursive: true }));
   try { ensureWaitScript(); } catch (e) {}
   try { ensureWaitPhaseScript(); } catch (e) {}
   try { ensureAdvisorInstruction(); } catch (e) {}
@@ -2036,8 +2047,8 @@ function watchWorkbuddyStart() {
     try {
       // v378 硬闸（老师 2026-12-05 01:16 定 B 方案）：软件不再自己写 start.flag。
       // 强制主控写flag才进批改态——不写就一直等（显性），不搞"自救慢补"（隐性空转）。
-      if (!fs.existsSync(WBPROXY_START)) return;
-      fs.unlinkSync(WBPROXY_START);
+      if (!fs.existsSync(offlinePaths().wbproxyStart)) return;
+      fs.unlinkSync(offlinePaths().wbproxyStart);
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('wb-start-requested');
       }
@@ -2053,9 +2064,9 @@ function watchFeedbackRecheck() {
   if (feedbackTimer) clearInterval(feedbackTimer);
   feedbackTimer = setInterval(() => {
     try {
-      if (!fs.existsSync(WBPROXY_FEEDBACK)) return;
-      const f = readJson(WBPROXY_FEEDBACK, null);
-      fs.unlinkSync(WBPROXY_FEEDBACK);
+      if (!fs.existsSync(offlinePaths().wbproxyFeedback)) return;
+      const f = readJson(offlinePaths().wbproxyFeedback, null);
+      fs.unlinkSync(offlinePaths().wbproxyFeedback);
       if (!f || !Array.isArray(f.items) || !f.items.length) return;
       const s = currentSession();
       if (!s) return;
@@ -2350,7 +2361,7 @@ function configPath() {
 
 function buildWakeInstruction(cfg) {
   const workspaceDir = pickWorkspaceDir();
-  const proxyDir = WBPROXY_DIR.replace(/\\/g, '/');
+  const proxyDir = offlinePaths().wbproxyDir.replace(/\\/g, '/');
   const aiText = cfg.aiMode === 'wbproxy'
     ? 'WorkBuddy 代理模式（你直接看原卷评分，老师不用配任何密钥）'
     : `${cfg.aiMode === 'workbuddy' ? '复用 WorkBuddy 已配置模型' : '自带 OpenAI 兼容密钥'} / ${cfg.model || '（待提供）'}`;
@@ -2457,10 +2468,10 @@ function buildOfflineWakeInstruction(cfg) {
   const lanes = offlineLanes(cfg);
   const currentForRubric = currentSession();
   writeOfflineRubricSource(cfg, currentForRubric);
-  const root = OFFLINE_ROOT.replace(/\\/g, '/');
-  const proxy = WBPROXY_DIR.replace(/\\/g, '/');  // F335：start.flag 信号步骤要用，漏定义导致"复制指令失败"
-  const file = path.join(OFFLINE_ROOT, `session-${lanes}.md`).replace(/\\/g, '/');
-  try { fs.mkdirSync(OFFLINE_ROOT, { recursive: true }); } catch (e) {}
+  const root = offlinePaths().root.replace(/\\/g, '/');
+  const proxy = offlinePaths().wbproxyDir.replace(/\\/g, '/');  // F335：start.flag 信号步骤要用，漏定义导致"复制指令失败"
+  const file = path.join(offlinePaths().root, `session-${lanes}.md`).replace(/\\/g, '/');
+  try { fs.mkdirSync(offlinePaths().root, { recursive: true }); } catch (e) {}
   const lanePrompts = Array.from({ length: lanes }, (_, i) => {
     const k = i + 1;
     return [
@@ -2547,10 +2558,10 @@ function buildRecheckInstruction(cfg, lane) {
   const f = laneFiles('recheck', k);
   const dir = f.dir.replace(/\\/g, '/');
   // 兼容单路：lane-1 的 batch.json 不存在时退回老根目录，老批次照样能判
-  const legacy = RECHECK_DIR.replace(/\\/g, '/');
-  const gradeFlag = path.join(WBPROXY_DIR, 'grade-resume.flag').replace(/\\/g, '/');
+  const legacy = offlinePaths().recheckDir.replace(/\\/g, '/');
+  const gradeFlag = path.join(offlinePaths().wbproxyDir, 'grade-resume.flag').replace(/\\/g, '/');
   // 复核改分后要按新结果重画红框：红框任务/结果在离线目录的 annotate/ 下（老师 2026-12-02）
-  const annotDir = path.join(OFFLINE_ROOT, 'annotate').replace(/\\/g, '/');
+  const annotDir = path.join(offlinePaths().root, 'annotate').replace(/\\/g, '/');
   const multi = laneCountOf(cfg, 'recheck') > 1;
   const batchMeta = readJson(f.batch, null);
   const secondMode = !!(batchMeta && batchMeta.second);
@@ -2559,7 +2570,7 @@ function buildRecheckInstruction(cfg, lane) {
     '',
     `【本地目录】${dir}（软件自动创建；老的批次可能还在 ${legacy}，如果 ${dir}/batch.json 不存在就先看那里）`,
     multi ? `【只判这一路】复核被拆成了多路并行，你负责的是第 ${k} 路。只看 ${dir}，不要去读、更不要去写别的 lane-* 目录：那是另外几个子代理的活，抢着判会重复改分。` : '',
-    `【另一条通道】${WBPROXY_DIR.replace(/\\/g, '/')} 是批改代理在用的；除了下面交接小节点名的 grade-resume.flag，其余文件看都不要看，也不要写。`,
+    `【另一条通道】${offlinePaths().wbproxyDir.replace(/\\/g, '/')} 是批改代理在用的；除了下面交接小节点名的 grade-resume.flag，其余文件看都不要看，也不要写。`,
     '',
     '【工作方式：读本地文件判，不碰网站】',
     `1. 读 ${dir}/batch.json。里面有：maxScore / scoreStep / rubric（评分标准）、cases（老师核定过的判例）、items（这一批要复核的卷，每份含 no、image 文件名、aiScore、score、reason 原判理由、opinion 老师的意见、pointTag 老师这条意见针对的得分点）。`,
@@ -2631,9 +2642,9 @@ function buildRecheckWakeInstruction(cfg) {
     ? man.lanes.map(x => Number(x.lane)).filter(n => n >= 1 && n <= LANE_MAX)
     : Array.from({ length: Math.max(1, laneCountOf(cfg, 'recheck')) }, (_, i) => i + 1);
   const n = Math.max(1, Math.min(LANE_MAX, lanesInBatch.length));
-  const root = RECHECK_DIR.replace(/\\/g, '/');
-  const file = path.join(RECHECK_DIR, `session-${n}.md`).replace(/\\/g, '/');
-  const gradeFlag = path.join(WBPROXY_DIR, 'grade-resume.flag').replace(/\\/g, '/');
+  const root = offlinePaths().recheckDir.replace(/\\/g, '/');
+  const file = path.join(offlinePaths().recheckDir, `session-${n}.md`).replace(/\\/g, '/');
+  const gradeFlag = path.join(offlinePaths().wbproxyDir, 'grade-resume.flag').replace(/\\/g, '/');
   const total = man ? (Number(man.total) || 0) : 0;
   const lanePrompts = lanesInBatch.slice(0, n).map(k => [
     `### 第 ${k} 路复核子代理（Agent 参数：name="recheck-${k}"，subagent_type="general-purpose"，run_in_background=true）`,
@@ -2681,7 +2692,7 @@ function buildRecheckWakeInstruction(cfg) {
     lanePrompts
   ].join('\n');
   // 目录可能还没建（老师直接点「复制复核指令」、批次还没起）：先补上再写
-  try { fs.mkdirSync(RECHECK_DIR, { recursive: true }); } catch (e) {}
+  try { fs.mkdirSync(offlinePaths().recheckDir, { recursive: true }); } catch (e) {}
   fs.writeFileSync(file, full, 'utf8');
   return [
     `你是我的 AI 阅卷助手【复核总控·${n} 路并行】。复核这一批**就在当前这个会话里跑，不要新建对话**：把这条消息直接发给正在用的那个会话（真的一个会话都没有时，才新建一个）。`,
@@ -2829,8 +2840,8 @@ async function wakeWorkbuddy() {
       // 点「继续批改」= 开新一轮：旧会话的 start.flag / hello.json 一律作废。
       // 否则旧心跳还活着时，新会话还没起来软件就过卷、写 0 分占位。
       stopHeartbeatLoop('新一轮唤醒');
-      try { fs.rmSync(WBPROXY_START, { force: true }); } catch (e) {}
-      try { fs.rmSync(path.join(WBPROXY_DIR, 'hello.json'), { force: true }); } catch (e) {}
+      try { fs.rmSync(offlinePaths().wbproxyStart, { force: true }); } catch (e) {}
+      try { fs.rmSync(path.join(offlinePaths().wbproxyDir, 'hello.json'), { force: true }); } catch (e) {}
       // 生成指令前先静默补读一次网站题号，让 rubric 能按当前题裁剪（读不到则保持 unfocused 提示）
       // 函数内已有 5 秒超时；这里再包一层软超时双保险——绝不让它挡住复制/跳转（14:01 卡死根因）。
       try { await Promise.race([ensureTaskLabelFromSite(), new Promise(r => setTimeout(r, 6000))]); }
@@ -3084,7 +3095,7 @@ function tailPhaseAlive(s, now) {
     const doneN = Number(view.done || 0);
     if (doneN >= total - keepTail - 1) return true;
     // 刚写完 task.json 还没拿到结果：说明正在判一份尾卷，也算在线
-    const task = readJson(path.join(WBPROXY_DIR, 'task.json'), null);
+    const task = readJson(path.join(offlinePaths().wbproxyDir, 'task.json'), null);
     const t = tsValue(task && task.createdAt);
     return Number.isFinite(t) && now - t <= 180 * 1000;
   } catch (e) { return false; }
@@ -3127,15 +3138,15 @@ function startSessionAliveDaemon() {
         if (Number.isFinite(t) && now - t <= 90 * 1000) live++;
       }
       if (live >= 2) {
-        writeJson(path.join(WBPROXY_DIR, 'hello.json'), { role: 'grade', at: now, by: 'software-daemon', lanes: live });
+        writeJson(path.join(offlinePaths().wbproxyDir, 'hello.json'), { role: 'grade', at: now, by: 'software-daemon', lanes: live });
         lastSessionAliveLanes = live;
       } else if (s && !s.archived && s.phase !== 'done' && lastSessionAliveLanes < 2
-                 && !fs.existsSync(path.join(OFFLINE_ROOT, 'all-done.flag'))) {
+                 && !fs.existsSync(path.join(offlinePaths().root, 'all-done.flag'))) {
         // 老师 2026-12-04 01:19：试阅阶段子代理被派后很快退场、心跳停，live=0 →
         // 守护不写 hello → 软件判"评分会话掉线"开不了跑（鸡生蛋死锁）。
         // 只在"从没见过有效心跳"(lastSessionAliveLanes<2) 时兜底维持——
         // 真·掉线（曾有心跳后全停）仍走下面 exception 报警，不能掩盖故障。
-        writeJson(path.join(WBPROXY_DIR, 'hello.json'), { role: 'grade', at: now, by: 'software-daemon', lanes: live, phase: s.phase || 'running' });
+        writeJson(path.join(offlinePaths().wbproxyDir, 'hello.json'), { role: 'grade', at: now, by: 'software-daemon', lanes: live, phase: s.phase || 'running' });
         // v380（2026-12-04 23:47，所有电脑通用）：这里原设 lastSessionAliveLanes=2，
         // 下一轮 live 仍为0时条件 `>=2 && live===0` 成立 → 把软件自己刚设的兜底状态
         // 误判成"曾有心跳后全停" → 写 all-lanes-down → 停过卷、卡死（轮次25/26实测）。
@@ -3147,18 +3158,18 @@ function startSessionAliveDaemon() {
         // 判分实体就是软件本身，所以这里由软件继续维持心跳。
         // 不这么做，一进尾卷 90 秒后主按钮就变成「评分会话已掉线（重开 WorkBuddy）」，
         // 老师连「判 N 份尾卷」都点不了（2026-12-03 09:04 实测踩到）。
-        writeJson(path.join(WBPROXY_DIR, 'hello.json'), { role: 'grade', at: now, by: 'software-daemon', lanes: 0, tail: true });
+        writeJson(path.join(offlinePaths().wbproxyDir, 'hello.json'), { role: 'grade', at: now, by: 'software-daemon', lanes: 0, tail: true });
         lastSessionAliveLanes = Math.max(lastSessionAliveLanes, 2);
       } else if (lastSessionAliveLanes >= 2 && live === 0) {
         // 从「有人在干」变成「全停」：写异常事件 + 唤醒标记。
         // 主控可能已结束回合，标记留给下一次会话/老师恢复入口读取，不靠主控轮询。
         // v400（2026-12-05）：握手序号——主控只处理 seq 变大的唤醒，防止旧信号重复触发
         // （今晚多次"重复 start 重置"就是没序号去重）。
-        const prevWake = readJson(path.join(WBPROXY_DIR, 'wake-main.flag'), null);
+        const prevWake = readJson(path.join(offlinePaths().wbproxyDir, 'wake-main.flag'), null);
         const seq = (Number(prevWake && prevWake.seq) || 0) + 1;
         const ev = { at: new Date().toISOString(), event: 'all-lanes-down', lastLanes: lastSessionAliveLanes, seq, reason: 'all-lanes-down' };
-        try { appendJsonl(path.join(WBPROXY_DIR, 'exception.jsonl'), ev); } catch (e) {}
-        try { writeJson(path.join(WBPROXY_DIR, 'wake-main.flag'), ev); } catch (e) {}
+        try { appendJsonl(path.join(offlinePaths().wbproxyDir, 'exception.jsonl'), ev); } catch (e) {}
+        try { writeJson(path.join(offlinePaths().wbproxyDir, 'wake-main.flag'), ev); } catch (e) {}
         try { writeTaskState(ev); } catch (e) {}   // v400：停跳时立即刷新权威阶段
         // v398（2026-12-05，老师定的停跳衔接）：子代理全停时，先把盘上 result.jsonl 里
         // 已判但没落库的分收进 records（复用 offline-poll 的幂等收分，不改卷、不清场），
@@ -3172,17 +3183,17 @@ function startSessionAliveDaemon() {
             applied: poll && poll.applied, counts: poll && poll.counts,
             resume: '老师唤醒子代理后点「继续批改」；从 result.jsonl 去重接着判，不清场不重置'
           };
-          writeJson(path.join(OFFLINE_ROOT, 'pause-state.json'), pause);
+          writeJson(path.join(offlinePaths().root, 'pause-state.json'), pause);
         } catch (e) {}
         lastSessionAliveLanes = live;
       }
       // v400（2026-12-05）：握手第3/5步——主控写了 ack（seq 匹配）且心跳恢复 → 写 resumed.json，
       // 表示"软件确认子代理接管";version 前端据此彻底清待命。只写一次（resumed.seq 不同才写）。
       try {
-        const wake = readJson(path.join(WBPROXY_DIR, 'wake-main.flag'), null);
-        const ack = readJson(path.join(OFFLINE_ROOT, 'ack.json'), null);
-        const resumed = readJson(path.join(OFFLINE_ROOT, 'resumed.json'), null);
-        const pauseNow = readJson(path.join(OFFLINE_ROOT, 'pause-state.json'), null);
+        const wake = readJson(path.join(offlinePaths().wbproxyDir, 'wake-main.flag'), null);
+        const ack = readJson(path.join(offlinePaths().root, 'ack.json'), null);
+        const resumed = readJson(path.join(offlinePaths().root, 'resumed.json'), null);
+        const pauseNow = readJson(path.join(offlinePaths().root, 'pause-state.json'), null);
         const isCrashPause = pauseNow && pauseNow.reason === 'all-lanes-down';
         // F097（2026-12-07 16:52）：原条件依赖 wake.seq——尾卷信号(tail:true)无 seq，
         // 崩溃恢复时条件不成立→回评游标不清→新 agent 写的结果被跳过(rescored 冻结)。
@@ -3192,10 +3203,10 @@ function startSessionAliveDaemon() {
         const crashResumeOk = isCrashPause && ack && live >= 2
             && (Date.now() - _resumeCursorClearedAt) > 10 * 60 * 1000;
         if (handshakeOk || crashResumeOk) {
-          writeJson(path.join(OFFLINE_ROOT, 'resumed.json'), {
+          writeJson(path.join(offlinePaths().root, 'resumed.json'), {
             at: new Date().toISOString(), seq: wake.seq, ackAt: ack.at, done: (readJson(PROGRESS_FILE, null) || {}).done
           });
-          try { fs.rmSync(path.join(OFFLINE_ROOT, 'pause-state.json'), { force: true }); } catch (e) {}
+          try { fs.rmSync(path.join(offlinePaths().root, 'pause-state.json'), { force: true }); } catch (e) {}
           // F097:清回评游标——崩溃期间新 agent 写的结果被旧游标当「已应用」跳过（rescored 冻结、done 卡住）。
           // 清空后下轮 poll 从 result.jsonl 第 0 行重放；applyOfflineResult 对已 rescored 卷先到先得跳过、幂等。
           try {
@@ -3241,7 +3252,7 @@ function startApiServer() {
         (async () => {
           // GET /api/status —— 软件当前状态（权威阶段 + 进度）
           if (u.pathname === '/api/status' && req.method === 'GET') {
-            const ts = readJson(path.join(OFFLINE_ROOT, 'task-state.json'), null);
+            const ts = readJson(path.join(offlinePaths().root, 'task-state.json'), null);
             const prog = readJson(PROGRESS_FILE, null);
             return send(res, 200, { ok: true, taskState: ts, progress: prog });
           }
@@ -3250,7 +3261,7 @@ function startApiServer() {
             const s = currentSession();
             if (!s) return send(res, 200, { ok: false, error: '没有进行中的会话' });
             writeBatchState(s);
-            return send(res, 200, { ok: true, ...batchInfo(s), state: readJson(path.join(OFFLINE_ROOT, 'batch.json'), null) });
+            return send(res, 200, { ok: true, ...batchInfo(s), state: readJson(path.join(offlinePaths().root, 'batch.json'), null) });
           }
           // GET /api/queue/:lane —— 某路待判队列
           const qm = u.pathname.match(/^\/api\/queue\/(\d+)$/);
@@ -3260,10 +3271,10 @@ function startApiServer() {
           }
           // POST /api/resume —— 触发握手（写带 seq 的 wake-main.flag，等主控 ack）
           if (u.pathname === '/api/resume' && req.method === 'POST') {
-            const prev = readJson(path.join(WBPROXY_DIR, 'wake-main.flag'), null);
+            const prev = readJson(path.join(offlinePaths().wbproxyDir, 'wake-main.flag'), null);
             const seq = (Number(prev && prev.seq) || 0) + 1;
             const ev = { at: new Date().toISOString(), event: 'api-resume', seq, reason: 'api-resume' };
-            writeJson(path.join(WBPROXY_DIR, 'wake-main.flag'), ev);
+            writeJson(path.join(offlinePaths().wbproxyDir, 'wake-main.flag'), ev);
             // F103（2026-12-07 20:09）：API 版中断恢复也要清回评游标（同 F097）——
             // 崩溃期间 API 提交的结果会被旧游标当"已应用"跳过（rescored 冻结、done 不动）。
             // applyOfflineResult 对已 rescored 卷先到先得跳过，重放幂等。
@@ -3318,7 +3329,7 @@ function startApiServer() {
           }
           // POST /api/start —— API 模式启动（写 start.flag，和WB主控一样触发前端主循环）
           if (u.pathname === '/api/start' && req.method === 'POST') {
-            try { fs.mkdirSync(WBPROXY_DIR, { recursive: true }); writeJson(WBPROXY_START, { at: Date.now(), by: 'api' }); } catch (e) { return send(res, 500, { ok: false, error: String(e && e.message || e) }); }
+            try { fs.mkdirSync(offlinePaths().wbproxyDir, { recursive: true }); writeJson(offlinePaths().wbproxyStart, { at: Date.now(), by: 'api' }); } catch (e) { return send(res, 500, { ok: false, error: String(e && e.message || e) }); }
             return send(res, 200, { ok: true, hint: '已写 start.flag，软件主循环会接管；判分请 GET /api/tasks + POST /api/submit' });
           }
           // POST /api/approve —— 闸门放行（尾卷/抽检/难卷，复用 session-approve 逻辑）
@@ -3376,7 +3387,7 @@ function batchInfo(s) {
     // 当前批 = 已写 batch-N-done.flag 的最大 N + 1；没有则第1批
     let current = 1;
     for (let n = 1; n <= totalBatches; n++) {
-      if (fs.existsSync(path.join(OFFLINE_ROOT, 'batch-' + n + '-done.flag'))) current = n + 1;
+      if (fs.existsSync(path.join(offlinePaths().root, 'batch-' + n + '-done.flag'))) current = n + 1;
     }
     if (current > totalBatches) current = totalBatches;
     const upper = Math.min(current * size, total);
@@ -3386,7 +3397,7 @@ function batchInfo(s) {
 function writeBatchState(s) {
   try {
     const b = batchInfo(s);
-    writeJson(path.join(OFFLINE_ROOT, 'batch.json'), {
+    writeJson(path.join(offlinePaths().root, 'batch.json'), {
       at: new Date().toISOString(), current: b.current, totalBatches: b.totalBatches,
       size: b.size, total: (s && s.config && s.config.totalPapers) || 0,
       upper: b.upper, isLast: b.isLast, enabled: b.enabled
@@ -3406,7 +3417,7 @@ ipcMain.handle('batch-mark-done', () => {
   if (!s) return { ok: false, error: '没有进行中的会话' };
   const bi = batchInfo(s);
   if (!bi.enabled || bi.isLast) return { ok: false, error: '当前批不需要打标（不分批或最后一批）' };
-  const flag = path.join(OFFLINE_ROOT, 'batch-' + bi.current + '-done.flag');
+  const flag = path.join(offlinePaths().root, 'batch-' + bi.current + '-done.flag');
   if (!fs.existsSync(flag)) {
     writeJson(flag, { at: new Date().toISOString(), batch: bi.current, upper: bi.upper, done: (buildView(s) || {}).done || 0 });
   }
@@ -3428,16 +3439,16 @@ function writeTaskState(p) {
     // （中间批抽检/难卷照常产生、老师可点核对页但不阻塞；最后批走原有 sessionFinish 收工）。
     const bi = batchInfo(s);
     if (bi.enabled && !bi.isLast && Number(v.passed || 0) >= bi.upper && off.sent === 0 && off.wait === 0) {
-      const flag = path.join(OFFLINE_ROOT, 'batch-' + bi.current + '-done.flag');
+      const flag = path.join(offlinePaths().root, 'batch-' + bi.current + '-done.flag');
       if (!fs.existsSync(flag)) {
         writeJson(flag, { at: new Date().toISOString(), batch: bi.current, upper: bi.upper, done: cv.finalDone });
         writeBatchState(s);
       }
     }
     writeBatchState(s);
-    const batch = readJson(path.join(OFFLINE_ROOT, 'batch.json'), null);
-    const wake = readJson(path.join(WBPROXY_DIR, 'wake-main.flag'), null);
-    const ack = readJson(path.join(OFFLINE_ROOT, 'ack.json'), null);
+    const batch = readJson(path.join(offlinePaths().root, 'batch.json'), null);
+    const wake = readJson(path.join(offlinePaths().wbproxyDir, 'wake-main.flag'), null);
+    const ack = readJson(path.join(offlinePaths().root, 'ack.json'), null);
     const phase = String(v.phase || s.phase || '');
     // F176（2026-12-09 01:25，老师「尾卷卡住」）：原判据漏了 pause-state.phase='tail-pause'，
     // 软件已进尾卷（主按钮显示"判N份尾卷"），task-state 却写 isTail=false，
@@ -3448,7 +3459,7 @@ function writeTaskState(p) {
     // 旧pause-state没sessionId，读phase就当尾卷。加 total/sessionId 校验——残留的total(826)
     // 与当前任务(895)对不上→忽略。这样新任务不会被上次的尾卷暂停状态误判成tail。
     try {
-      const ps = readJson(path.join(OFFLINE_ROOT, 'pause-state.json'), null) || {};
+      const ps = readJson(path.join(offlinePaths().root, 'pause-state.json'), null) || {};
       const psTotal = Number(ps.total) || 0;
       const curTotal = Number((buildView(s) || {}).total) || Number((s.config || {}).totalPapers) || 0;
       const sameTask = !ps.sessionId || !s.id || String(ps.sessionId) === String(s.id);
@@ -3472,7 +3483,7 @@ function writeTaskState(p) {
     // 二评批次的权威信号 = recheck-request.json 存在（它是 createRecheckBatch 在 second:true 时写的），
     // 不能用 v.recheckTodo（那是日常复核 needsRecheck 待办，不是二评批次）。
     // 二评是否属于当前会话，统一由 buildView().secondRecheck 判断（里面有批次 sessionId 归属校验）。
-    // 不要在这里重新扫全局 RECHECK_DIR，否则别的任务留下的批次会把本会话的 advisor stage 带偏。
+    // 不要在这里重新扫全局 offlinePaths().recheckDir，否则别的任务留下的批次会把本会话的 advisor stage 带偏。
     let recheckReady = !!(v && v.secondRecheck);
     // F183：即使 phase 被写成 done，只要还有尾卷没判完，stage 强制 tail——
     // 防止主控读到 stage=done 就收工、老师却还有尾卷没判（截图实测：451/463、待批12，主控却说 stage=done）。
@@ -3498,7 +3509,7 @@ function writeTaskState(p) {
       : `一评中期：**无条件给每路有活的路派新子代理**读 pK/instruction.md 接着判（按 dispatch pending + queue.json 兜底，写完 start.flag），网站已阅=${v.siteDone}/${v.total}、已批改(真分)=${cv.finalDone}/${v.total}；即使 sent/wait=0 也要派——暂停后子代理全退是正常的，不是二评。`
         + (Number(v.siteDone) >= Number(v.total) && Number(v.total) > 0 && Number(v.done) < Number(v.total)
           ? ` **注意：网站已阅已到顶(${v.siteDone}/${v.total})但已批改(${v.done})还差一截，差的是0分占位卷——老师在软件点「核对回评表」补分，你不要派一评活去重判它们**` : '');
-    writeJson(path.join(OFFLINE_ROOT, 'task-state.json'), {
+    writeJson(path.join(offlinePaths().root, 'task-state.json'), {
       at: new Date().toISOString(),
       sessionId: s.id,
       stage,   // 唯一权威阶段：grading / tail / recheck / done
@@ -3609,7 +3620,7 @@ ipcMain.handle('wake-workbuddy', async () => wakeWorkbuddy());
 // 评分代理每轮轮询都会覆盖 hello.json；90 秒内没有心跳就当人不在，
 // 只允许进工作台看数据，不允许过卷、写占位或投 task.json。
 ipcMain.handle('grade-agent-state', () => {
-  const hb = readHeartbeat(WBPROXY_DIR);
+  const hb = readHeartbeat(offlinePaths().wbproxyDir);
   // F115：实时数 8 路心跳，告诉前端"到底还有没有子代理在干活"。
   // 软件判活（live）是权威，hello.json 会被 daemon 兜底刷新、age 永远新鲜，前端单看它判不出没子代理。
   let live = 0, total = 0;
@@ -3632,7 +3643,7 @@ ipcMain.handle('grade-agent-state', () => {
     at: hb.at || '',
     live, total,                       // F115:软件判活的权威结果
     noAgents: total > 0 && live === 0, // F115:有路存在但全停=没子代理干活
-    file: path.join(WBPROXY_DIR, 'hello.json')
+    file: path.join(offlinePaths().wbproxyDir, 'hello.json')
   };
 });
 
@@ -3640,12 +3651,12 @@ ipcMain.handle('grade-agent-state', () => {
 // 看到就删掉并回到评分循环；文件本身不携带任何分数，只做流程交接。
 ipcMain.handle('grade-resume-mark', () => {
   try {
-    writeJson(GRADE_RESUME_FILE, {
+    writeJson(offlinePaths().gradeResumeFile, {
       at: new Date().toISOString(),
       createdAt: Date.now(),
       event: 'recheck-done-back-to-grading'
     });
-    return { ok: true, file: GRADE_RESUME_FILE.replace(/\\/g, '/') };
+    return { ok: true, file: offlinePaths().gradeResumeFile.replace(/\\/g, '/') };
   } catch (err) {
     return { ok: false, error: (err && err.message) || String(err) };
   }
@@ -4297,8 +4308,8 @@ ipcMain.handle('offline-rubric-read', () => {
       const images = [];
       for (const it of (d.images || [])) {
         try {
-          const file = path.resolve(OFFLINE_ROOT, it.file);
-          const base = path.resolve(OFFLINE_RUBRIC_ASSETS_DIR) + path.sep;
+          const file = path.resolve(offlinePaths().root, it.file);
+          const base = path.resolve(offlinePaths().rubricAssetsDir) + path.sep;
           if (!file.startsWith(base)) continue;
           images.push({ ...imageDataUrl(file), caption: String(it.caption || '原答案裁图'), file: it.file });
         } catch (e) {}
@@ -4315,7 +4326,7 @@ ipcMain.handle('offline-rubric-read', () => {
         message: 'AI 主控正在核对原答案，自动整理本题标准答案与评分要点…'
       };
     }
-    const d0 = readJson(OFFLINE_RUBRIC_FILE, null);
+    const d0 = readJson(offlinePaths().rubricFile, null);
     if (!d0) return { ok: false };
     return {
       ok: true,
@@ -4472,7 +4483,7 @@ function taskFingerprint(images, prompt) {
 }
 
 function readProxyCache() {
-  const c = readJson(WBPROXY_CACHE, null);
+  const c = readJson(offlinePaths().wbproxyCache, null);
   return c && typeof c === 'object' ? c : {};
 }
 
@@ -4483,7 +4494,7 @@ function writeProxyCache(cache) {
       .slice(0, keys.length - WBPROXY_CACHE_MAX)
       .forEach(k => { delete cache[k]; });
   }
-  try { writeJson(WBPROXY_CACHE, cache); } catch (e) {}
+  try { writeJson(offlinePaths().wbproxyCache, cache); } catch (e) {}
 }
 
 // 等一次评分结果的时间上限（毫秒）。
@@ -4493,9 +4504,9 @@ function writeProxyCache(cache) {
 const PROXY_WAIT_MS = 300000;
 
 async function scoreViaWbProxy(payload) {
-  const dir = WBPROXY_DIR;
-  const taskFile = WBPROXY_TASK;
-  const resultFile = WBPROXY_RESULT;
+  const dir = offlinePaths().wbproxyDir;
+  const taskFile = offlinePaths().wbproxyTask;
+  const resultFile = offlinePaths().wbproxyResult;
   fs.mkdirSync(dir, { recursive: true });
   const prompt = String(payload.prompt || '');
   const images = payload.images || [];
@@ -4531,7 +4542,7 @@ async function scoreViaWbProxy(payload) {
   // 后续 task 投出没人判 → 300秒超时重投 → 仍不叫醒 → 无限循环、尾卷永远判不完。
   // 每次投 task（首次/重投）都写 wake-main.flag 主动叫醒主控。
   try {
-    writeJson(path.join(WBPROXY_DIR, 'wake-main.flag'), {
+    writeJson(path.join(offlinePaths().wbproxyDir, 'wake-main.flag'), {
       at: new Date().toISOString(), reason: '尾卷task已投出，请判分+画红框写result.json',
       createdAt: stamp, tail: true
     });
@@ -4612,7 +4623,7 @@ async function scoreViaWbProxy(payload) {
 function watchLateProxyResult(stamp, fp) {
   const until = Date.now() + 300000;
   const timer = setInterval(() => {
-    const r = readJson(WBPROXY_RESULT, null);
+    const r = readJson(offlinePaths().wbproxyResult, null);
     if (r && String(r.createdAt) === String(stamp)) {
       clearInterval(timer);
       if (fp) {
@@ -4683,12 +4694,12 @@ function stuckReportText(r) {
 
 function pruneStuckReports() {
   try {
-    const files = fs.readdirSync(WBPROXY_DIR)
+    const files = fs.readdirSync(offlinePaths().wbproxyDir)
       .filter(f => /^stuck-report-[\w-]+\.(json|txt)$/.test(f))
       .sort()
       .reverse();
     files.slice(STUCK_REPORT_KEEP * 2).forEach(f => {
-      try { fs.unlinkSync(path.join(WBPROXY_DIR, f)); } catch (e) {}
+      try { fs.unlinkSync(path.join(offlinePaths().wbproxyDir, f)); } catch (e) {}
     });
   } catch (e) {}
 }
@@ -4724,7 +4735,7 @@ function softwareGrading() {
 function notifyStuckRecovered() {
   if (!stuckActive) return;
   stuckActive = false;
-  try { fs.rmSync(STUCK_FILE, { force: true }); } catch (e) {}
+  try { fs.rmSync(offlinePaths().stuckFile, { force: true }); } catch (e) {}
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('stuck-recovered', { at: new Date().toISOString() });
 }
 
@@ -4742,8 +4753,8 @@ function sendStuckHint(ageSec, hb) {
 
 function stuckDiagnose() {
   try {
-    if (!fs.existsSync(WBPROXY_TASK)) { stuckReportedFor = ''; notifyStuckRecovered(); return; }
-    const task = fileMeta(WBPROXY_TASK);
+    if (!fs.existsSync(offlinePaths().wbproxyTask)) { stuckReportedFor = ''; notifyStuckRecovered(); return; }
+    const task = fileMeta(offlinePaths().wbproxyTask);
     const ageSec = Math.round((Date.now() - (task.mtime || Date.now())) / 1000);
     const s = currentSession();
     const phase = String((s && s.phase) || '');
@@ -4764,7 +4775,7 @@ function stuckDiagnose() {
     // 已经有人接活了（新结果/新投放），把提示收掉
     if (ageSec < STUCK_HINT_SEC) { stuckReportedFor = ''; notifyStuckRecovered(); return; }
 
-    const hb = readHeartbeat(WBPROXY_DIR);
+    const hb = readHeartbeat(offlinePaths().wbproxyDir);
     if (ageSec < STUCK_TASK_SEC) { sendStuckHint(ageSec, hb); return; }   // 轻提示，继续等
 
     const key = String((task.data && task.data.createdAt) || task.mtime);
@@ -4774,7 +4785,7 @@ function stuckDiagnose() {
     const progAt = prog.updatedAt ? Date.parse(prog.updatedAt) : 0;
     const staleSec = progAt ? Math.round((Date.now() - progAt) / 1000) : ageSec;
 
-    const result = fileMeta(WBPROXY_RESULT);
+    const result = fileMeta(offlinePaths().wbproxyResult);
     const createdAt = task.data ? String(task.data.createdAt) : '';
     const resultCreatedAt = result.data ? String(result.data.createdAt) : '';
     const match = !!createdAt && resultCreatedAt === createdAt;
@@ -4822,8 +4833,8 @@ function stuckDiagnose() {
 
     const d = new Date();
     const name = `stuck-report-${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
-    const jsonFile = path.join(WBPROXY_DIR, name + '.json');
-    const txtFile = path.join(WBPROXY_DIR, name + '.txt');
+    const jsonFile = path.join(offlinePaths().wbproxyDir, name + '.json');
+    const txtFile = path.join(offlinePaths().wbproxyDir, name + '.txt');
     writeJson(jsonFile, report);
     try { fs.writeFileSync(txtFile, stuckReportText(report), 'utf-8'); } catch (e) {}
     pruneStuckReports();
@@ -4837,23 +4848,23 @@ function stuckDiagnose() {
       verdict,
       phase,
       stuckSec: ageSec,
-      heartbeat: { alive: hb.alive, ageSec: hb.ageSec, at: hb.at, file: path.join(WBPROXY_DIR, 'hello.json') },
+      heartbeat: { alive: hb.alive, ageSec: hb.ageSec, at: hb.at, file: path.join(offlinePaths().wbproxyDir, 'hello.json') },
       task: { createdAt, bytes: task.bytes, mtime: task.mtime, hasBom: task.hasBom, parseError: task.parseError, imageCount: images.length, images: images.map(x => x.file) },
       result: { exists: result.exists, createdAt: resultCreatedAt, matches: match, bytes: result.bytes, hasBom: result.hasBom, parseError: result.parseError },
       progress: { updatedAt: prog.updatedAt || '', staleSec, done: Number(prog.done || 0), total: Number(prog.total || 0) },
       session: { id: s.id || '', file: sessionFile, records: recs.length, lastNo: (recs[recs.length - 1] || {}).no || '' },
       paths: {
         userDir: USER_DIR,
-        wbproxy: WBPROXY_DIR,
-        task: WBPROXY_TASK,
-        result: WBPROXY_RESULT,
-        recheck: RECHECK_DIR,
-        fixLog: path.join(WBPROXY_DIR, 'fix-log.jsonl')
+        wbproxy: offlinePaths().wbproxyDir,
+        task: offlinePaths().wbproxyTask,
+        result: offlinePaths().wbproxyResult,
+        recheck: offlinePaths().recheckDir,
+        fixLog: path.join(offlinePaths().wbproxyDir, 'fix-log.jsonl')
       },
       navLogTail: tailLines(path.join(USER_DIR, 'nav-log.jsonl'), 20),
       boundary: '只许改配置/清锁/重写 result.json/重启服务；不许改程序本体（asar 只读），不许改任何学生分数'
     };
-    writeJson(STUCK_FILE, snapshot);
+    writeJson(offlinePaths().stuckFile, snapshot);
 
     // 结果其实已经就绪的，不该让老师去「修复」，回软件点一下继续批改就好
     const action = /结果其实已经写好了|结果已就绪/.test(verdict) ? 'continue' : 'fix';
@@ -4861,7 +4872,7 @@ function stuckDiagnose() {
       mainWindow.webContents.send('stuck-report', {
         verdict, file: txtFile, json: jsonFile, at: report.at, taskAgeSec: ageSec,
         alive: hb.alive, heartbeatAgeSec: hb.ageSec, kind: hb.alive ? 'busy' : 'offline',
-        action, stuckFile: STUCK_FILE
+        action, stuckFile: offlinePaths().stuckFile
       });
     }
   } catch (e) {}
@@ -4905,7 +4916,7 @@ ipcMain.handle('app-version', () => ({ version: app.getVersion(), build: process
 // 页面重载/切视图后要能恢复「正在卡着」的状态，不能只靠一次推送
 ipcMain.handle('stuck-state', () => {
   if (!stuckActive) return { ok: true, active: false };
-  const snap = readJson(STUCK_FILE, null) || {};
+  const snap = readJson(offlinePaths().stuckFile, null) || {};
   return {
     ok: true,
     active: true,
@@ -5564,7 +5575,7 @@ ipcMain.handle('session-feedback-mark', (e, p) => {
 ipcMain.handle('rules-rollback-preview', () => {
   const s = currentSession();
   if (!s) return { ok: false, error: '没有进行中的会话' };
-  const history = readJsonl(OFFLINE_RULES_HISTORY);
+  const history = readJsonl(offlinePaths().rulesHistoryFile);
   if (history.length < 2) return { ok: true, versions: history.length, changes: [] };
   const now = history[history.length - 1];
   const prev = history[history.length - 2];
@@ -6265,8 +6276,8 @@ function autoApplyThirdIfReady() {
     } catch (e) {}
     // 先收齐所有 lane 的再评意见（按卷号；新版是整张逐点票，旧版是裸数字）
     const byNo = new Map();
-    const files = fs.readdirSync(RECHECK_DIR).filter(n => /^lane-\d+$/.test(n))
-      .map(n => path.join(RECHECK_DIR, n, 'third.json'));
+    const files = fs.readdirSync(offlinePaths().recheckDir).filter(n => /^lane-\d+$/.test(n))
+      .map(n => path.join(offlinePaths().recheckDir, n, 'third.json'));
     for (const f of files) {
       const d = readJson(f, null);
       for (const it of (d && Array.isArray(d.items) ? d.items : [])) {
@@ -6300,7 +6311,7 @@ function autoApplyThirdIfReady() {
     }
     if (!items.length) return;
     const r = applyThirdOpinions(s, { items });
-    if (r && r.ok) writeJson(path.join(OFFLINE_ROOT, 'third-auto-applied.json'), { at: new Date().toISOString(), applied: r.applied, undecided: r.undecided, teacherKept: r.teacherKept, finished: r.finished });
+    if (r && r.ok) writeJson(path.join(offlinePaths().root, 'third-auto-applied.json'), { at: new Date().toISOString(), applied: r.applied, undecided: r.undecided, teacherKept: r.teacherKept, finished: r.finished });
   } catch (e) {}
 }
 
@@ -6472,15 +6483,15 @@ function cleanDirFilesOnly(dir) {
   }
 }
 
-// 清掉复核批次的落盘文件，保留 RECHECK_DIR 里的 session-N.md 历史归档。
+// 清掉复核批次的落盘文件，保留 offlinePaths().recheckDir 里的 session-N.md 历史归档。
 // 新建任务、会话切换和“自动二评发现旧会话批次”共用这一处清理。
 function clearRecheckTaskFiles(reason) {
   try {
-    if (!fs.existsSync(RECHECK_DIR)) return 0;
+    if (!fs.existsSync(offlinePaths().recheckDir)) return 0;
     let removed = 0;
-    for (const name of fs.readdirSync(RECHECK_DIR)) {
+    for (const name of fs.readdirSync(offlinePaths().recheckDir)) {
       if (/^session-\d+\.md$/i.test(name)) continue;
-      const p = path.join(RECHECK_DIR, name);
+      const p = path.join(offlinePaths().recheckDir, name);
       try {
         if (fs.statSync(p).isDirectory()) cleanDirFilesOnly(p);
         else { fs.rmSync(p, { force: true }); removed++; }
@@ -6552,14 +6563,14 @@ function createRecheckBatch(s, p) {
     saveSession(s);
   }
   if (!nos.length) {
-    return { ok: true, dir: RECHECK_DIR, count: 0, skipped: skips.length, skipNos: [...skipNos], message: skips.length ? `这 ${skips.length} 份该得分点本来就 0 分，不用复核` : '没有要复核的卷' };
+    return { ok: true, dir: offlinePaths().recheckDir, count: 0, skipped: skips.length, skipNos: [...skipNos], message: skips.length ? `这 ${skips.length} 份该得分点本来就 0 分，不用复核` : '没有要复核的卷' };
   }
   // 老师 2026-12-02 13:10：不要 recursive 删整个复核目录——环境的安全删除机制会拦
   // 批量删除（>50 文件要确认），导致"建复核目录失败"、复核永远建不起来、进不了尾卷。
   // 改成只逐个删旧批次文件（单文件删除不触发阈值），目录保留。
   try {
-    fs.mkdirSync(RECHECK_DIR, { recursive: true });
-    cleanDirFilesOnly(RECHECK_DIR);
+    fs.mkdirSync(offlinePaths().recheckDir, { recursive: true });
+    cleanDirFilesOnly(offlinePaths().recheckDir);
   } catch (err) {
     return { ok: false, error: '建复核目录失败：' + ((err && err.message) || err) };
   }
@@ -6663,7 +6674,7 @@ function createRecheckBatch(s, p) {
   // 老师 2026-12-02 11:18：阅卷→复核的衔接信号。主控（阅卷会话还在时）读它，
   // 直接用刚空闲的评分子代理接二评，不用老师再粘"复核指令"；老流程复制粘贴仍保留兜底。
   try {
-    writeJson(path.join(RECHECK_DIR, 'recheck-request.json'), {
+    writeJson(path.join(offlinePaths().recheckDir, 'recheck-request.json'), {
       createdAt: stamp, at: base.at, total: items.length, lanes, sessionId: base.sessionId,
       hint: '有复核批次待处理：一评会话已结束，请老师重开一个新会话、点复制指令进入二评（不复用一评子代理/不转岗），新会话按 batch 路径派新代理复核'
     });
@@ -6674,12 +6685,12 @@ function createRecheckBatch(s, p) {
   // F182：二评建批后立即把权威 stage 改成 recheck——不等前端刷新（老师可能停在核对页，
   // reportLiveProgress 不触发，stage 会一直是 tail，主控读到旧阶段就不知道进二评）。
   try {
-    const tsf = path.join(OFFLINE_ROOT, 'task-state.json');
+    const tsf = path.join(offlinePaths().root, 'task-state.json');
     const ts = readJson(tsf, null);
     if (ts) { ts.stage = 'recheck'; ts.at = new Date().toISOString(); ts.nextAction = '二评：重开新会话、复制复核指令派新代理做复核'; writeJson(tsf, ts); }
   } catch (e) {}
   try {
-    writeJson(path.join(WBPROXY_DIR, 'wake-main.flag'), {
+    writeJson(path.join(offlinePaths().wbproxyDir, 'wake-main.flag'), {
       at: new Date().toISOString(), reason: '二评批次已就绪-请重开新会话', total: items.length, lanes: lanes.length
     });
     // 阶段闹钟：二评就绪 → 写 phase.json，advisor 回报"请主控派二评（重派新子代理）"唤醒主控
@@ -6690,7 +6701,7 @@ function createRecheckBatch(s, p) {
     if (base.second) writeAdvisorPhase('recheck', { total: items.length, lanes });
   } catch (e) {}
   return {
-    ok: true, dir: RECHECK_DIR, count: items.length, createdAt: stamp, lanes,
+    ok: true, dir: offlinePaths().recheckDir, count: items.length, createdAt: stamp, lanes,
     skipped: skips.length, skipNos: [...skipNos]
   };
 }
@@ -6756,7 +6767,7 @@ function readRecheckResultRows(file, batch) {
 ipcMain.handle('recheck-batch-poll', () => {
   const man = readManifest('recheck');
   if (!man) return { ok: false, error: '没有进行中的复核批次' };
-  // 全局 RECHECK_DIR 可能还留着上一个任务的结果；批次带归属会话时，
+  // 全局 offlinePaths().recheckDir 可能还留着上一个任务的结果；批次带归属会话时，
   // 只允许该会话轮询/应用。旧版没有 sessionId 的批次保留兼容。
   const cur = readJson(CURRENT_FILE, null);
   if (recheckBatchIsForeign(man, cur)) {
@@ -7005,8 +7016,9 @@ const _laneAppliedRows = new Map();
 // 已经到账的真分重新打成“两路冲突/难卷”，甚至覆盖教师确认的结果。
 const _laneAppliedFloor = new Map();
 let _laneAppliedSession = null;
-const LANE_APPLIED_CURSOR_FILE = path.join(OFFLINE_ROOT, 'lane-apply-cursors.json');
 function loadLaneApplyCursors(s) {
+  const OFFLINE_ROOT = offlinePaths(s).root;
+  const LANE_APPLIED_CURSOR_FILE = path.join(OFFLINE_ROOT, 'lane-apply-cursors.json');
   _laneAppliedRows.clear();
   _laneAppliedFloor.clear();
   _laneAppliedSession = String((s && s.id) || '');
@@ -7023,6 +7035,8 @@ function loadLaneApplyCursors(s) {
   } catch (e) {}
 }
 function saveLaneApplyCursors(s) {
+  const OFFLINE_ROOT = offlinePaths(s).root;
+  const LANE_APPLIED_CURSOR_FILE = path.join(OFFLINE_ROOT, 'lane-apply-cursors.json');
   try {
     if (!s || String(s.id || '') !== _laneAppliedSession) return;
     const rows = {}, floor = {};
@@ -7158,7 +7172,7 @@ function runOfflineDispatch() {
   const at = new Date(stamp).toISOString();
   ensureOfflineRubric(cfg, lanes);
   // 序号接着 index.jsonl 现有行数算：软件重启、老师中途按停再继续，分区都还是连续均衡的
-  let seq = readJsonl(OFFLINE_INDEX).length;
+  let seq = readJsonl(offlinePaths().indexFile).length;
   let sent = 0;
   let noImage = 0;
   const touched = new Set();
@@ -7272,7 +7286,7 @@ function runOfflineDispatch() {
       paperTitle: String(r.paperTitle || ''),
       points: pts.length ? pts.map(x => ({ id: x.id, max: x.max, got: x.got })) : undefined
     };
-    if (!appendJsonl(OFFLINE_INDEX, row)) continue;
+    if (!appendJsonl(offlinePaths().indexFile, row)) continue;
     GradingMachine.apply(r, { type: 'dispatch', at });
     r.offlineLane = part;
     r.offlineSentAt = at;
@@ -7325,6 +7339,7 @@ function validateRecordScoreContract(r, cfg) {
 }
 
 function rejectNonContractScore(r, x, verdict, max, stage) {
+  const OFFLINE_ROOT = offlinePaths().root;
   const at = new Date().toISOString();
   const error = String(verdict && verdict.error || '评分与原始分值口径不一致');
   try {
@@ -7391,7 +7406,7 @@ function resultImageBindingError(x) {
     const key = lane + '|' + String(x && x.no) + '|legacy-abstention';
     if (!_offlineLegacyAbstentionAudited.has(key)) {
       _offlineLegacyAbstentionAudited.add(key);
-      try { appendJsonl(path.join(OFFLINE_ROOT, 'result-binding-legacy-abstention.jsonl'), { at: new Date().toISOString(), lane, no: String(x && x.no || ''), image: rawImage, hadDigest: !!gotDigest, why: String(x.doubt || x.why || '').slice(0, 200) }); } catch (e) {}
+      try { appendJsonl(path.join(offlinePaths().root, 'result-binding-legacy-abstention.jsonl'), { at: new Date().toISOString(), lane, no: String(x && x.no || ''), image: rawImage, hadDigest: !!gotDigest, why: String(x.doubt || x.why || '').slice(0, 200) }); } catch (e) {}
     }
     return '';
   }
@@ -7399,7 +7414,7 @@ function resultImageBindingError(x) {
     const key = lane + '|' + String(x && x.no) + '|' + String(x && x.kind || 'score') + '|' + String(x && x.image || '') + '|' + gotDigest;
     if (!_offlineBindingRejected.has(key)) {
       _offlineBindingRejected.add(key);
-      try { appendJsonl(path.join(OFFLINE_ROOT, 'result-binding-rejected.jsonl'), { at: new Date().toISOString(), lane, no: String(x && x.no || ''), kind: String(x && x.kind || 'score'), expectedImage: String(item.image), gotImage: String(x && x.image || ''), expectedDigest, gotDigest }); } catch (e) {}
+      try { appendJsonl(path.join(offlinePaths().root, 'result-binding-rejected.jsonl'), { at: new Date().toISOString(), lane, no: String(x && x.no || ''), kind: String(x && x.kind || 'score'), expectedImage: String(item.image), gotImage: String(x && x.image || ''), expectedDigest, gotDigest }); } catch (e) {}
       // 错配的评分结论不入账；直接交给现成的同类卷复核路重看原卷、重新判分。
       // 不派新评分路，也不让主控重新发任务。结果由 binding-recheck-results.jsonl
       // 回到原评分路，仍走 applyOfflineResult 的图片哈希复核和正常入账/回写。
@@ -7412,14 +7427,12 @@ function resultImageBindingError(x) {
   return '';
 }
 // —— 图片绑定失败的同类卷复核队列（异步落盘、原地重判，不重走主控派单）——
-const BINDING_RECHECK_FILE = path.join(OFFLINE_CLASSIFY_DIR, 'binding-recheck-requests.json');
-const BINDING_RECHECK_RESULTS_FILE = path.join(OFFLINE_CLASSIFY_DIR, 'binding-recheck-results.jsonl');
 function readBindingRecheckQueue() {
-  const q = readJson(BINDING_RECHECK_FILE, null);
+  const q = readJson(offlinePaths().bindingRecheckFile, null);
   return { pending: Array.isArray(q && q.pending) ? q.pending : [], done: Array.isArray(q && q.done) ? q.done : [] };
 }
 function writeBindingRecheckQueue(q) {
-  writeJson(BINDING_RECHECK_FILE, { updatedAt: new Date().toISOString(), pending: q.pending.slice(0, 200), done: q.done.slice(-400) });
+  writeJson(offlinePaths().bindingRecheckFile, { updatedAt: new Date().toISOString(), pending: q.pending.slice(0, 200), done: q.done.slice(-400) });
 }
 function enqueueBindingRecheck(lane, no, image, digest) {
   try {
@@ -7541,7 +7554,7 @@ ipcMain.handle('binding-recheck-submit', (e, p) => {
 });
 function consumeBindingRecheckResults(s) {
   if (!s || s.archived) return 0;
-  const rows = readJsonl(BINDING_RECHECK_RESULTS_FILE);
+  const rows = readJsonl(offlinePaths().bindingRecheckResultsFile);
   if (!rows.length) return 0;
   const q = readBindingRecheckQueue();
   let applied = 0;
@@ -7581,6 +7594,7 @@ function consumeBindingRecheckResults(s) {
 let _offlineBindingByNo = null;
 function byNo_get(x) { return _offlineBindingByNo && _offlineBindingByNo.get(String(x && x.no || '')) || null; }
 function applyOfflineResult(s, byNo, x, max) {
+  const OFFLINE_ROOT = offlinePaths(s).root;
   const no = String((x && x.no) || '');
   if (!no) return 0;
   _offlineBindingByNo = byNo;
@@ -8019,7 +8033,7 @@ function writeRelayRequests(s) {
   // 本路在池里被派出去的卷（按 part 归路）：用来区分「真的早停了」和「本路活已经干完了」。
   // 老师 2026-12-03 10:52 实测：p3 只有 6 份、全判完（queue.json 的 tasks:[] 是正确状态），
   // relay 却报「心跳停 93 秒，早停了，立刻补派」，主控被误导连补 3 次空转代理、白烧上下文。
-  const indexRows = readJsonl(OFFLINE_INDEX);
+  const indexRows = readJsonl(offlinePaths().indexFile);
   for (let k = 1; k <= lanes; k++) {
     let stopped = false;
     try { stopped = fs.existsSync(offlineStopFile(k)); } catch (e) {}
@@ -8207,22 +8221,22 @@ function writeRelayRequests(s) {
   // 红框路（lane 101）/ 分类路（lane 102）也按波次换班：软件同样要提醒主控接班，
   // 不能只盯 8 条评分路——这两路断了，红框和同类卷就永远不出来。
   wrote += writeFixedLaneRelay({
-    lane: 101, name: '红框路', dir: OFFLINE_ANNOTATE_DIR, wave: ANNOTATE_WAVE_SIZE,
+    lane: 101, name: '红框路', dir: offlinePaths().annotateDir, wave: ANNOTATE_WAVE_SIZE,
     countUnit: '标', hbField: 'judged',
     countFn: () => {
       const nos = new Set();
-      for (const x of readJsonl(path.join(OFFLINE_ANNOTATE_DIR, 'result.jsonl'))) {
+      for (const x of readJsonl(path.join(offlinePaths().annotateDir, 'result.jsonl'))) {
         if (x && Array.isArray(x.annotations) && x.no) nos.add(String(x.no));
       }
       return nos.size;
     }
   }, now, done, old);
   wrote += writeFixedLaneRelay({
-    lane: 102, name: '分类路', dir: OFFLINE_CLASSIFY_DIR, wave: CLASSIFY_WAVE_SIZE,
+    lane: 102, name: '分类路', dir: offlinePaths().classifyDir, wave: CLASSIFY_WAVE_SIZE,
     countUnit: '处理', hbField: 'groups',
     countFn: () => {
       const nos = new Set();
-      for (const x of readJsonl(path.join(OFFLINE_CLASSIFY_DIR, 'result.jsonl'))) {
+      for (const x of readJsonl(path.join(offlinePaths().classifyDir, 'result.jsonl'))) {
         if (x && Array.isArray(x.nos)) for (const n of x.nos) nos.add(String(n));
       }
       return nos.size;
@@ -8309,7 +8323,7 @@ function overlapStats(windowMin) {
   const win = Number(windowMin) || 30;
   const since = Date.now() - win * 60000;
   let dup = 0, sameLane = 0, lines = 0;
-  for (const x of readJsonl(path.join(OFFLINE_ROOT, 'auto-fix.jsonl'))) {
+  for (const x of readJsonl(path.join(offlinePaths().root, 'auto-fix.jsonl'))) {
     const t = Date.parse((x && x.at) || '');
     if (!Number.isFinite(t)) continue;
     lines++;
@@ -8343,9 +8357,9 @@ function writeRelayNeed(s) {
     // 修法：tail-pause 时把 relay-need 的 action 直接改成尾卷指令——主控第一优先级读到的就是它。
     let tailAction = '';
     try {
-      const ps = readJson(path.join(OFFLINE_ROOT, 'pause-state.json'), null);
+      const ps = readJson(path.join(offlinePaths().root, 'pause-state.json'), null);
       if (ps && ps.phase === 'tail-pause') {
-        tailAction = `【已进入尾卷】这是第三批（核对/难卷/尾卷）。**一评判分子代理已收工退出，不再派评分路新代理**；但红框路和分类路的收尾活必须在这一批补完（老师 2026-12-07 23:10 定，F128）——第二批退出时红框还欠约 196 份（有分卷没画框，难卷和 0 分空白卷不算）、分类还欠 444 份，第三批不补就永远没人做。你是尾卷**预判**的人：5 秒轮询 ${WBPROXY_DIR.replace(/\\/g, '/')}/task.json，发现新 createdAt 就看 images[0] 原卷**判分 + 按得分点画红框 annotations**，写 result.json（createdAt 必须等于本次 task 的，绝不复用上一份）。你先判好标好红框，老师再根据你的结果在核对页放行/改分——不是让老师从零看原卷判。写完继续轮询下一份。**【第三批四件事，都要做】**①老师改分与AI判分不同时，按老师判例复核同类卷（改分/写意见）②尾卷预判（判分+红框）③**新派 1 个红框标注子代理**（读 ${OFFLINE_ROOT.replace(/\\/g, '/')}/annotate/instruction.md 原文执行）把第二批没画完的框补上——按 instruction 的"覆盖率检查"口径，p1~p8/result.jsonl 里 score>0 的去重卷号减去 annotate/result.jsonl 已画卷号就是欠画，接着画到全量覆盖；不重复画已有卷；画完刷心跳等停止信号，不要提前结束④**唤醒/续派唯一分类子代理**（读 ${OFFLINE_ROOT.replace(/\\/g, '/')}/classify/instruction.md 原文执行）把没分完的卷接着分——分类路全链路唯一，原 agent 心跳还在就用 classify/wake.flag 叫醒它、不新派第二个；只有它心跳停 >10 分钟且会话已重开才补 1 个新的读 result.jsonl 去重接着做。**难卷定分是老师做，你绝不碰**。**收工前自检 relay-need.json 的 batch3Gate.ready**：必须 annotateDone（红框补完）、classifyDone（分类补完）、scoreDone（评分含尾卷判完）、aiReviewDone（复核完）**四项全为 true 才算第三批完成**；任何一项 false 都先把红框/分类补齐（这是收尾自检、辅助功能）——**但绝不能因为红框/分类没补完就卡住老师判尾卷或阻止进二评**：老师点主按钮判卷、软件建二评批次都不看这四项。四项不齐只影响你这一批的自我收工判定，补不到位如实报给老师即可，不许因此空耗或阻断主线。二评/三评由老师单独开新会话，你到此结束回合即可。`;
+        tailAction = `【已进入尾卷】这是第三批（核对/难卷/尾卷）。**一评判分子代理已收工退出，不再派评分路新代理**；但红框路和分类路的收尾活必须在这一批补完（老师 2026-12-07 23:10 定，F128）——第二批退出时红框还欠约 196 份（有分卷没画框，难卷和 0 分空白卷不算）、分类还欠 444 份，第三批不补就永远没人做。你是尾卷**预判**的人：5 秒轮询 ${offlinePaths().wbproxyDir.replace(/\\/g, '/')}/task.json，发现新 createdAt 就看 images[0] 原卷**判分 + 按得分点画红框 annotations**，写 result.json（createdAt 必须等于本次 task 的，绝不复用上一份）。你先判好标好红框，老师再根据你的结果在核对页放行/改分——不是让老师从零看原卷判。写完继续轮询下一份。**【第三批四件事，都要做】**①老师改分与AI判分不同时，按老师判例复核同类卷（改分/写意见）②尾卷预判（判分+红框）③**新派 1 个红框标注子代理**（读 ${offlinePaths().root.replace(/\\/g, '/')}/annotate/instruction.md 原文执行）把第二批没画完的框补上——按 instruction 的"覆盖率检查"口径，p1~p8/result.jsonl 里 score>0 的去重卷号减去 annotate/result.jsonl 已画卷号就是欠画，接着画到全量覆盖；不重复画已有卷；画完刷心跳等停止信号，不要提前结束④**唤醒/续派唯一分类子代理**（读 ${offlinePaths().root.replace(/\\/g, '/')}/classify/instruction.md 原文执行）把没分完的卷接着分——分类路全链路唯一，原 agent 心跳还在就用 classify/wake.flag 叫醒它、不新派第二个；只有它心跳停 >10 分钟且会话已重开才补 1 个新的读 result.jsonl 去重接着做。**难卷定分是老师做，你绝不碰**。**收工前自检 relay-need.json 的 batch3Gate.ready**：必须 annotateDone（红框补完）、classifyDone（分类补完）、scoreDone（评分含尾卷判完）、aiReviewDone（复核完）**四项全为 true 才算第三批完成**；任何一项 false 都先把红框/分类补齐（这是收尾自检、辅助功能）——**但绝不能因为红框/分类没补完就卡住老师判尾卷或阻止进二评**：老师点主按钮判卷、软件建二评批次都不看这四项。四项不齐只影响你这一批的自我收工判定，补不到位如实报给老师即可，不许因此空耗或阻断主线。二评/三评由老师单独开新会话，你到此结束回合即可。`;
       }
     } catch (e) {}
     // F084（2026-12-07 08:56）：主控在 done=618/1000 时误判"全部判完"、说"最后汇报"后结束回合，
@@ -8400,7 +8414,7 @@ function writeRelayNeed(s) {
           const boxTarget = Math.max(0, scored - hardNoBox);
           const clsCov = classifyCoverageOf(s);
           const wantCls = clsCov.total;
-          const clsTasks = readJson(path.join(OFFLINE_CLASSIFY_DIR, 'tasks.json'), null);
+          const clsTasks = readJson(path.join(offlinePaths().classifyDir, 'tasks.json'), null);
           const clsTasksAt = clsTasks && clsTasks.at ? String(clsTasks.at) : '';
           const staleGroups = offlineClassifyGroupRows().filter(x => clsTasksAt && String(x.tasksAt || '') < clsTasksAt).length;
           const gotCls = clsCov.covered;
@@ -8445,7 +8459,7 @@ function syncRelayNeed(s) {
   // 老师 20:30：进尾卷必须立刻把 relay-need 的 action 改成尾卷指令——
   // 此时 count 常常没变（pending 已清 0），老判据会 early return，主控永远看不到尾卷指令。
   let tailNow = false;
-  try { tailNow = (readJson(path.join(OFFLINE_ROOT, 'pause-state.json'), null) || {}).phase === 'tail-pause'; } catch (e) {}
+  try { tailNow = (readJson(path.join(offlinePaths().root, 'pause-state.json'), null) || {}).phase === 'tail-pause'; } catch (e) {}
   if (tailNow && !cur.tailPause) return writeRelayNeed(s);
   if (left.length === (cur.pending || []).length && !sleepChanged) return;
   // 老师 20:30：统一走 writeRelayNeed——它会在 tail-pause 时写尾卷指令。
@@ -8485,7 +8499,7 @@ function rescueDeadLaneWork(s) {
     if (requeued) saveSession(s);
     return requeued;
   }
-  const rows = readJsonl(OFFLINE_INDEX);
+  const rows = readJsonl(offlinePaths().indexFile);
   let rescued = 0;
   for (const r of offlineRecs(s)) {
     if (r.offlineState !== OFFLINE_SENT || r.bindingRecheckHeld) continue;
@@ -8532,7 +8546,7 @@ function rescueDeadLaneWork(s) {
     // 旧做法让同一卷号留在原路、又出现在新路，两路子代理都按 part 判它，
     // 结果同一份卷被判两次，软件误报「两路判定不一致」并塞复核队列。
     rows[rowIdx] = { ...row, part: target, at: atNew, rescuedFrom: lane };
-    if (!rewriteJsonl(OFFLINE_INDEX, rows)) continue;
+    if (!rewriteJsonl(offlinePaths().indexFile, rows)) continue;
     r.offlineLane = target;
     r.offlineSentAt = atNew;
     r.offlineRescuedFrom = lane;
@@ -8804,7 +8818,7 @@ function runOfflinePoll() {
   if (rescued) { try { buildAnnotateDispatchQueue(s); } catch (e) {} }
   // 兜底：记录说「已派」，但 index.jsonl 里根本没有它（协议切换前的旧会话、或写盘失败），
   // 说明这份永远等不到结论，退回队列重新派，别让回评一直等它。
-  const indexed = new Set(readJsonl(OFFLINE_INDEX).map(x => String((x && x.no) || '')));
+  const indexed = new Set(readJsonl(offlinePaths().indexFile).map(x => String((x && x.no) || '')));
   let recovered = 0;
 for (const r of offlineRecs(s)) {
   if (r.offlineState !== OFFLINE_SENT || r.bindingRecheckHeld) continue;
@@ -9067,7 +9081,7 @@ ipcMain.handle('classify-ai-recheck', (e, p) => {
 });
 ipcMain.handle('classify-ai-heartbeat', (e, p) => {
   try {
-    fs.mkdirSync(OFFLINE_CLASSIFY_DIR, { recursive: true });
+    fs.mkdirSync(offlinePaths().classifyDir, { recursive: true });
     const groups = new Set();
     for (const x of offlineClassifyGroupRows()) if (String(x.seedNo || '')) groups.add(String(x.seedNo));
     writeJson(offlineClassifyHeartbeatFile(), { at: new Date().toISOString(), groups: groups.size });
@@ -9544,7 +9558,7 @@ ipcMain.handle('offline-reset', () => {
     }
     // 红框标注子代理同样要收到清场信号，并清掉它自己的结果/心跳。
     try {
-      fs.mkdirSync(OFFLINE_ANNOTATE_DIR, { recursive: true });
+      fs.mkdirSync(offlinePaths().annotateDir, { recursive: true });
       fs.writeFileSync(offlineAnnotateStopFile(), JSON.stringify({ at: new Date().toISOString(), reason: '清场' }), 'utf-8');
       fs.rmSync(offlineAnnotateResultFile(), { force: true });
       fs.rmSync(offlineAnnotateHeartbeatFile(), { force: true });
@@ -9559,8 +9573,8 @@ ipcMain.handle('offline-reset', () => {
       try { fs.rmSync(offlineLaneClassifyRecheckFile(k), { force: true }); } catch (e) {}
       try { fs.rmSync(offlineLaneClassifyRulesFile(k), { force: true }); } catch (e) {}
     }
-    try { fs.rmSync(OFFLINE_INDEX, { force: true }); } catch (e) {}
-    try { fs.rmSync(OFFLINE_RUBRIC_FILE, { force: true }); } catch (e) {}
+    try { fs.rmSync(offlinePaths().indexFile, { force: true }); } catch (e) {}
+    try { fs.rmSync(offlinePaths().rubricFile, { force: true }); } catch (e) {}
   } catch (e) {}
   saveSession(s);
   return { ok: true, n, view: buildView(s) };
@@ -9608,7 +9622,7 @@ function buildStaticGradeBatches(s) {
   const lanes = activeLanes(s, cfg);
   const approved = readAcceptedRubric(s.id, cfg);
   if (!approved) return { ok: false, waitingRubric: true, error: '等待 AI 主控提交本题标准答案（rubric.ai.json）后自动重建判分清单' };
-  const idxFile = path.join(OFFLINE_ROOT, 'pool', 'index.jsonl');
+  const idxFile = path.join(offlinePaths().root, 'pool', 'index.jsonl');
   // 清单只能以「当前会话的有效记录」为准；index.jsonl 可能因旧进程并发追加/旧卷号迁移
   // 残留重复项或旧项，不能直接整份拿来派活，否则会漏掉最后收的卷并把它永久留在“等判”。
   const wanted = new Map();
@@ -9673,7 +9687,7 @@ function buildStaticGradeBatches(s) {
 function buildStaticGradeInstruction(cfg, lane) {
   const k = Math.max(1, Math.min(LANE_MAX, Math.floor(Number(lane) || 1)));
   const part = offlinePartDir(k).replace(/\\/g, '/');
-  const root = OFFLINE_ROOT.replace(/\\/g, '/');
+  const root = offlinePaths().root.replace(/\\/g, '/');
   const lanes = offlineLanes(cfg);
   ensureOfflineRubric(cfg, lanes);
   try { fs.mkdirSync(part, { recursive: true }); } catch (e) {}
@@ -9752,7 +9766,7 @@ function buildStaticGradeInstruction(cfg, lane) {
 function buildOfflineInstruction(cfg, lane) {
   const k = Math.max(1, Math.min(LANE_MAX, Math.floor(Number(lane) || 1)));
   const part = offlinePartDir(k).replace(/\\/g, '/');
-  const root = OFFLINE_ROOT.replace(/\\/g, '/');
+  const root = offlinePaths().root.replace(/\\/g, '/');
   const lanes = offlineLanes(cfg);
   // 总控现在会先起子代理、等心跳齐了才写 start.flag，所以 rubric.json 必须在“复制指令”这一步就落盘；
   // 旧代码只在 offline-dispatch 里写，子代理先于软件启动时会读到空文件，总控就会自己编一份简版。
@@ -9841,7 +9855,7 @@ function buildOfflineInstruction(cfg, lane) {
     `   跑：sh "${offlineWaitScriptFile().replace(/\\/g, '/')}" ${k} 540`,
     '   它会每 2 秒检查 flag，并且**每 30 秒自动替你续一次 heartbeat.json 的 at**（judged 原样保留），最多等 540 秒（9 分钟），然后只打印一行结果：',
     '     WAKE    —— 软件派了新活（或被叫醒）：立刻回到第 2 步，看 handoff/stop 再读 queue。',
-    `     **【老师 2026-12-04 13:45：WAKE 后先看 ${part}/wake.flag 的 why 字段】** 如果 why 里含「二评转岗」，说明本轮阅卷已结束、进入二评——你不要再读评分 queue，直接读 ${RECHECK_DIR.replace(/\\/g, '/')}/lane-${k}/batch.json 按里面的判卷要求复核 items（看图、写 result.jsonl 到本路二评目录），判完回报「第 ${k} 路二评完成」。这是转岗、不是收工，不用问主控授权；你的完成回报会叫醒主控继续三评/收工。`,
+    `     **【老师 2026-12-04 13:45：WAKE 后先看 ${part}/wake.flag 的 why 字段】** 如果 why 里含「二评转岗」，说明本轮阅卷已结束、进入二评——你不要再读评分 queue，直接读 ${offlinePaths().recheckDir.replace(/\\/g, '/')}/lane-${k}/batch.json 按里面的判卷要求复核 items（看图、写 result.jsonl 到本路二评目录），判完回报「第 ${k} 路二评完成」。这是转岗、不是收工，不用问主控授权；你的完成回报会叫醒主控继续三评/收工。`,
     '     STOP    —— 软件要求收工：按第 3 步收工。',
     '     TIMEOUT —— 等满了：**直接再跑一次这个命令**接着挂（心跳由脚本自己续，不要手动写、也不要因为 TIMEOUT 就回报完成或结束回合）。',
     '   为什么这么干：每 5 秒刷一次等于每个回合都在空转，8 路一起刷就把软件和模型都拖慢；',
@@ -9922,8 +9936,8 @@ function buildOfflineInstruction(cfg, lane) {
 // 红框标注子代理的指令：和评分完全分开，只根据已判结果 + 原卷画框。
 // 老师 2026-11-30：「标红框用一个专门的子代理来干，不要让评卷的子代理一起干了。」
 function buildAnnotationInstruction(cfg) {
-  const root = OFFLINE_ROOT.replace(/\\/g, '/');
-  const dir = OFFLINE_ANNOTATE_DIR.replace(/\\/g, '/');
+  const root = offlinePaths().root.replace(/\\/g, '/');
+  const dir = offlinePaths().annotateDir.replace(/\\/g, '/');
   const lanes = offlineLanes(cfg);
   const out = [
     `你是我的【离线红框标注子代理】。你只画红框，不判分、不写分数、不操作阅卷网站。`,
@@ -9989,8 +10003,8 @@ function buildAnnotationInstruction(cfg) {
     `【开始】先回一句「离线红框标注已就位（${dir}，常驻轮询中）」，然后按上面每 5 秒跑一轮。`
   ].join('\n');
   try {
-    fs.mkdirSync(OFFLINE_ANNOTATE_DIR, { recursive: true });
-    fs.writeFileSync(path.join(OFFLINE_ANNOTATE_DIR, 'instruction.md'), out, 'utf8');
+    fs.mkdirSync(offlinePaths().annotateDir, { recursive: true });
+    fs.writeFileSync(path.join(offlinePaths().annotateDir, 'instruction.md'), out, 'utf8');
   } catch (e) {}
   return out;
 }
@@ -9998,8 +10012,8 @@ function buildAnnotationInstruction(cfg) {
 // 同类卷分类子代理（老师 2026-12-01 00:40「把同类卷子代理进来」）：
 // 软件本地文本相似度不准；这一路只读软件写好的快照，看图判断「同一个根因」，不改分、不碰网站。
 function buildClassifyInstruction(cfg) {
-  const root = OFFLINE_ROOT.replace(/\\/g, '/');
-  const dir = OFFLINE_CLASSIFY_DIR.replace(/\\/g, '/');
+  const root = offlinePaths().root.replace(/\\/g, '/');
+  const dir = offlinePaths().classifyDir.replace(/\\/g, '/');
   const out = [
     `你是我的【同类卷分类子代理】。你不登录、不打开、不操作阅卷网站，也不改任何分数。`,
     `你由总控会话派生：不写 wbproxy/hello.json、不写 start.flag；只维护 ${dir}/ 里自己的心跳和结果。`,
@@ -10070,8 +10084,8 @@ function buildClassifyInstruction(cfg) {
     '数据未到位（tasks.json 还没有、items 为空）不是收工条件：刷新心跳、隔 5 秒再看，不要结束回合。'
   ].join('\n');
   try {
-    fs.mkdirSync(OFFLINE_CLASSIFY_DIR, { recursive: true });
-    fs.writeFileSync(path.join(OFFLINE_CLASSIFY_DIR, 'instruction.md'), out, 'utf8');
+    fs.mkdirSync(offlinePaths().classifyDir, { recursive: true });
+    fs.writeFileSync(path.join(offlinePaths().classifyDir, 'instruction.md'), out, 'utf8');
   } catch (e) {}
   return out;
 }
@@ -10136,7 +10150,7 @@ function writePauseState(s, why) {
     // 清 feedback：判不了的逐份列清单（卷号 + 原因），写文件给老师看
     const waiting = recs.filter(r => r && r.score == null && (r.pendingReview || r.offlineState === OFFLINE_UNDECIDED))
       .map(r => ({ no: String(r.no || ''), why: String(r.recheckWhy || r.offlineDoubt || r.source || '').slice(0, 140) }));
-    const file = path.join(OFFLINE_ROOT, 'pause-state.json');
+    const file = path.join(offlinePaths().root, 'pause-state.json');
     const old = readJson(file, null) || {};
     const nowISO = new Date().toISOString();
     const tail = Math.max(0, total - Math.max(passed, Number((buildView(s) || {}).siteDone || 0)));
@@ -10157,7 +10171,7 @@ function writePauseState(s, why) {
       reason: String(why || '到尾卷点'),
       agents: 'stop-signalled'
     };
-    try { fs.mkdirSync(OFFLINE_ROOT, { recursive: true }); } catch (e) {}
+    try { fs.mkdirSync(offlinePaths().root, { recursive: true }); } catch (e) {}
     fs.writeFileSync(file, JSON.stringify(state, null, 1), 'utf-8');
     // F021（老师 2026-12-05）：进尾卷时软件自己写 handoff.txt 转岗信号——
     // 原来只有前端调 offlineStopLanes(handoffToLanes=true) 才写，前端没调就整条转岗链不启动
@@ -10181,7 +10195,7 @@ function writePauseState(s, why) {
     // 原来只靠 syncRelayNeed 被动触发（各路产出时），进尾卷后各路停了就再也不刷新，
     // 主控读到的永远是旧的「派接手」，不知道该切去判 tail.json（轮次2/3 都卡在这）。
     try { writeRelayNeed(s); } catch (e) {}
-    try { fs.writeFileSync(path.join(OFFLINE_ROOT, 'feedback-pending.json'), JSON.stringify(waiting.slice(0, 200), null, 1), 'utf-8'); } catch (e) {}
+    try { fs.writeFileSync(path.join(offlinePaths().root, 'feedback-pending.json'), JSON.stringify(waiting.slice(0, 200), null, 1), 'utf-8'); } catch (e) {}
     s.pausedAt = nowISO;
     s.pausePhase = 'tail-pause';
     saveSession(s);
@@ -10213,7 +10227,7 @@ ipcMain.handle('offline-status', () => {
   const lanes = activeLanes(s, cfg);
   const now = Date.now();
   // 分区统计：总份数看 index.jsonl（一行一份），已判看这一区 result.jsonl 里不重复的卷号
-  const index = readJsonl(OFFLINE_INDEX);
+  const index = readJsonl(offlinePaths().indexFile);
   const laneState = [];
   for (let k = 1; k <= lanes; k++) {
     const mine = index.filter(x => Number(x && x.part) === k);
@@ -10277,7 +10291,7 @@ ipcMain.handle('offline-status', () => {
   let annStopped = false;
   try { annStopped = fs.existsSync(offlineAnnotateStopFile()); } catch (e) {}
   const annotation = {
-    dir: OFFLINE_ANNOTATE_DIR.replace(/\\/g, '/'),
+    dir: offlinePaths().annotateDir.replace(/\\/g, '/'),
     total: annTargetNos.size,
     done: annDone,
     pending: Math.max(0, annTargetNos.size - annDone),
@@ -10318,7 +10332,7 @@ ipcMain.handle('offline-status', () => {
   let clsEverActive = false;
   try { clsEverActive = clsRows.length > 0 || clsSeen != null || fs.existsSync(offlineClassifyTasksFile()); } catch (e) {}
   const classify = {
-    dir: OFFLINE_CLASSIFY_DIR.replace(/\\/g, '/'),
+    dir: offlinePaths().classifyDir.replace(/\\/g, '/'),
     groups: clsGroups.size,
     covered: clsCov.covered,
     total: clsCov.total,
@@ -10380,7 +10394,7 @@ ipcMain.handle('offline-status', () => {
     round,
     aiRubric: (() => {
       const accepted = readAcceptedRubric(s.id, cfg);
-      return { ready: !!accepted, version: accepted ? accepted.aiRubricVersion : '', pending: offlineEnabled(cfg) && !accepted && !!readJson(OFFLINE_RUBRIC_SOURCE_FILE, null) };
+      return { ready: !!accepted, version: accepted ? accepted.aiRubricVersion : '', pending: offlineEnabled(cfg) && !accepted && !!readJson(offlinePaths().rubricSourceFile, null) };
     })(),
     waveStalled,      // 波次换班没接上的路（软件兜底提示）
     stoppedAll: allStopped
@@ -10603,6 +10617,9 @@ function backupSessionBeforeSave(s) {
 }
 
 function saveSession(s) {
+  return withOfflinePaths(s, () => saveSessionScoped(s));
+}
+function saveSessionScoped(s) {
   s.updatedAt = new Date().toISOString();
   backupSessionBeforeSave(s);
   storeSessionImages(s);
@@ -10785,7 +10802,7 @@ function ungradedGroupCount(s) {
   // key 带上分类子代理的快照时间：子代理新写分组后入口数字要跟着变，不能一直用缓存旧值。
   const clsTasksAt = (() => {
     try {
-      const d = readJson(path.join(OFFLINE_CLASSIFY_DIR, 'tasks.json'), null);
+      const d = readJson(path.join(offlinePaths().classifyDir, 'tasks.json'), null);
       return String((d && d.tasksAt) || '');
     } catch (e) { return ''; }
   })();
@@ -11119,19 +11136,19 @@ function buildViewCore(s) {
     })[s.phase] || s.phase,
     total, done, passed, todo, hard, hardTodo, localDone, siteDone, offlinePassedOnly, avgScore,
     // 尾卷断点（老师 02:25「三清一存」）：界面靠它显示「等你抽检」和 12 小时超时提醒
-    pausePhase: String(((() => { try { return (JSON.parse(fs.readFileSync(path.join(OFFLINE_ROOT, 'pause-state.json'), 'utf-8')) || {}).phase; } catch (e) { return ''; } })()) || s.pausePhase || ''),
-    tailSince: String((() => { try { return (JSON.parse(fs.readFileSync(path.join(OFFLINE_ROOT, 'pause-state.json'), 'utf-8')) || {}).tailFirstSeenAt; } catch (e) { return ''; } })() || s.pausedAt || ''),
+    pausePhase: String(((() => { try { return (JSON.parse(fs.readFileSync(path.join(offlinePaths().root, 'pause-state.json'), 'utf-8')) || {}).phase; } catch (e) { return ''; } })()) || s.pausePhase || ''),
+    tailSince: String((() => { try { return (JSON.parse(fs.readFileSync(path.join(offlinePaths().root, 'pause-state.json'), 'utf-8')) || {}).tailFirstSeenAt; } catch (e) { return ''; } })() || s.pausedAt || ''),
     // 归档会话一律不显示待办；即使老数据还留着标记，也不再催老师核对/回评。
     feedbackPending: s.archived ? 0 : feedbackPending,
     recheckTodo: s.archived ? 0 : recheckTodo,
     // 老师 2026-12-03 16:32：区分「日常同类卷复核」和「二评」。recheck-request.json 存在=
     // 复核批次已建（收尾二评），此时复核该占主按钮；否则日常复核只是后台活，不占主按钮。
-    // 老师 2026-12-03 16:44 更正：批次在 wbproxy-recheck/（RECHECK_DIR），不是 offline/recheck/。
+    // 老师 2026-12-03 16:44 更正：批次在 wbproxy-recheck/（offlinePaths().recheckDir），不是 offline/recheck/。
     // 还要看 batch.json 的 second 标记——日常复核批次不算二评，只有 second:true 才是收尾二评。
     secondRecheck: (() => {
       try {
-        if (!fs.existsSync(path.join(RECHECK_DIR, 'recheck-request.json'))) return false;
-        const bf = path.join(RECHECK_DIR, 'lane-1', 'batch.json');
+        if (!fs.existsSync(path.join(offlinePaths().recheckDir, 'recheck-request.json'))) return false;
+        const bf = path.join(offlinePaths().recheckDir, 'lane-1', 'batch.json');
         if (!fs.existsSync(bf)) return false;
         const b = JSON.parse(fs.readFileSync(bf, 'utf-8'));
         // 二评批次带归属会话；别的任务留下来的结果不能把这个任务显示成二评中。
@@ -11261,6 +11278,9 @@ function normalizeSettledRecheckFlags(s) {
 
 function buildView(s) {
   if (!s) return null;
+  return withOfflinePaths(s, () => buildViewScoped(s));
+}
+function buildViewScoped(s) {
   try {
     // 回评/收尾阶段没有批改主循环，老师一打开或刷新工作台也要消费已落盘的红框重画；
     // 否则子代理结果早到了，界面却永远停在“红框作废/待重画”。
@@ -11290,7 +11310,7 @@ ipcMain.handle('config-new-task', () => {
   // 新建任务：先清当前会话指针，避免写空配置时污染上一次任务的会话数据
   try { if (fs.existsSync(CURRENT_FILE)) fs.unlinkSync(CURRENT_FILE); } catch (e) {}
   // F295（老师真站截图「四步走完却到二评826/826」）：buildView.secondRecheck 只看全局
-  // RECHECK_DIR 的 recheck-request.json + lane batch.json(second:true)，**不按会话隔离**。
+  // offlinePaths().recheckDir 的 recheck-request.json + lane batch.json(second:true)，**不按会话隔离**。
   // 旧任务二评批次文件残留 → 新建空会话(total=0)也被判成在二评、显示826完成态。
   // 新建任务意图明确=开一评新任务，清掉二评批次信号文件；保留 session-N.md 历史归档。
   clearRecheckTaskFiles('config-new-task');
@@ -11318,6 +11338,8 @@ ipcMain.handle('config-new-task', () => {
 // 把同场、同题、未完成旧会话的原卷记录接回来（按卷号去重），避免新会话从 0
 // 重新收集又越过留尾点。只做“补回”，不改分、不改旧会话原有已评状态。
 function mergeAbandonedSameQuestionSessions(s) {
+  // 周测父/子会话各自独立：绝不能把同题的普通单题历史记录合并进来（会污染题号隔离与账本）。
+  if (s && ((s.weeklyParent && s.weeklyParent.parentId) || (s.config && s.config.weekly && s.config.weekly.enabled))) return 0;
   try {
     if (!s || !s.config || !fs.existsSync(SESSIONS_DIR)) return 0;
     const q = String(s.config.selectedTaskNo || '').trim();
@@ -11459,10 +11481,6 @@ function mergeAbandonedSameQuestionSessions(s) {
 
 ipcMain.handle('session-new', (e, payload) => {
   const cfg = normalizeConfig((payload && payload.config) || readConfig());
-  // API 自动新任务等入口不一定先走 config-new-task；新会话不能继续背着旧二评批次。
-  clearRecheckTaskFiles('session-new');
-  // 同场切到下一题会新建会话；上一题遗留的 all-lanes-down 暂停态不能带进新题的收集阶段。
-  try { fs.rmSync(path.join(OFFLINE_ROOT, 'pause-state.json'), { force: true }); } catch (e) {}
   // 新任务必须从「网站已阅 0」开始：配置里可能带着上一轮的 siteReadCount，
   // 不清掉的话新建完进度条立刻显示 37/40、甚至 30/30，主循环看着像已经批完了。
   cfg.siteReadCount = 0;
@@ -11486,7 +11504,13 @@ ipcMain.handle('session-new', (e, payload) => {
     + String(now.getHours()).padStart(2, '0')
     + String(now.getMinutes()).padStart(2, '0')
     + String(now.getSeconds()).padStart(2, '0');
-  const id = `${stamp}-${safeName(cfg.subject || '未分科')}-${safeName(cfg.teacher || '未署名')}`;
+  // 同一秒内连续创建（周测父会话 → 第1题子会话）会得到相同的“秒级时间戳-科目-教师”。
+  // 不消歧就会让子会话覆盖父会话文件、父子共用同一个 sessions/<id>/ 目录（周测隔离直接失效）。
+  // 这里追加 -2/-3… 直到会话文件与同 id 的数据目录都不存在为止。
+  let id = `${stamp}-${safeName(cfg.subject || '未分科')}-${safeName(cfg.teacher || '未署名')}`;
+  for (let n = 2; fs.existsSync(sessionPath(id)) || fs.existsSync(path.join(SESSIONS_DIR, safeName(id))); n++) {
+    id = `${stamp}-${safeName(cfg.subject || '未分科')}-${safeName(cfg.teacher || '未署名')}-${n}`;
+  }
   const s = {
     id,
     createdAt: now.toISOString(),
@@ -11504,7 +11528,6 @@ ipcMain.handle('session-new', (e, payload) => {
   // 原来只有 tail/recheck/third/finish 写 phase，一评期间 phase.json 不存在，
   // advisor 挂 wait_phase.sh 永远只能 SAME 空挂，会话一断哨兵就永久停。
   // 写 trial 给哨兵一个明确起点（阶段推进时再写 tail 等）。
-  try { writeAdvisorPhase('trial', { at: now.toISOString() }); } catch (e) {}
   if (!(cfg.weekly && cfg.weekly.enabled) && !(cfg.weeklyParent && cfg.weeklyParent.parentId)) {
     try {
       const merged = mergeAbandonedSameQuestionSessions(s);
@@ -11515,6 +11538,13 @@ ipcMain.handle('session-new', (e, payload) => {
     } catch (e) {}
   }
   saveSession(s);
+  // 以下清理/初始化必须落在「新会话已是当前会话」之后：按当前会话解析路径，周测子会话各自独立目录。
+  // API 自动新任务等入口不一定先走 config-new-task；新会话不能继续背着旧二评批次。
+  clearRecheckTaskFiles('session-new');
+  // 同场切到下一题会新建会话；上一题遗留的 all-lanes-down 暂停态不能带进新题的收集阶段。
+  try { fs.rmSync(path.join(offlinePaths().root, 'pause-state.json'), { force: true }); } catch (e) {}
+  // 一评开始就写 advisor phase=trial，哨兵有明确起点。
+  try { writeAdvisorPhase('trial', { at: now.toISOString() }); } catch (e) {}
   return { ok: true, session: s, view: buildView(s) };
 });
 
@@ -11917,6 +11947,8 @@ ipcMain.handle('session-delete', (e, id) => {
   if (!key || !fs.existsSync(file)) return { ok: false, error: '这条历史记录不存在' };
   const s = readJson(file, null);
   if (!s || !s.id) return { ok: false, error: '历史记录已损坏' };
+  // 先按被删会话解析出它自己的目录：会话文件移走后不能再靠 current-session.json 反推。
+  const sessionPaths = offlinePathsForSession(s);
   let curId = '';
   try { curId = String((readJson(CURRENT_FILE, null) || {}).id || ''); } catch (err) {}
   const isCurrent = curId === s.id;
@@ -11939,9 +11971,13 @@ ipcMain.handle('session-delete', (e, id) => {
   } catch (err) {}
   move(path.join(SESSIONS_DIR, safeName(s.id)), 'session-data');
   if (isCurrent) {
-    move(WBPROXY_DIR, 'wbproxy');
-    move(RECHECK_DIR, 'wbproxy-recheck');
-    move(OFFLINE_ROOT, 'offline');
+    // 周测父/子会话的 offline、wbproxy、wbproxy-recheck 都在 sessions/<id>/ 下，已随 session-data 整体移走；
+    // 不能再去动旧单题会话的 USER_DIR/offline 等公共目录。
+    if (!sessionPaths.isolated) {
+      move(sessionPaths.wbproxyDir, 'wbproxy');
+      move(sessionPaths.recheckDir, 'wbproxy-recheck');
+      move(sessionPaths.root, 'offline');
+    }
     move(path.join(USER_DIR, 'task-info.json'), 'task-info.json');
     move(path.join(USER_DIR, 'site-diagnostic.json'), 'site-diagnostic.json');
     move(path.join(USER_DIR, 'current-session.json'), 'current-session.json');
@@ -11997,12 +12033,12 @@ ipcMain.handle('collect-prepare-dispatch', () => {
     const lanes = offlineLanes(cfg);
     const recs = (s.records || []).filter(r => r && r.no && r.image && r.offlineState !== 'done');
     if (!recs.length) return { ok: false, error: '收集表里没有带图的卷' };
-    try { fs.mkdirSync(OFFLINE_POOL_DIR, { recursive: true }); } catch (e) {}
+    try { fs.mkdirSync(offlinePaths().poolDir, { recursive: true }); } catch (e) {}
     // F284：annotate 目录也要先建——buildAnnotateDispatchQueue 写 dispatch.json 前不 mkdir，
     // 全新任务/清理后的目录没这个子目录会静默写失败、dispatch 永远不生成、子代理认不到活。
-    try { fs.mkdirSync(OFFLINE_ANNOTATE_DIR, { recursive: true }); } catch (e) {}
+    try { fs.mkdirSync(offlinePaths().annotateDir, { recursive: true }); } catch (e) {}
     // 清掉旧索引重建（collectFirst 是全新一轮，避免上一轮残留）
-    try { fs.rmSync(OFFLINE_INDEX, { force: true }); } catch (e) {}
+    try { fs.rmSync(offlinePaths().indexFile, { force: true }); } catch (e) {}
     ensureOfflineRubric(cfg, lanes);
     let seq = 0, noImage = 0;
     const at = new Date().toISOString();
@@ -12018,7 +12054,7 @@ ipcMain.handle('collect-prepare-dispatch', () => {
         paperTitle: String(r.paperTitle || ''),
         points: pts.length ? pts.map(x => ({ id: x.id, max: x.max, got: x.got })) : undefined
       };
-      if (!appendJsonl(OFFLINE_INDEX, row)) continue;
+      if (!appendJsonl(offlinePaths().indexFile, row)) continue;
       // F284：设回 wait（待派）而不是 sent——让随后的 offlineDispatch 真正生成 dispatch.json 任务。
       // 之前设 sent 导致 runOfflineDispatch 认为已派过、sent=0、dispatch 任务空，子代理认不到活。
       // 新收集的卷进入状态机 wait（已存在的状态不重初始化；旧记录缺代号由状态机兼容补 0）。
@@ -12513,7 +12549,7 @@ ipcMain.handle('tail-direct-submit', async (e, p) => withSiteOperationLock('tail
   let annotateQueued = false, classifyWoken = false;
   try { annotateQueued = !!queueTailAnnotate(rec, '老师直判尾卷，按老师分数画红框'); } catch (e) {}
   try {
-    const cw = path.join(OFFLINE_ROOT, 'classify', 'wake.flag');
+    const cw = path.join(offlinePaths().root, 'classify', 'wake.flag');
     fs.mkdirSync(path.dirname(cw), { recursive: true });
     fs.writeFileSync(cw, JSON.stringify({ at: new Date().toISOString(), reason: '老师直判尾卷，按老师分数分类+复核同类卷', no }), 'utf-8');
     classifyWoken = true;
@@ -13555,12 +13591,12 @@ function autoStartSecondRecheckIfDone(s) {
     // 但日常复核（老师意见触发，total=1、second=false）也会写这个信号，
     // 导致全量二评永远建不起来。改看批次是不是 second:true 的二评批次。
     try {
-      const bf = path.join(RECHECK_DIR, 'lane-1', 'batch.json');
+      const bf = path.join(offlinePaths().recheckDir, 'lane-1', 'batch.json');
       if (fs.existsSync(bf)) {
         const b = JSON.parse(fs.readFileSync(bf, 'utf-8'));
         const ownSecond = !!(b && b.second && String(b.sessionId || '') === String(s.id || ''));
         if (ownSecond) return false;   // 本会话已有二评批次
-        // 全局 RECHECK_DIR 只允许当前会话使用：别会话的或没写 sessionId 的旧二评批次都清掉后再继续。
+        // 全局 offlinePaths().recheckDir 只允许当前会话使用：别会话的或没写 sessionId 的旧二评批次都清掉后再继续。
         if (b && (recheckBatchIsForeign(b, s) || (b.second && !ownSecond))) clearRecheckTaskFiles('auto-second-stale');
       }
     } catch (e) {}
@@ -16211,8 +16247,8 @@ ipcMain.handle('export-diagnostics', async () => {
     add('唤醒诊断 _wake_diag.jsonl', path.join(USER_DIR, '_wake_diag.jsonl'));
     // 用户数据目录的关键状态
     add('网站诊断 site-diagnostic.json', path.join(USER_DIR, 'site-diagnostic.json'));
-    add('任务阶段 task-state.json', path.join(OFFLINE_ROOT, 'task-state.json'));
-    add('尾卷暂停 pause-state.json', path.join(OFFLINE_ROOT, 'pause-state.json'));
+    add('任务阶段 task-state.json', path.join(offlinePaths().root, 'task-state.json'));
+    add('尾卷暂停 pause-state.json', path.join(offlinePaths().root, 'pause-state.json'));
     // 当前会话的直判记录摘要（最关键的卡住线索）
     try {
       const s = currentSession();

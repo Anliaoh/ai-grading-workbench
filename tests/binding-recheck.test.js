@@ -24,6 +24,7 @@ function harness() {
   const ctx = {
     fs, path, console, Buffer, JSON, Date, Number, String, Array, Object, Map, Set, Math,
     BINDING_RECHECK_FILE: path.join(classify, 'binding-recheck-requests.json'), BINDING_RECHECK_RESULTS_FILE: path.join(classify, 'binding-recheck-results.jsonl'),
+    offlinePaths: () => ({ bindingRecheckFile: path.join(classify, 'binding-recheck-requests.json'), bindingRecheckResultsFile: path.join(classify, 'binding-recheck-results.jsonl'), classifyDir: classify, root: offline }),
     OFFLINE_CLASSIFY_DIR: classify, OFFLINE_WAIT: 'wait', OFFLINE_SENT: 'sent', OFFLINE_GRADED: 'graded', OFFLINE_UNDECIDED: 'undecided',
     session: { records: [rec], config: { rubric: '按点给分', maxScore: 4, scoreStep: 0.5 } }, saves: 0, bindingError: '', trace: [],
     readJson: (file, d) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return d; } },
@@ -40,7 +41,7 @@ function harness() {
     ipcMain: { handle: (name, fn) => handlers.set(name, fn) }
   };
   vm.createContext(ctx);
-  const begin = main.indexOf('const BINDING_RECHECK_FILE =');
+  const begin = main.indexOf('function readBindingRecheckQueue() {');
   const end = main.indexOf('let _offlineBindingByNo = null;', begin);
   assert.ok(begin > 0 && end > begin);
   vm.runInContext(main.slice(begin, end).replace("} catch (e) { return false; }", "} catch (e) { trace.push(String(e && e.stack || e)); return false; }").replace("if (q.done.some(x => String(x && x.id) === id) || q.pending.some(x => String(x && x.id) === id)) return false;", "trace.push({ q: JSON.parse(JSON.stringify(q)), id }); if (q.done.some(x => String(x && x.id) === id) || q.pending.some(x => String(x && x.id) === id)) { trace.push('dup'); return false; }"), ctx);
@@ -71,7 +72,7 @@ test('图片绑定不匹配只入原地复核队列，记录锁定不被常规�
   assert.match(main, /offlineState !== OFFLINE_SENT \|\| r\.bindingRecheckHeld/); // worker队列与救援
   assert.match(main, /offlineState === OFFLINE_WAIT && !r\.bindingRecheckHeld/); // API judge / allWaiting
   assert.match(main, /!r\.bindingRecheckHeld && \(r\.offlineState === OFFLINE_WAIT \|\| r\.offlineState === OFFLINE_SENT\)/); // unresolvedNos
-  assert.match(main, /function consumeBindingRecheckResults\(s\)[\s\S]{0,400}readJsonl\(BINDING_RECHECK_RESULTS_FILE\)/);
+  assert.match(main, /function consumeBindingRecheckResults\(s\)[\s\S]{0,400}readJsonl\(offlinePaths\(\)\.bindingRecheckResultsFile\)/);
   assert.ok(main.indexOf('consumeBindingRecheckResults(s)') < main.indexOf('const byNo = new Map();', main.indexOf('function runOfflinePoll()')));
 });
 

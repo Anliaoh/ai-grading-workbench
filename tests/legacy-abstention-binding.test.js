@@ -26,6 +26,7 @@ function harness() {
   const ctx = {
     fs, path, crypto, Map, Set, Date, String, Number, JSON, Buffer,
     OFFLINE_ROOT: offline,
+    offlinePaths: () => ({ root: offline }),
     OFFLINE_WAIT: 'wait', OFFLINE_SENT: 'sent',
     offlinePartDir: lane => path.join(offline, 'p' + lane),
     readJson: (file, fallback) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return fallback; } },

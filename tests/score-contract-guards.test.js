@@ -21,6 +21,7 @@ test('旧 graded 折算分经真实拒绝函数撤销待回写资格并留审计
     GradingMachine, OFFLINE_GRADED: 'graded', OFFLINE_UNDECIDED: 'undecided',
     normPoints: points => Array.isArray(points) ? points.map(p => ({ ...p })) : [],
     path: { join: (...parts) => parts.join('/') },
+    offlinePaths: () => ({ root: 'offline' }),
     OFFLINE_ROOT: 'offline', appendJsonl: (file, line) => audits.push({ file, line })
   };
   context.rejectNonContractScore = vm.runInNewContext('(' + main.slice(start, end) + ')', context);
