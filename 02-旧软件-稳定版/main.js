@@ -11980,7 +11980,7 @@ function collectWeeklyChildSessionsForWriteback(parentId) {
 // 避免两次 IPC 同时切子会话/读写同一份 ledger，导致写回与对账互相踩现场。
 let weeklyLedgerOpBusy = false;
 async function weeklyLedgerExclusive(fn) {
-  if (weeklyLedgerOpBusy) return { ok: false, code: 'weekly-ledger-busy', error: '已有周测账本写回或对账任务在运行，请等待本轮结束' };
+  if (weeklyLedgerOpBusy) return { ok: false, code: 'weekly-ledger-busy', error: '已有周测写回、对账或评分池轮询任务在运行，请等待本轮结束' };
   weeklyLedgerOpBusy = true;
   try { return await fn(); } finally { weeklyLedgerOpBusy = false; }
 }
@@ -12112,6 +12112,98 @@ async function weeklyLedgerCycleForCurrentSession(payload) {
   }
 }
 ipcMain.handle('weekly-ledger-cycle', (e, payload) => weeklyLedgerExclusive(() => weeklyLedgerCycleForCurrentSession(payload)));
+// 周测评分池轮询：父任务一次驱动自己名下全部未归档的周测子会话，逐个切到子会话的隔离目录
+// 执行既有离线轮询（把各自 wbproxy/offline 里新写入的判分结论落回各自会话 records；
+// saveSession 时自动把 graded 结果幂等汇入父账本）。同一时刻只切一个子会话，单次失败不阻断其余，
+// 结束后无论成败都恢复父任务现场；与写回/对账/周期共用同一把进程内单飞锁。
+async function weeklyLedgerPoolPollForCurrentSession(payload) {
+  try {
+    const s = currentSession();
+    if (!s) return { ok: false, code: 'no-session', error: '当前没有会话' };
+    const want = String((payload && payload.parentId) || '').trim();
+    if (want && want !== String(s.id || '')) return { ok: false, code: 'parent-mismatch', error: '周测评分池轮询的父任务与当前会话不一致' };
+    if (!(s.config && s.config.weekly && s.config.weekly.enabled === true) || WeeklyMode.weeklyParentOf(s)) {
+      return { ok: false, code: 'not-weekly-parent', error: '当前会话不是周测父任务' };
+    }
+    const parentConfig = s.config || {};
+    const restore = () => {
+      writeJson(CURRENT_FILE, { id: s.id });
+      writeJson(CONFIG_FILE, normalizeConfig(parentConfig || readConfig()));
+      try {
+        const v = buildView(s);
+        if (v) writeProgress({
+          view: 'dashboard', phase: v.phaseLabel,
+          subject: String((s.config && s.config.subject) || ''),
+          total: v.total, done: v.done, pending: v.pending, hard: v.hard, feedbackPending: v.feedbackPending
+        });
+      } catch (e) {}
+    };
+    const wantKeys = payload && Array.isArray(payload.questionKeys)
+      ? new Set(payload.questionKeys.map(k => WeeklyMode.questionKey(String(k || ''))))
+      : null;
+    let children = collectWeeklyChildSessionsForWriteback(s.id)
+      .filter(child => child && child.id && child.archived !== true);
+    if (wantKeys && wantKeys.size) {
+      children = children.filter(child => wantKeys.has(WeeklyMode.questionKey((WeeklyMode.weeklyParentOf(child) || {}).questionKey || '')));
+    }
+    children.sort((a, b) => {
+      const la = WeeklyMode.weeklyParentOf(a) || {};
+      const lb = WeeklyMode.weeklyParentOf(b) || {};
+      return (Number(la.questionNo) || 0) - (Number(lb.questionNo) || 0) || String(a.id).localeCompare(String(b.id));
+    });
+    const results = [];
+    const errors = [];
+    try {
+      for (const child of children) {
+        const link = WeeklyMode.weeklyParentOf(child) || {};
+        let out = null;
+        try {
+          writeJson(CURRENT_FILE, { id: child.id });
+          writeJson(CONFIG_FILE, normalizeConfig(child.config || readConfig()));
+          out = await withOfflinePaths(child, () => runOfflinePoll());
+        } catch (err) {
+          out = { ok: false, error: String((err && err.message) || err) };
+        }
+        const ok = !!(out && out.ok === true);
+        const row = {
+          childId: String(child.id), questionKey: String(link.questionKey || ''),
+          questionNo: link.questionNo == null ? null : link.questionNo, ok
+        };
+        if (ok) {
+          row.applied = Number(out.applied) || 0;
+          row.bindingRecovered = Number(out.bindingRecovered) || 0;
+          row.annotationApplied = Number(out.annotationApplied) || 0;
+          row.rescued = Number(out.rescued) || 0;
+          row.recovered = Number(out.recovered) || 0;
+          row.queuesFixed = Number(out.queuesFixed) || 0;
+          row.lanes = Array.isArray(out.lanes) ? out.lanes.slice() : [];
+        } else {
+          row.error = String((out && out.error) || '轮询失败');
+          errors.push({ childId: row.childId, questionNo: row.questionNo, error: row.error });
+        }
+        results.push(row);
+      }
+    } finally {
+      restore();
+    }
+    const totals = { applied: 0, bindingRecovered: 0, annotationApplied: 0, rescued: 0, recovered: 0, queuesFixed: 0 };
+    for (const r of results) {
+      if (!r.ok) continue;
+      for (const k of Object.keys(totals)) totals[k] += Number(r[k]) || 0;
+    }
+    if (errors.length) {
+      return {
+        ok: false, code: 'weekly-pool-poll-partial',
+        error: '部分周测子会话轮询失败：' + errors.map(e => (e.questionNo != null ? '第' + e.questionNo + '题' : e.childId) + '（' + e.error + '）').join('；'),
+        parentId: s.id, children: results.length, results, errors, totals
+      };
+    }
+    return { ok: true, parentId: s.id, children: results.length, results, errors: [], totals };
+  } catch (err) {
+    return { ok: false, code: 'weekly-pool-poll-failed', error: String((err && err.message) || err) };
+  }
+}
+ipcMain.handle('weekly-pool-poll', (e, payload) => weeklyLedgerExclusive(() => weeklyLedgerPoolPollForCurrentSession(payload)));
 ipcMain.handle('session-image', (e, p) => {
   const no = String((p && p.no) || '');
   const sid = String((p && p.sessionId) || (currentSession() && currentSession().id) || '');
