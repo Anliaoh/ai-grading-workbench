@@ -12225,6 +12225,57 @@ async function weeklyLedgerPoolPollForCurrentSession(payload) {
   }
 }
 ipcMain.handle('weekly-pool-poll', (e, payload) => weeklyLedgerExclusive(() => weeklyLedgerPoolPollForCurrentSession(payload)));
+// ===== 周测评分池轮询节拍器：显式 start 后按固定间隔驱动评分池轮询（逐题切子会话跑离线轮询） =====
+// 每拍与手工 IPC/维护节拍器共用同一把单飞锁，调用 weeklyLedgerPoolPollForCurrentSession({})；
+// 上一拍未结束时由 WeeklyLedgerTicker 直接跳过本次节拍（不排队、不并发）；当前会话不再是周测父任务时自动停表。
+const WEEKLY_POOL_TICKER_DEFAULT_MS = 60000;
+let weeklyPoolTicker = null;
+
+function weeklyPoolTickerSnapshot() {
+  if (!weeklyPoolTicker || typeof weeklyPoolTicker.status !== 'function') {
+    return { active: false, running: false, intervalMs: 0, rounds: 0, skipped: 0, completed: 0, okCount: 0, failCount: 0, last: null };
+  }
+  return weeklyPoolTicker.status();
+}
+
+function weeklyPoolTickerStart(payload) {
+  let s = null;
+  try { s = currentSession(); } catch (err) { s = null; }
+  if (!s) return { ok: false, code: 'no-session', error: '当前没有会话' };
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const want = String(p.parentId || '').trim();
+  if (want && want !== String(s.id || '')) return { ok: false, code: 'parent-mismatch', error: '周测评分池轮询节拍器的父任务与当前会话不一致' };
+  if (!(s.config && s.config.weekly && s.config.weekly.enabled === true) || WeeklyMode.weeklyParentOf(s)) {
+    return { ok: false, code: 'not-weekly-parent', error: '只有当前打开的周测父任务可以启动评分池轮询节拍器' };
+  }
+  let intervalMs = WEEKLY_POOL_TICKER_DEFAULT_MS;
+  if (p.intervalMs != null && Number.isFinite(Number(p.intervalMs)) && Number(p.intervalMs) > 0) intervalMs = Number(p.intervalMs);
+  if (weeklyPoolTicker && weeklyPoolTicker.isActive()) {
+    const started = weeklyPoolTicker.status();
+    return { ...started, ok: true, already: started.active === true, parentId: String(s.id || '') };
+  }
+  const created = WeeklyLedgerTicker.createWeeklyTicker({
+    intervalMs,
+    run: () => weeklyLedgerExclusive(() => weeklyLedgerPoolPollForCurrentSession({}))
+  });
+  if (!created || created.ok !== true) return { ok: false, code: 'weekly-pool-ticker-unavailable', error: (created && created.error) || '周测评分池轮询节拍器不可用' };
+  weeklyPoolTicker = created;
+  const started = created.start();
+  return { ...weeklyPoolTicker.status(), ok: !!(started && started.ok === true), already: false, parentId: String(s.id || '') };
+}
+
+function weeklyPoolTickerStop() {
+  if (weeklyPoolTicker && typeof weeklyPoolTicker.stop === 'function') weeklyPoolTicker.stop();
+  return { ok: true, ...weeklyPoolTickerSnapshot() };
+}
+
+function weeklyPoolTickerState() {
+  return { ok: true, ...weeklyPoolTickerSnapshot() };
+}
+
+ipcMain.handle('weekly-pool-ticker-start', (e, payload) => weeklyPoolTickerStart(payload));
+ipcMain.handle('weekly-pool-ticker-stop', () => weeklyPoolTickerStop());
+ipcMain.handle('weekly-pool-ticker-status', () => weeklyPoolTickerState());
 // ===== 周测维护节拍器：显式 start 后按固定间隔驱动「只读对账→逐题写回」周期 =====
 // 节拍不自动启动、不切会话；每拍与手工 IPC 共用同一把单飞锁，上一轮未结束时由
 // WeeklyLedgerTicker 直接跳过本次节拍（不排队、不并发）；当前会话不再是周测父任务时自动停表。
