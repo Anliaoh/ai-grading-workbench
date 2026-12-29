@@ -6,6 +6,8 @@
 >
 > **注意：仓库 HEAD（`38ad11b`）含未发布的周测开发骨架。** 它已有隔离内核、源码接线、顺序收集骨架、评分池按会话隔离、卷级题目身份持久化、逐题过卷重启恢复起步、逐题结果落盘账本、子会话已判结果入账（含保存时自动入账）、账本 IPC、注入式逐题写回/回读对账驱动器、把账本写回接到智学网既有单题回评通道的桥与 IPC、把账本 `unknown` 经智学网只读阅卷记录表回读对账的桥与 IPC、把只读对账与逐题写回串成单轮并加进程内单飞互斥的维护周期 IPC、父任务一次驱动名下未归档子会话执行隔离离线轮询的评分池轮询 IPC，以及真实子会话仅以 `config.weeklyParent` 登记归属时的路径隔离/身份识别修复、批阅记录分享包导出/导入保留周测配置与卷级 `paperKey` 身份、可由主进程显式启动的维护节拍器 IPC（`weekly-ledger-ticker-start/stop/status`，按间隔经单飞锁驱动对账→写回周期，默认不自动运行）、可由主进程显式启动的评分池轮询节拍器 IPC（`weekly-pool-ticker-start/stop/status`，按间隔经同一把单飞锁驱动既有串行评分池轮询，默认不自动运行）、每题材料/标准版本号随配置/子会话归属/卷面记录/分享包留痕（`c911fb0`），以及改版门槛的强制执行（`4e03ba8`：材料/标准版本快照与父任务当前配置不一致的旧子会话不计数、不续跑、不入账、不写回/回读对账/轮询，只在 `staleChildren` 提示）、以及按需生成的 WB proxy 外部主控只读目录清单（`f2c546a`：把每题可用子会话的独占 `wbproxy` 目录投影到 `sessions/<parentId>/weekly/wbproxy-manifest.json`，旧版本子会话只进 `staleChildren`，不自动触发轮询/写回），以及标准答案先行分发与子会话 rubric 自动验收（`38ad11b`：`weekly-dispatch` 对缺 rubric 的题先出 `buildWeeklyRubricPrompt` 核对指令交总控，前台周测父任务每秒 `weeklyRubricSync` 硬验收子会话 `offline/rubric.ai.json`，通过后生成 `p1/batch.json`/`p1/instruction.md`，界面收到 `rubric-ai-updated {weekly:true}` 刷新并提示）；多题同时过卷、逐题评分分发、写回/回读对账周期的界面与主循环自动调用接线、正式界面和安装版验收仍未完成。不要将 HEAD 整体覆盖安装版，也不要打开真实任务的 `weekly.enabled`。详见 [周测未完成交接（2026-12-29）](../docs/交接-20261229-周测未完成.md)。
 
+> **周测最新进展（2026-12-29 晚，`b8f2889`）**：上面“尚未接线”的较早描述已被覆盖。周测父任务现已接入受控智学网站接管与自动对账/逐题写回/回读确认，并把有网站验证证据的 `written` 结果幂等回填子会话记录（`src/grading/weekly-site-flow.js`、`weekly-result-sync.js`、`main.js`、`src/app.js`）。隔离 dev 重启后主按钮显示“接管阅卷网站并写回 197 份”，点击会自动打开受控智学并填好保存的凭据，当前停在老师图形验证码关口（`wsLoggedIn:false`，待写回 197、已写回 0、难卷 8）；**尚无真实周测写回，未部署安装版**。详见[最新交接](../docs/交接-20261229-周测未完成.md)。
+
 ## 运行
 
 ```powershell
@@ -13,7 +15,7 @@ npm install
 npm start
 ```
 
-依赖：`electron@45`、`mammoth`、`pdfjs-dist`、`xlsx`。源码不含账号密码、会话、卷图、成绩等运行时数据。仓库根执行 `node --test tests/*.test.js` 跑行为/静态回归测试；当前保留 67 个测试文件、395 项通过（含周测纯逻辑、VM 隔离夹具和静态接线检查，不等于周测端到端验收）。
+依赖：`electron@45`、`mammoth`、`pdfjs-dist`、`xlsx`。源码不含账号密码、会话、卷图、成绩等运行时数据。仓库根执行 `node --test tests/*.test.js` 跑行为/静态回归测试；当前保留 70 个测试文件、410 项通过（含周测纯逻辑、VM 隔离夹具和静态接线检查，不等于周测端到端验收）。
 
 ## 架构地图
 
