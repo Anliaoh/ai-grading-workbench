@@ -7544,126 +7544,114 @@ async function refreshWeeklyParentPlan() {
 // 所有刷新路径（renderSession / applyLiveStats / refreshStatsInner / 验收通知）最终都调 updateStartButton，
 // 由它在 renderTodoBar 之后统一调用本函数覆盖文案；非周测父任务直接返回，不碰任何 DOM。
 let _weeklySummaryPaintKey = '';
-function weeklyRubricStateText(lane) {
-  if (lane && lane.rubricAccepted === true) return '标准已验收';
-  const err = lane && lane.rubricError ? String(lane.rubricError) : '';
-  if (err) return '标准验收失败（' + (err.length > 110 ? err.slice(0, 110) + '…' : err) + '）';
-  if (lane && lane.rubricPending === true) return '标准草稿待验收';
-  return '标准待 WB 提交';
-}
+// 周测父任务回归原版工作台观感：六格 KPI、进度条、题目/抽检说明沿用单题工作台标签与排版，
+// 只把数值换成各题合计；原先的绿色「周测各题独立进度」框不再显示（该元素仍保留给 renderWeeklyParentSummary 取计划）。
 function paintWeeklyParentChrome() {
+  const box = $('weeklySummary');
   if (!weeklyParentNow()) {
-    // 离开周测父任务时，把周测口径改过的静态标签还原成旧单题默认值。
     _weeklySummaryPaintKey = '';
-    const reset = (id, t) => { const el = document.getElementById(id); if (el && el.textContent !== t) el.textContent = t; };
-    reset('mTotalLabel', '总份数'); reset('mTodoLabel', '待批改');
-    reset('mCheckLabel', '抽检'); reset('mHardLabel', '难卷');
-    reset('dashItemsLabel', '本次题目'); reset('dashAuditLabel', '抽检强度');
+    if (box) box.hidden = true;
     return;
   }
-  const box = $('weeklySummary');
-  if (!box) return;
-  box.style.width = '480px';
-  box.style.maxWidth = '100%';
+  if (box) { box.hidden = true; box.textContent = ''; }
   const sid = String((currentSession && currentSession.id) || '');
   const plan = (_weeklyParentPlanFor === sid && weeklyParentPlan) ? weeklyParentPlan : null;
   const badPlan = !!(plan && plan.ok === false);
   const readyPlan = !!(plan && plan.ok === true && plan.enabled === true && Array.isArray(plan.lanes) && plan.lanes.length > 0);
   const setT = (id, t) => { const el = $(id); if (el) el.textContent = String(t); };
+  // 原版静态标签：父任务可能被原版 renderSession 按旧单题阶段改成「已收集 / 均分(未判)」等，这里一律还原。
+  setT('mTotalLabel', '总份数');
+  setT('mDoneLabel', '已批改');
+  setT('mTodoLabel', '待批改');
+  setT('mAvgLabel', '批改均分');
+  setT('mCheckLabel', '抽检');
+  setT('mHardLabel', '难卷');
+  setT('dashItemsLabel', '本次题目');
+  setT('dashAuditLabel', '抽检强度');
   if (!readyPlan) {
-    // 刚切进周测父任务、IPC 还没回来（或失败）时，先把旧单题数字换成明确的读取态，避免闪「已批改 0/79」。
-    setT('mTotalLabel', '总份数'); setT('mTotal', '…');
-    setT('mDoneLabel', '已收齐题数'); setT('mDone', '…');
-    setT('mTodoLabel', '待收齐题数'); setT('mTodo', '…');
+    // 刚切进周测父任务、IPC 还没回来（或失败）时先把旧单题的 79 份/0 份盖成读取态，避免闪错数字。
+    for (const id of ['mTotal', 'mDone', 'mTodo', 'mAvg', 'mCheck', 'mHard']) setT(id, badPlan ? '—' : '…');
     const partsEl = $('mTodoParts'); if (partsEl) { partsEl.hidden = true; partsEl.textContent = ''; }
-    setT('mAvgLabel', '标准已验收'); setT('mAvg', '…');
-    setT('mCheckLabel', '已判'); setT('mCheck', '…');
-    setT('mHardLabel', '待写回'); setT('mHard', '…');
-    setT('dashItemsLabel', '周测题目'); setT('dashItems', '…');
-    setT('dashAuditLabel', '周测规则'); setT('dashAuditLine', '…');
-    setT('dashSub', badPlan ? (sessionTaskLabel(currentSession) + ' · 周测进度读取失败') : (sessionTaskLabel(currentSession) + ' · 正在读取周测进度…'));
+    setT('dashItems', '…');
+    setT('dashSub', sessionTaskLabel(currentSession) + (badPlan ? ' · 周测进度读取失败' : ' · 正在读取周测进度…'));
     setT('progressTxt', badPlan ? ('周测进度读取失败：' + (plan.error || '未知错误') + '（点主按钮重试）') : '正在读取周测各题进度…');
+    if ($('progressBar')) $('progressBar').style.width = '0%';
     if ($('etaChip')) $('etaChip').hidden = true;
     if ($('offlineEta')) $('offlineEta').hidden = true;
     const none = $('todoNone');
     if (none) { none.hidden = false; none.textContent = badPlan ? '周测进度读取失败：点右边主按钮重试，不会改任何数据' : '正在读取周测各题进度…'; }
-    const offline = $('todoOffline');
-    if (offline) { offline.hidden = false; offline.textContent = '周测父任务：只汇总各题进度，本身不判卷'; offline.title = '周测各题在自己的子会话里独立过卷、判分、写回；这里只显示汇总。'; }
-    box.hidden = false;
-    box.textContent = badPlan ? ('周测进度读取失败：' + (plan.error || '未知错误') + '（点主按钮重试）') : '正在读取周测各题进度…';
-    _weeklySummaryPaintKey = '';
+    const offline = $('todoOffline'); if (offline) { offline.hidden = true; offline.textContent = ''; offline.title = ''; }
     return;
   }
   const lanes = plan.lanes;
   const overall = plan.overall || {};
-  const total = lanes.length;
-  const accepted = lanes.filter(l => l.rubricAccepted === true).length;
-  const readyN = lanes.filter(l => l.ready === true).length;
-  const waits = lanes.filter(l => l.ready !== true).map(l => l.no);
-  const failed = lanes.filter(l => l.rubricAccepted !== true && !!l.rubricError).map(l => l.no);
-  const sumTail = lanes.reduce((a, l) => a + (Number(l.keepTail) || 0), 0);
-  const sumCol = lanes.reduce((a, l) => a + (Number(l.collected) || 0), 0);
-  const sumTarget = lanes.reduce((a, l) => a + (Number(l.target) || 0), 0);
-  // 总份数是各题卷子份数之和（如三题各 79 份 = 237 份），不是题数；题数单独写在「已收齐题数 / 待收齐题数」标签里。
   const sumTotal = lanes.reduce((a, l) => a + (Number(l.totalPapers) || 0), 0);
-  const key = JSON.stringify([sid, lanes.map(l => [l.no, l.fullScore, l.totalPapers, l.collected, l.target, l.keepTail, l.ready, l.scored, l.pending, l.written, l.rubricAccepted, l.rubricPending, l.rubricError, (l.staleChildren || []).length])]);
-  if (key !== _weeklySummaryPaintKey) {
-    _weeklySummaryPaintKey = key;
-    box.hidden = false;
-    box.innerHTML = '';
-    const title = document.createElement('div');
-    const b = document.createElement('b');
-    b.textContent = '周测各题独立进度';
-    title.appendChild(b);
-    title.appendChild(document.createTextNode(`　共 ${total} 题 · 已收齐 ${readyN}/${total} · 标准验收 ${accepted}/${total}`));
-    box.appendChild(title);
-    lanes.forEach(lane => {
-      const row = document.createElement('div');
-      row.style.lineHeight = '1.55';
-      row.style.margin = '3px 0';
-      const state = lane.ready ? '已收满' : (lane.collected > 0 ? '收集中/已中断' : '待过卷');
-      const head = document.createElement('div');
-      head.textContent = `第${lane.no}题（${lane.fullScore ?? '—'}分）：已收 ${lane.collected}/${lane.target} · 留尾 ${lane.keepTail} · ${state} · ${weeklyRubricStateText(lane)}`
-        + ((lane.staleChildren && lane.staleChildren.length) ? ` · 旧版本子会话 ${lane.staleChildren.length} 个` : '');
-      row.appendChild(head);
-      const sub = document.createElement('div');
-      sub.style.cssText = 'padding-left:1.5em;color:#5b6b73;font-size:12px';
-      sub.textContent = `已判 ${lane.scored} 份 · 待写回 ${lane.pending} 份 · 已写回 ${lane.written} 份`;
-      row.appendChild(sub);
-      box.appendChild(row);
-    });
-  }
-  setT('dashSub', `${sessionTaskLabel(currentSession)} · 已收齐 ${readyN}/${total} 题 · 评分标准已验收 ${accepted}/${total} 题`);
-  setT('dashItemsLabel', '周测题目');
-  setT('dashItems', lanes.map(l => `第${l.no}题`).join('、'));
-  setT('dashAuditLabel', '周测规则');
-  setT('dashAuditLine', '各题独立过卷、判分、写回');
-  setT('mTotalLabel', '总份数'); setT('mTotal', sumTotal);
-  setT('mDoneLabel', '已收齐题数'); setT('mDone', readyN);
-  setT('mTodoLabel', '待收齐题数'); setT('mTodo', total - readyN);
+  const scored = Math.max(0, Number(overall.scored) || 0);
+  const hard = Math.max(0, Number(overall.undecided) || 0);
+  const pendingWrite = Math.max(0, Number(overall.pending) || 0);
+  const written = Math.max(0, Number(overall.written) || 0);
+  const todo = Math.max(0, sumTotal - scored);
+  const avgText = (overall.avgScore != null && Number.isFinite(Number(overall.avgScore))) ? Number(overall.avgScore).toFixed(1) : '—';
+  const checkedNow = Math.max(0, Number((currentView && currentView.auditSampled) || 0));
+  const tailLeft = Math.max(0, todo - hard);
+  setT('mTotal', sumTotal);
+  setT('mDone', scored);
+  setT('mTodo', todo);
+  setT('mAvg', avgText);
+  setT('mCheck', checkedNow);
+  setT('mHard', hard);
   const partsEl = $('mTodoParts');
-  if (partsEl) { partsEl.hidden = false; partsEl.textContent = waits.length ? `待收：第${waits.join('、')}题` : `留尾共 ${sumTail} 份`; }
-  setT('mAvgLabel', '标准已验收'); setT('mAvg', `${accepted}/${total}`);
-  setT('mCheckLabel', '已判'); setT('mCheck', Number(overall.scored) || 0);
-  setT('mHardLabel', '待写回'); setT('mHard', Number(overall.pending) || 0);
-  if ($('progressBar')) $('progressBar').style.width = (sumTarget > 0 ? Math.max(0, Math.min(100, Math.round(sumCol / sumTarget * 100))) : 0) + '%';
-  setT('progressTxt', `周测共 ${total} 题 · 已收齐 ${readyN}/${total} 题 · 评分标准已验收 ${accepted}/${total} 题 · 已判 ${Number(overall.scored) || 0} 份 · 待写回 ${Number(overall.pending) || 0} 份 · 已写回 ${Number(overall.written) || 0} 份`);
+  if (partsEl) {
+    const parts = [];
+    if (hard > 0) parts.push(`难卷 ${hard}`);
+    if (tailLeft > 0) parts.push((overall.allCollected ? '尾卷 ' : '未批 ') + tailLeft);
+    partsEl.textContent = parts.join(' + ');
+    partsEl.hidden = !parts.length;
+  }
+  setT('dashItems', lanes.map(l => `第${l.no}题`).join('、'));
+  const statusText = todo <= 0 ? '批改完成' : '待继续AI批改';
+  setT('dashSub', [sessionTaskLabel(currentSession), statusText, `已批改 ${scored}/${sumTotal} · 待批改 ${todo} · 难卷 ${hard}`].filter(Boolean).join(' · '));
+  if ($('progressBar')) $('progressBar').style.width = (sumTotal > 0 ? Math.round(Math.max(0, Math.min(1, scored / sumTotal)) * 100) : 0) + '%';
+  setT('progressTxt', `已批改 ${scored}/${sumTotal} · 待批改 ${todo} · 难卷 ${hard}`);
+  if ($('progressTxt')) $('progressTxt').title = `已批改 ${scored}/${sumTotal}（AI 已判出分数，含待写回 ${pendingWrite} 份；其中 ${written} 份已写回网站） · 待批改 ${todo}：难卷 ${hard} 份待老师定分${tailLeft > 0 ? `、${overall.allCollected ? '尾卷' : '未批'} ${tailLeft}` : ''}。`;
   if ($('etaChip')) $('etaChip').hidden = true;
   if ($('offlineEta')) $('offlineEta').hidden = true;
   const none = $('todoNone');
   if (none) {
     none.hidden = false;
-    if (waits.length) none.textContent = `周测还有第${waits.join('、')}题没到留尾点：点主按钮只刷新周测进度，不会派子代理。周测过卷按题逐道来`;
-    else if (accepted === total) none.textContent = `周测 ${total} 题已全部收齐、评分标准已全部验收：点右边主按钮复制总控口令，去 WorkBuddy 新会话粘贴发送即可唤醒评分子代理`;
-    else if (failed.length) none.textContent = `周测 ${total} 题已全部收齐，但第${failed.join('、')}题的标准答案草稿验收失败：请看上方逐题提示，在 WB 核对页修正后软件会自动重新验收`;
-    else none.textContent = `周测 ${total} 题已全部收齐，评分标准已验收 ${accepted}/${total} 题：点主按钮把总控口令复制给 WB，WB 会先带老师逐题核对标准答案，软件验收后再派子代理判分`;
+    none.textContent = hard > 0
+      ? `有 ${hard} 份难卷待你定分；请到对应题目的会话里处理，点右边主按钮可重新复制周测口令`
+      : '没有要你动手的，点右边主按钮继续批改就行';
   }
   const offline = $('todoOffline');
   if (offline) {
+    const bits = [];
+    if (pendingWrite > 0) bits.push(`待回写 ${pendingWrite}`);
+    if (hard > 0) bits.push(`待老师定分 ${hard}`);
+    const lanesN = Number(((currentSession.config || {}).offline || {}).lanes) || 8;
     offline.hidden = false;
-    offline.textContent = `周测已判 ${Number(overall.scored) || 0} 份 · 待写回 ${Number(overall.pending) || 0} 份 · 已写回 ${Number(overall.written) || 0} 份`;
-    offline.title = '周测父任务只汇总各题子会话的判分与写回进度；实际判分、写回在各题子会话自己的目录和账本里。';
+    offline.textContent = `离线 ${lanesN} 路 · ` + (bits.length ? bits.join(' · ') : 'AI 队列空');
+    offline.title = `周测三题合计：已判 ${scored} 份、待写回 ${pendingWrite} 份、已写回 ${written} 份、待老师定分 ${hard} 份。实际判分/写回仍在各题子会话自己的目录里。`;
   }
+}
+
+// 周测父任务只汇总不判卷：WB 子代理把结果写进各题的 p1/result.jsonl 后，仍要软件自己把它们入账。
+// 工作台停留在周测父任务时每 5 秒静默调用一次 weekly-pool-poll（只入账，不做任何网站写回/回评/盘点；主进程自带单飞锁）。
+let _weeklyPoolPollBusy = false;
+async function weeklyPoolPollTick() {
+  if (_weeklyPoolPollBusy || document.hidden || !weeklyParentNow() || !window.api.weeklyPoolPoll) return;
+  const sid = String((currentSession && currentSession.id) || '');
+  _weeklyPoolPollBusy = true;
+  try {
+    let res = null;
+    try { res = await window.api.weeklyPoolPoll({ parentId: sid }); } catch (e) { res = null; }
+    // 忙/暂时失败：下一轮静默重试，不刷屏；真正的未归档/损坏由后台记录和主进程日志承接。
+    if (!res || res.ok !== true) return;
+    if (!currentSession || currentSession.id !== sid) return;
+    await refreshWeeklyParentPlan();
+    if (!currentSession || currentSession.id !== sid) return;
+    updateStartButton();
+  } finally { _weeklyPoolPollBusy = false; }
 }
 
 function nextAction() {
@@ -16232,6 +16220,13 @@ registerStageJob({
   intervalMs: 2500,
   when: () => pipelineStageName() === 'tail',
   run: async () => { await tailDirectWatchTick(); }
+});
+// 周测父任务：定时把 WB 子代理写好的结果行入账到各子会话并刷新工作台汇总（只入账，不写网站）。
+registerStageJob({
+  name: 'weeklyParentPoolPoll',
+  intervalMs: 5000,
+  when: () => !!weeklyParentNow() && !document.hidden,
+  run: async () => { await weeklyPoolPollTick(); }
 });
 setInterval(() => { stageDispatcherTick().catch(() => {}); }, 500);
 // 批改/回写在跑时，卡片与副标题跟随主进程的轻量快照（约 1 秒）；切回前台立即补一次。

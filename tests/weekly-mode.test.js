@@ -75,7 +75,30 @@ test('周测看板按题独立统计已收、已判、待写回、已写回和�
   assert.equal(out.lanes[1].written, 0);
   assert.equal(out.overall.target, 3);
   assert.equal(out.overall.collected, 3);
+  // 原版工作台六格所需：批改均分只算已判出 offlineScore 的卷，未定分难卷单列 undecided（不改动 lane 既有字段）。
+  assert.equal(out.overall.avgScore, 2);
+  assert.equal(out.overall.undecided, 0);
   assert.equal(out.allCollected, true);
+});
+
+test('周测看板：批改均分只取 graded/rescored 的有效 offlineScore，undecided 单独计难卷且不拉低均分', () => {
+  const raw = { enabled: true, questions: [{ no: '17', totalPapers: 4, keepTail: 1 }, { no: '18', totalPapers: 3, keepTail: 1 }] };
+  const recs = [
+    { no: 'A1', paperKey: '17', offlineState: 'graded', offlineScore: 4 },
+    { no: 'A2', paperKey: '17', offlineState: 'graded', offlineScore: 6 },
+    { no: 'A3', paperKey: '17', offlineState: 'rescored', offlineScore: 0, offlineProof: { kind: 'collect-zero' } },
+    { no: 'A4', paperKey: '17', offlineState: 'undecided', offlineScore: 12, hard: true },
+    { no: 'B1', paperKey: '18', offlineState: 'undecided', hard: true },
+    { no: 'B2', paperKey: '18', offlineState: 'pending' }
+  ];
+  const out = W.summarizeWeekly(raw, recs);
+  assert.equal(out.overall.scored, 3);
+  assert.equal(out.overall.undecided, 2);
+  assert.equal(out.overall.avgScore, 3.3);
+  assert.equal(out.overall.pending, 2);
+  assert.equal(out.lanes[0].scored, 3);
+  assert.equal(out.lanes[0].pending, 2);
+  assert.equal('undecided' in out.lanes[0], false);
 });
 
 test('周测看板拒绝无题目标识的记录，不把未知卷算到任何题', () => {

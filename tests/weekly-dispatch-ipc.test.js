@@ -62,13 +62,20 @@ test('preload.js：暴露 weeklyDispatch → weekly-dispatch', () => {
   assert.ok(preload.includes("weeklyDispatch: (payload) => ipcRenderer.invoke('weekly-dispatch', payload),"));
 });
 
-test('app.js：周测父任务「总份数」显示各题卷数之和，题数另有带单位的标签', () => {
+test('app.js：周测父任务「总份数」显示各题卷数之和，六格沿用原版标签', () => {
   assert.ok(app.includes("const sumTotal = lanes.reduce((a, l) => a + (Number(l.totalPapers) || 0), 0);"));
-  assert.ok(app.includes("setT('mTotalLabel', '总份数'); setT('mTotal', sumTotal);"));
-  assert.ok(app.includes("setT('mDoneLabel', '已收齐题数'); setT('mDone', readyN);"));
-  assert.ok(app.includes("setT('mTodoLabel', '待收齐题数'); setT('mTodo', total - readyN);"));
-  assert.ok(app.includes("setT('mTotalLabel', '总份数'); setT('mTotal', '…');"));
-  assert.ok(!app.includes("setT('mTotalLabel', '周测题数'); setT('mTotal', total);"));
+  for (const line of [
+    "setT('mTotalLabel', '总份数');", "setT('mTotal', sumTotal);",
+    "setT('mDoneLabel', '已批改');", "setT('mDone', scored);",
+    "setT('mTodoLabel', '待批改');", "setT('mTodo', todo);",
+    "setT('mAvgLabel', '批改均分');", "setT('mAvg', avgText);",
+    "setT('mCheckLabel', '抽检');", "setT('mCheck', checkedNow);",
+    "setT('mHardLabel', '难卷');", "setT('mHard', hard);",
+    "setT('dashItemsLabel', '本次题目');", "setT('dashAuditLabel', '抽检强度');"
+  ]) assert.ok(app.includes(line), line);
+  for (const id of ['mTotal', 'mDone', 'mTodo', 'mAvg', 'mCheck', 'mHard']) assert.ok(app.includes(`setT(id, badPlan ? '—' : '…')`) || app.includes(`setT('${id}',`), id);
+  assert.ok(!app.includes("setT('mTotalLabel', '周测题数')"));
+  assert.ok(!app.includes("setT('mDoneLabel', '已收齐题数')"));
 });
 
 test('app.js：周测父任务主按钮优先走 weekly 动作，点分发才调 weeklyDispatch 并复制口令', () => {

@@ -57,7 +57,7 @@ test('weekly-plan 每个 lane 带出该题标准答案验收状态（来自只�
   assert.ok(body.includes('...rubric,'));
 });
 
-test('周测父任务工作台使用独立周测 KPI/字段标签，并在 updateStartButton 统一刷新', () => {
+test('周测父任务回归原版六格 KPI：沿用原标签/进度文案，只把数值换成各题合计，并在 updateStartButton 统一刷新', () => {
   for (const id of ['mTotalLabel', 'mDoneLabel', 'mTodoLabel', 'mCheckLabel', 'mHardLabel', 'dashItemsLabel', 'dashAuditLabel']) {
     assert.ok(html.includes(`id="${id}"`), id);
   }
@@ -65,20 +65,49 @@ test('周测父任务工作台使用独立周测 KPI/字段标签，并在 updat
   const at = app.indexOf('function updateStartButton()');
   assert.ok(at > 0);
   assert.match(app.slice(at, at + 12000), /paintWeeklyParentChrome\(\);/);
-  const fn = app.slice(app.indexOf('function paintWeeklyParentChrome()'), app.indexOf('async function mainAction()'));
-  // 总份数是各题卷数之和（不是题数）；题数单独用带单位的标签，避免把 3 题误读成 3 份。
+  const fn = app.slice(app.indexOf('function paintWeeklyParentChrome()'), app.indexOf('async function weeklyPoolPollTick()'));
+  // 总份数 / 已批改 / 待批改 / 批改均分 / 抽检 / 难卷：全用原版标签与聚合数值，不再另造周测标签。
   assert.ok(fn.includes("const sumTotal = lanes.reduce((a, l) => a + (Number(l.totalPapers) || 0), 0);"));
-  assert.ok(fn.includes("setT('mTotalLabel', '总份数'); setT('mTotal', sumTotal);"));
-  assert.ok(fn.includes("setT('mDoneLabel', '已收齐题数'); setT('mDone', readyN);"));
-  assert.ok(fn.includes("setT('mTodoLabel', '待收齐题数'); setT('mTodo', total - readyN);"));
-  assert.ok(fn.includes("setT('mCheckLabel', '已判')"));
-  assert.ok(fn.includes("setT('mHardLabel', '待写回')"));
-  assert.ok(fn.includes("setT('dashItemsLabel', '周测题目')"));
-  assert.ok(fn.includes('标准验收 ${accepted}/${total}'));
-  // 离开周测父任务必须还原静态标签，不能把「总份数/待写回」带到旧单题工作台
-  assert.ok(fn.includes("reset('mTotalLabel', '总份数')"));
-  assert.ok(fn.includes("reset('mCheckLabel', '抽检')"));
-  assert.ok(fn.includes("reset('dashAuditLabel', '抽检强度')"));
+  for (const line of [
+    "setT('mTotalLabel', '总份数');", "setT('mTotal', sumTotal);",
+    "setT('mDoneLabel', '已批改');", "setT('mDone', scored);",
+    "setT('mTodoLabel', '待批改');", "setT('mTodo', todo);",
+    "setT('mAvgLabel', '批改均分');", "setT('mAvg', avgText);",
+    "setT('mCheckLabel', '抽检');", "setT('mCheck', checkedNow);",
+    "setT('mHardLabel', '难卷');", "setT('mHard', hard);",
+    "setT('dashItemsLabel', '本次题目');", "setT('dashAuditLabel', '抽检强度');",
+    '已批改 ${scored}/${sumTotal} · 待批改 ${todo} · 难卷 ${hard}'
+  ]) assert.ok(fn.includes(line), line);
+  // 不再覆盖原版抽检说明（renderAuditLevel 的「抽检强度：宽松…」保持原样），也不再写周测专属标签。
+  assert.ok(!fn.includes("setT('dashAuditLine'"));
+  assert.ok(!fn.includes('周测规则'));
+  assert.ok(!fn.includes('已收齐题数') && !fn.includes('待收齐题数') && !fn.includes('标准已验收'));
+  // 原来的绿色「周测各题独立进度」大框隐藏；其他显示恢复原版工作台观感。
+  assert.ok(fn.includes('if (box) { box.hidden = true; box.textContent = \'\'; }'));
+  // 已批改 = AI 已判出分数的卷（graded/rescored）；待批改 = 总份数 − 已批改；难卷 = undecided；均分取聚合 avgScore。
+  assert.ok(fn.includes("const scored = Math.max(0, Number(overall.scored) || 0);"));
+  assert.ok(fn.includes("const hard = Math.max(0, Number(overall.undecided) || 0);"));
+  assert.ok(fn.includes("const todo = Math.max(0, sumTotal - scored);"));
+  assert.ok(fn.includes("overall.avgScore != null"));
+  // 待写回/已写回仍在右侧原版「离线 N 路 · …」小徽标与进度条 tooltip 里给老师可辨。
+  assert.ok(fn.includes("bits.push(`待回写 ${pendingWrite}`)"));
+  assert.ok(fn.includes("offline.textContent = `离线 ${lanesN} 路 · `"));
+});
+
+test('周测父任务每 5 秒静默入账 WB 子代理结果并刷新工作台（只调 weeklyPoolPoll，不写网站）', () => {
+  const tick = app.slice(app.indexOf('async function weeklyPoolPollTick()'), app.indexOf('function nextAction()'));
+  assert.ok(tick.length > 0);
+  assert.ok(tick.includes('await window.api.weeklyPoolPoll({ parentId: sid });'));
+  assert.ok(tick.includes('await refreshWeeklyParentPlan();'));
+  assert.ok(tick.includes('updateStartButton();'));
+  assert.ok(tick.includes('if (_weeklyPoolPollBusy || document.hidden || !weeklyParentNow()'));
+  assert.ok(tick.includes('if (!res || res.ok !== true) return;'));
+  assert.ok(!/weeklyLedger(?:Cycle|Writeback|Reconcile)|siteRead/i.test(tick));
+  const reg = app.slice(app.indexOf("name: 'weeklyParentPoolPoll'") - 60, app.indexOf('setInterval(() => { stageDispatcherTick()'));
+  assert.ok(reg.includes("name: 'weeklyParentPoolPoll'"));
+  assert.ok(reg.includes('intervalMs: 5000'));
+  assert.ok(reg.includes('when: () => !!weeklyParentNow() && !document.hidden'));
+  assert.ok(reg.includes('run: async () => { await weeklyPoolPollTick(); }'));
 });
 
 test('周测父任务不弹旧单题「继续上次任务」选择层，主按钮先刷新周测进度再分发', () => {

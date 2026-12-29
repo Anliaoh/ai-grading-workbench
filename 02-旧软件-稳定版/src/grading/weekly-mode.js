@@ -200,12 +200,20 @@
     const plan = buildWeeklyPlan(raw, records);
     if (!plan.ok || !plan.enabled) return plan;
     const list = Array.isArray(records) ? records : [];
+    let scoreSum = 0;
+    let undecided = 0;
     const lanes = plan.lanes.map(({ lane, question, ...state }) => {
       const own = list.filter(r => r && questionKey(r.paperKey || '') === questionKey(question.key));
       const written = own.filter(r => r.offlineState === 'rescored' && r.offlineProof && r.offlineProof.kind === 'writeback').length;
       const scored = own.filter(r => (r.offlineState === 'graded' || r.offlineState === 'rescored') && Number.isFinite(Number(r.offlineScore))).length;
       const pending = own.filter(r => r.offlineState === 'graded').length;
       const tailReserved = own.filter(r => r.siteSubmitState !== 'submitted').length;
+      // 父任务沿用原版工作台的「批改均分 / 难卷」，但不改 lane 原有字段形状：
+      // 均分只取已判出分数（graded/rescored）的有效 offlineScore；undecided 才是等老师定分的难卷。
+      for (const r of own) {
+        if (r.offlineState === 'undecided') undecided += 1;
+        if ((r.offlineState === 'graded' || r.offlineState === 'rescored') && Number.isFinite(Number(r.offlineScore))) scoreSum += Number(r.offlineScore);
+      }
       const laneOut = { lane, key: question.key, no: question.no, title: question.title, fullScore: question.fullScore, ...state, tailReserved, scored, pending, written };
       // 材料/标准版本号只在登记过时透出；老配置的 lane 形状保持原样。
       if (question.materialsVersion) laneOut.materialsVersion = question.materialsVersion;
@@ -216,6 +224,8 @@
       target: a.target + x.target, collected: a.collected + x.collected, scored: a.scored + x.scored,
       pending: a.pending + x.pending, written: a.written + x.written, tailReserved: a.tailReserved + x.tailReserved
     }), { target: 0, collected: 0, scored: 0, pending: 0, written: 0, tailReserved: 0 });
+    overall.undecided = undecided;
+    overall.avgScore = overall.scored > 0 ? Math.round(scoreSum / overall.scored * 10) / 10 : null;
     return { ok: true, enabled: true, lanes, overall, allCollected: lanes.every(x => x.ready) };
   }
 
