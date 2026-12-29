@@ -27,6 +27,7 @@ const WeeklyMode = require('./src/grading/weekly-mode.js');
 const WeeklyLedger = require('./src/grading/weekly-ledger.js');
 const WeeklySiteBridge = require('./src/grading/weekly-site-bridge.js');
 const WeeklySiteCycle = require('./src/grading/weekly-site-cycle.js');
+const WeeklyLedgerTicker = require('./src/grading/weekly-ledger-ticker.js');
 const OfflinePaths = require('./src/grading/offline-paths.js');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const SiteOperationQueue = require('./src/site-operation-queue.js');
@@ -12204,6 +12205,61 @@ async function weeklyLedgerPoolPollForCurrentSession(payload) {
   }
 }
 ipcMain.handle('weekly-pool-poll', (e, payload) => weeklyLedgerExclusive(() => weeklyLedgerPoolPollForCurrentSession(payload)));
+// ===== 周测维护节拍器：显式 start 后按固定间隔驱动「只读对账→逐题写回」周期 =====
+// 节拍不自动启动、不切会话；每拍与手工 IPC 共用同一把单飞锁，上一轮未结束时由
+// WeeklyLedgerTicker 直接跳过本次节拍（不排队、不并发）；当前会话不再是周测父任务时自动停表。
+const WEEKLY_LEDGER_TICKER_DEFAULT_MS = 60000;
+const WEEKLY_LEDGER_TICKER_MIN_MS = 5000;
+const WEEKLY_LEDGER_TICKER_MAX_MS = 3600000;
+let weeklyLedgerTicker = null;
+
+function weeklyLedgerTickerSnapshot() {
+  if (!weeklyLedgerTicker || typeof weeklyLedgerTicker.status !== 'function') {
+    return { active: false, running: false, intervalMs: 0, rounds: 0, skipped: 0, completed: 0, okCount: 0, failCount: 0, last: null };
+  }
+  return weeklyLedgerTicker.status();
+}
+
+function weeklyLedgerTickerStart(payload) {
+  let s = null;
+  try { s = currentSession(); } catch (err) { s = null; }
+  if (!s) return { ok: false, code: 'no-session', error: '当前没有会话' };
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const want = String(p.parentId || '').trim();
+  if (want && want !== String(s.id || '')) return { ok: false, code: 'parent-mismatch', error: '周测维护节拍器的父任务与当前会话不一致' };
+  if (!(s.config && s.config.weekly && s.config.weekly.enabled === true) || WeeklyMode.weeklyParentOf(s)) {
+    return { ok: false, code: 'not-weekly-parent', error: '只有当前打开的周测父任务可以启动维护节拍器' };
+  }
+  let intervalMs = WEEKLY_LEDGER_TICKER_DEFAULT_MS;
+  if (p.intervalMs != null && Number.isFinite(Number(p.intervalMs)) && Number(p.intervalMs) > 0) {
+    intervalMs = Math.min(WEEKLY_LEDGER_TICKER_MAX_MS, Math.max(WEEKLY_LEDGER_TICKER_MIN_MS, Math.floor(Number(p.intervalMs))));
+  }
+  if (weeklyLedgerTicker && weeklyLedgerTicker.isActive()) {
+    return { ...weeklyLedgerTicker.status(), ok: true, already: weeklyLedgerTicker.isActive(), parentId: String(s.id || '') };
+  }
+  const created = WeeklyLedgerTicker.createWeeklyTicker({
+    intervalMs,
+    run: () => weeklyLedgerExclusive(() => weeklyLedgerCycleForCurrentSession({}))
+  });
+  if (!created || created.ok !== true) return { ok: false, code: 'weekly-ledger-ticker-unavailable', error: (created && created.error) || '周测维护节拍器不可用' };
+  weeklyLedgerTicker = created;
+  const started = created.start();
+  return { ...weeklyLedgerTicker.status(), ok: !!(started && started.ok === true), already: false, parentId: String(s.id || '') };
+}
+
+function weeklyLedgerTickerStop() {
+  if (weeklyLedgerTicker && typeof weeklyLedgerTicker.stop === 'function') weeklyLedgerTicker.stop();
+  return { ok: true, ...weeklyLedgerTickerSnapshot() };
+}
+
+function weeklyLedgerTickerState() {
+  return { ok: true, ...weeklyLedgerTickerSnapshot() };
+}
+
+ipcMain.handle('weekly-ledger-ticker-start', (e, payload) => weeklyLedgerTickerStart(payload));
+ipcMain.handle('weekly-ledger-ticker-stop', () => weeklyLedgerTickerStop());
+ipcMain.handle('weekly-ledger-ticker-status', () => weeklyLedgerTickerState());
+
 ipcMain.handle('session-image', (e, p) => {
   const no = String((p && p.no) || '');
   const sid = String((p && p.sessionId) || (currentSession() && currentSession().id) || '');
