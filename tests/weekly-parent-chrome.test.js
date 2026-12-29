@@ -66,12 +66,16 @@ test('周测父任务工作台使用独立周测 KPI/字段标签，并在 updat
   assert.ok(at > 0);
   assert.match(app.slice(at, at + 12000), /paintWeeklyParentChrome\(\);/);
   const fn = app.slice(app.indexOf('function paintWeeklyParentChrome()'), app.indexOf('async function mainAction()'));
-  assert.ok(fn.includes("setT('mTotalLabel', '周测题数')"));
+  // 总份数是各题卷数之和（不是题数）；题数单独用带单位的标签，避免把 3 题误读成 3 份。
+  assert.ok(fn.includes("const sumTotal = lanes.reduce((a, l) => a + (Number(l.totalPapers) || 0), 0);"));
+  assert.ok(fn.includes("setT('mTotalLabel', '总份数'); setT('mTotal', sumTotal);"));
+  assert.ok(fn.includes("setT('mDoneLabel', '已收齐题数'); setT('mDone', readyN);"));
+  assert.ok(fn.includes("setT('mTodoLabel', '待收齐题数'); setT('mTodo', total - readyN);"));
   assert.ok(fn.includes("setT('mCheckLabel', '已判')"));
   assert.ok(fn.includes("setT('mHardLabel', '待写回')"));
   assert.ok(fn.includes("setT('dashItemsLabel', '周测题目')"));
   assert.ok(fn.includes('标准验收 ${accepted}/${total}'));
-  // 离开周测父任务必须还原静态标签，不能把「周测题数/待写回」带到旧单题工作台
+  // 离开周测父任务必须还原静态标签，不能把「总份数/待写回」带到旧单题工作台
   assert.ok(fn.includes("reset('mTotalLabel', '总份数')"));
   assert.ok(fn.includes("reset('mCheckLabel', '抽检')"));
   assert.ok(fn.includes("reset('dashAuditLabel', '抽检强度')"));

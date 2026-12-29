@@ -7551,9 +7551,9 @@ function paintWeeklyParentChrome() {
   const setT = (id, t) => { const el = $(id); if (el) el.textContent = String(t); };
   if (!readyPlan) {
     // 刚切进周测父任务、IPC 还没回来（或失败）时，先把旧单题数字换成明确的读取态，避免闪「已批改 0/79」。
-    setT('mTotalLabel', '周测题数'); setT('mTotal', '…');
-    setT('mDoneLabel', '已收齐'); setT('mDone', '…');
-    setT('mTodoLabel', '待收齐'); setT('mTodo', '…');
+    setT('mTotalLabel', '总份数'); setT('mTotal', '…');
+    setT('mDoneLabel', '已收齐题数'); setT('mDone', '…');
+    setT('mTodoLabel', '待收齐题数'); setT('mTodo', '…');
     const partsEl = $('mTodoParts'); if (partsEl) { partsEl.hidden = true; partsEl.textContent = ''; }
     setT('mAvgLabel', '标准已验收'); setT('mAvg', '…');
     setT('mCheckLabel', '已判'); setT('mCheck', '…');
@@ -7582,7 +7582,9 @@ function paintWeeklyParentChrome() {
   const sumTail = lanes.reduce((a, l) => a + (Number(l.keepTail) || 0), 0);
   const sumCol = lanes.reduce((a, l) => a + (Number(l.collected) || 0), 0);
   const sumTarget = lanes.reduce((a, l) => a + (Number(l.target) || 0), 0);
-  const key = JSON.stringify([sid, lanes.map(l => [l.no, l.fullScore, l.collected, l.target, l.keepTail, l.ready, l.scored, l.pending, l.written, l.rubricAccepted, l.rubricPending, l.rubricError, (l.staleChildren || []).length])]);
+  // 总份数是各题卷子份数之和（如三题各 79 份 = 237 份），不是题数；题数单独写在「已收齐题数 / 待收齐题数」标签里。
+  const sumTotal = lanes.reduce((a, l) => a + (Number(l.totalPapers) || 0), 0);
+  const key = JSON.stringify([sid, lanes.map(l => [l.no, l.fullScore, l.totalPapers, l.collected, l.target, l.keepTail, l.ready, l.scored, l.pending, l.written, l.rubricAccepted, l.rubricPending, l.rubricError, (l.staleChildren || []).length])]);
   if (key !== _weeklySummaryPaintKey) {
     _weeklySummaryPaintKey = key;
     box.hidden = false;
@@ -7614,9 +7616,9 @@ function paintWeeklyParentChrome() {
   setT('dashItems', lanes.map(l => `第${l.no}题`).join('、'));
   setT('dashAuditLabel', '周测规则');
   setT('dashAuditLine', '各题独立过卷、判分、写回');
-  setT('mTotalLabel', '周测题数'); setT('mTotal', total);
-  setT('mDoneLabel', '已收齐'); setT('mDone', readyN);
-  setT('mTodoLabel', '待收齐'); setT('mTodo', total - readyN);
+  setT('mTotalLabel', '总份数'); setT('mTotal', sumTotal);
+  setT('mDoneLabel', '已收齐题数'); setT('mDone', readyN);
+  setT('mTodoLabel', '待收齐题数'); setT('mTodo', total - readyN);
   const partsEl = $('mTodoParts');
   if (partsEl) { partsEl.hidden = false; partsEl.textContent = waits.length ? `待收：第${waits.join('、')}题` : `留尾共 ${sumTail} 份`; }
   setT('mAvgLabel', '标准已验收'); setT('mAvg', `${accepted}/${total}`);

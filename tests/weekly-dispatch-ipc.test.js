@@ -62,6 +62,15 @@ test('preload.js：暴露 weeklyDispatch → weekly-dispatch', () => {
   assert.ok(preload.includes("weeklyDispatch: (payload) => ipcRenderer.invoke('weekly-dispatch', payload),"));
 });
 
+test('app.js：周测父任务「总份数」显示各题卷数之和，题数另有带单位的标签', () => {
+  assert.ok(app.includes("const sumTotal = lanes.reduce((a, l) => a + (Number(l.totalPapers) || 0), 0);"));
+  assert.ok(app.includes("setT('mTotalLabel', '总份数'); setT('mTotal', sumTotal);"));
+  assert.ok(app.includes("setT('mDoneLabel', '已收齐题数'); setT('mDone', readyN);"));
+  assert.ok(app.includes("setT('mTodoLabel', '待收齐题数'); setT('mTodo', total - readyN);"));
+  assert.ok(app.includes("setT('mTotalLabel', '总份数'); setT('mTotal', '…');"));
+  assert.ok(!app.includes("setT('mTotalLabel', '周测题数'); setT('mTotal', total);"));
+});
+
 test('app.js：周测父任务主按钮优先走 weekly 动作，点分发才调 weeklyDispatch 并复制口令', () => {
   assert.ok(app.includes("const WEEKLY_ACTION_KINDS = ['weekly-loading', 'weekly-error', 'weekly-collecting', 'weekly-dispatch'];"));
   const nextFn = section(app, 'function nextAction() {', '  // 网站记录已经超出本机可归属的范围');
