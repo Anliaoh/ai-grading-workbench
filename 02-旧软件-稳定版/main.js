@@ -454,12 +454,17 @@ function writeOfflineRubricSource(cfg, s, opts) {
       });
     }
   }
+  // 主控整理标准答案时必须能直接读到参考答案原文：周测子会话的 materials 是按题拆开的，
+  // 旧流程只靠原始 PDF/图片（materials[].path）和 OCR；但周测【标准答案核对指令】明确要求
+  // 读 rubric-source.json 的 text 字段，所以这里把本题参考答案正文一并落盘（只读投影，不改判分口径）。
+  const sourceText = rubricTextOf(cfg);
   const meta = {
     schemaVersion: 1, sessionId: sid, subject: String(cfg.subject || ''), questionNo,
     maxScore: cfg.maxScore == null ? null : Number(cfg.maxScore),
     scoreStep: cfg.scoreStep == null ? null : Number(cfg.scoreStep),
+    text: sourceText,
     materials: sourceMaterials,
-    note: '请以 materials 中 exists=true 的原始答案文件为准（PDF/图片看原版，文字 OCR 仅索引）。只提取当前题的标准答案/评分要点，不抄题干；仅当答案本身包含需要画图的图形时，从原答案裁剪对应图片。'
+    note: 'text 是软件带入本题的参考答案正文；并请以 materials 中 exists=true 的原始答案文件为准（PDF/图片看原版，文字 OCR 仅索引）。只提取当前题的标准答案/评分要点，不抄题干；仅当答案本身包含需要画图的图形时，从原答案裁剪对应图片。'
   };
   const oldMeta = readJson(offlinePaths().rubricSourceFile, null);
   const sourceKey = JSON.stringify({ sid, questionNo, maxScore: meta.maxScore, step: meta.scoreStep, materials: sourceMaterials });
@@ -476,7 +481,9 @@ function writeOfflineRubricSource(cfg, s, opts) {
   try { oldKeyObj = oldMeta && oldMeta.sourceKey ? JSON.parse(oldMeta.sourceKey) : null; } catch (e) {}
   const sameSemantic = !!oldKeyObj && semantic(oldKeyObj) === semantic({ sid, questionNo, maxScore: meta.maxScore, step: meta.scoreStep, materials: sourceMaterials });
   const staleSourceFile = !!oldMeta && oldMeta.sourceKey !== sourceKey && !sameSemantic;
-  if (!oldMeta || oldMeta.sourceKey !== sourceKey) {
+  // text 不参与 sourceKey（保持旧 sourceKey 兼容，避免升级后误清已验收的 rubric）；
+  // 但旧文件缺 text / 正文变了时要补写一次，不能因为 sourceKey 没变就一直缺席。
+  if (!oldMeta || oldMeta.sourceKey !== sourceKey || oldMeta.text !== sourceText) {
     writeJson(offlinePaths().rubricSourceFile, { ...meta, sourceKey, at: new Date().toISOString() });
     // 只有原始材料确实换了、且当前任务没有一份已验收的答案时才清缓存。
     // ① AI 刚提交并验收的答案（opts.accepted）要保留，用它把旧题号的 source 对齐；
@@ -11919,6 +11926,24 @@ function readWeeklyLedger(s) {
   if (!led.enabled) return { ok: true, enabled: false };
   return { ok: true, enabled: true, exists: fs.existsSync(file), file, snapshot: led.snapshot() };
 }
+// 周测每题的评分标准验收状态：只读子会话自己的评分池（rubric.json 是否已被软件验收为 ai-ready）。
+// 未验收时再报出草稿/错误提示，父任务界面据此告诉老师「哪题标准答案还没过」。
+function weeklyLaneRubricStatus(child) {
+  const none = { rubricAccepted: false, rubricVersion: '', rubricPending: false, rubricError: '' };
+  if (!child || !child.id) return none;
+  try {
+    return withOfflinePaths(child, () => {
+      const accepted = readAcceptedRubric(child.id, child.config);
+      if (accepted) return { rubricAccepted: true, rubricVersion: String(accepted.aiRubricVersion || ''), rubricPending: false, rubricError: '' };
+      const p = offlinePaths();
+      let pending = false;
+      try { pending = fs.existsSync(p.rubricAiFile); } catch (e) {}
+      let error = '';
+      try { const e = readJson(p.rubricErrorFile, null); if (e && e.error) error = String(e.error); } catch (e2) {}
+      return { rubricAccepted: false, rubricVersion: '', rubricPending: pending, rubricError: error };
+    }) || none;
+  } catch (e) { return none; }
+}
 ipcMain.handle('weekly-plan', (e, payload) => {
   // 只读预检：按题返回独立的收集目标/当前进度。周测主循环尚未接管前绝不返回可启动状态。
   const s = currentSession();
@@ -11943,15 +11968,21 @@ ipcMain.handle('weekly-plan', (e, payload) => {
     ok: true, enabled: true, ready: false, reason: 'weekly-runtime-not-wired',
     ledger,
     overall: { ...plan.overall, allCollected: plan.allCollected },
-    lanes: plan.lanes.map(x => ({
-      lane: x.lane, key: x.key, no: x.no, title: x.title, fullScore: x.fullScore,
-      totalPapers: x.total, keepTail: x.keepTail, target: x.target, collected: x.collected,
-      read: x.read, ready: x.ready, scored: x.scored, pending: x.pending, written: x.written, tailReserved: x.tailReserved,
-      children: Array.isArray(x.children) ? x.children : [],
-      ...(Array.isArray(x.staleChildren) && x.staleChildren.length ? { staleChildren: x.staleChildren } : {}),
-      ...(x.materialsVersion ? { materialsVersion: x.materialsVersion } : {}),
-      ...(x.standardVersion ? { standardVersion: x.standardVersion } : {})
-    }))
+    lanes: plan.lanes.map(x => {
+      const children = Array.isArray(x.children) ? x.children : [];
+      const child = children.length === 1 ? sessions.find(z => String(z.id || '') === String(children[0])) : null;
+      const rubric = weeklyLaneRubricStatus(child);
+      return {
+        lane: x.lane, key: x.key, no: x.no, title: x.title, fullScore: x.fullScore,
+        totalPapers: x.total, keepTail: x.keepTail, target: x.target, collected: x.collected,
+        read: x.read, ready: x.ready, scored: x.scored, pending: x.pending, written: x.written, tailReserved: x.tailReserved,
+        children,
+        ...rubric,
+        ...(Array.isArray(x.staleChildren) && x.staleChildren.length ? { staleChildren: x.staleChildren } : {}),
+        ...(x.materialsVersion ? { materialsVersion: x.materialsVersion } : {}),
+        ...(x.standardVersion ? { standardVersion: x.standardVersion } : {})
+      };
+    })
   };
 });
 // ===== 周测 WB proxy 外部主控目录约定 =====
@@ -12034,6 +12065,10 @@ function prepareWeeklyChildStaticBatch(child) {
   const off0 = (cfg0.offline && typeof cfg0.offline === 'object') ? cfg0.offline : {};
   let changed = false;
   if (Number(off0.lanes) !== 1) { child.config = { ...cfg0, offline: { ...off0, lanes: 1 } }; changed = true; }
+  // 总控的【标准答案核对指令】要读子会话 offline/rubric-source.json 的 text 字段才能整理本题标准答案；
+  // 此前只有旧单题 buildOfflineWakeInstruction 才写这份投影，周测分发路径漏了，实际生成指令会指向不存在的文件。
+  // 这里在子会话自己的 offline 作用域内补写（调用方 withOfflinePaths(child, ...)）；已验收的 rubric 不会被清。
+  try { writeOfflineRubricSource(child.config, child); } catch (e) {}
   const recs = Array.isArray(child.records) ? child.records : [];
   const havePool = recs.some(r => r && r.offlineLane) && fs.existsSync(offlinePaths().indexFile);
   if (!havePool) {

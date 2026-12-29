@@ -232,12 +232,12 @@
       </div>
 
       <div class="metrics">
-        <div class="metric"><div class="mlabel">总份数</div><div class="mnum" id="mTotal">0</div></div>
+        <div class="metric"><div class="mlabel" id="mTotalLabel">总份数</div><div class="mnum" id="mTotal">0</div></div>
         <div class="metric"><div class="mlabel" id="mDoneLabel">已批改</div><div class="mnum" id="mDone">0</div></div>
         <div class="metric"><div class="mlabel" id="mTodoLabel">待批改</div><div class="mnum-line"><div class="mnum" id="mTodo">0</div><div class="msub" id="mTodoParts"></div></div></div>
         <div class="metric"><div class="mlabel" id="mAvgLabel">批改均分</div><div class="mnum good" id="mAvg">—</div></div>
-        <div class="metric"><div class="mlabel">抽检</div><div class="mnum warn" id="mCheck">0</div></div>
-        <div class="metric"><div class="mlabel">难卷</div><div class="mnum danger" id="mHard">0</div></div>
+        <div class="metric"><div class="mlabel" id="mCheckLabel">抽检</div><div class="mnum warn" id="mCheck">0</div></div>
+        <div class="metric"><div class="mlabel" id="mHardLabel">难卷</div><div class="mnum danger" id="mHard">0</div></div>
       </div>
 
       <!-- 待办一屏：四个数字都在这一行，点哪个就跳到哪，不用去别的页面找 -->
@@ -272,10 +272,10 @@
         <div class="progress-txt"><b id="progressTxt">尚未开始</b><span class="eta-line" id="etaChip" hidden></span></div>
         <div class="dash-summary">
           <div><span>科目 / 老师</span><b id="dashWho">—</b></div>
-          <div><span>本次题目</span><b id="dashItems">—</b></div>
+          <div><span id="dashItemsLabel">本次题目</span><b id="dashItems">—</b></div>
           <div><span>评分方式</span><b id="dashAiMode">—</b></div>
           <div><span>阅卷网站</span><b id="dashSite">—</b></div>
-          <div><span>抽检强度</span><b id="dashAuditLine">—</b></div>
+          <div><span id="dashAuditLabel">抽检强度</span><b id="dashAuditLine">—</b></div>
         </div>
       </div>
 
