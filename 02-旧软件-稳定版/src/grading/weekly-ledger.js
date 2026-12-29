@@ -296,5 +296,68 @@
     };
   }
 
-  return { createWeeklyLedger };
+  // 把各题子会话里「已判待写回」(offlineState === 'graded' 且有数值 offlineScore) 的结果
+  // 幂等地汇入父任务账本：只登记归属明确的本父任务子会话，已写回(rescored)的不再进待写回。
+  // 同一卷同一分重复汇入只算 duplicate，不改账；同卷不同分记冲突，交人工核对，绝不覆盖已有结果。
+  function syncGradedResults(ledger, options) {
+    const o = options && typeof options === 'object' ? options : {};
+    if (!ledger || typeof ledger.register !== 'function' || typeof ledger.applyResult !== 'function' || typeof ledger.status !== 'function') {
+      return { ok: false, code: 'ledger-required', error: '同步周测结果需要有效的周测结果账本' };
+    }
+    const cfg = WeeklyMode.normalizeWeeklyConfig(o.raw);
+    if (!cfg.ok) return cfg;
+    if (!cfg.enabled) return cfg;
+    const owner = String(o.parentId || '').trim();
+    if (!owner) return { ok: false, code: 'parent-required', error: '同步周测结果需要父任务标识' };
+    const byKey = new Map(cfg.questions.map(q => [WeeklyMode.questionKey(q.key), q]));
+    const sessions = Array.isArray(o.sessions) ? o.sessions : [];
+    const out = { ok: true, registered: 0, applied: 0, duplicates: 0, writtenSkipped: 0, ignored: 0, conflicts: [], rejected: [] };
+    for (const s of sessions) {
+      if (!s || s.archived === true) continue;
+      const link = s.config && s.config.weeklyParent;
+      if (!link || String(link.parentId || '').trim() !== owner) continue;
+      const key = WeeklyMode.questionKey(link.questionKey || link.questionNo || '');
+      const q = byKey.get(key);
+      if (!q) continue;
+      const records = Array.isArray(s.records) ? s.records : [];
+      for (const r of records) {
+        if (!r || r.no == null || String(r.no) === '') continue;
+        const state = String(r.offlineState || '');
+        if (state === 'rescored') { out.writtenSkipped++; continue; }
+        if (state !== 'graded') { out.ignored++; continue; }
+        const score = Number(r.offlineScore);
+        if (r.offlineScore == null || r.offlineScore === '' || !Number.isFinite(score)) {
+          out.rejected.push({ questionKey: key, no: String(r.no), code: 'missing-score' });
+          continue;
+        }
+        const tagged = WeeklyMode.questionKey(r.paperKey || '');
+        if (tagged && tagged !== key) {
+          out.rejected.push({ questionKey: key, no: String(r.no), code: 'question-mismatch' });
+          continue;
+        }
+        const no = String(r.no);
+        const reg = ledger.register(key, { no, paperKey: q.key });
+        if (reg.ok) out.registered++;
+        else if (reg.code !== 'duplicate-paper') {
+          out.rejected.push({ questionKey: key, no, code: reg.code || 'register-failed' });
+          continue;
+        }
+        const res = ledger.applyResult(key, no, { no, score });
+        if (res.ok) { out.applied++; continue; }
+        if (res.code === 'duplicate-result') {
+          const cur = ledger.status(key, no);
+          const existingScore = cur && cur.ok ? Number(cur.entry.score) : NaN;
+          if (existingScore === score) { out.duplicates++; continue; }
+          out.conflicts.push({ questionKey: key, no, ledgerScore: cur && cur.ok ? cur.entry.score : null, score, code: 'conflicting-score' });
+          continue;
+        }
+        out.rejected.push({ questionKey: key, no, code: res.code || 'apply-failed' });
+      }
+    }
+    if (out.rejected.length) { out.ok = false; out.code = 'rejected-results'; }
+    if (out.conflicts.length) { out.ok = false; out.code = 'score-conflict'; }
+    return out;
+  }
+
+  return { createWeeklyLedger, syncGradedResults };
 });

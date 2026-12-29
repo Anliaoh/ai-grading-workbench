@@ -43,6 +43,9 @@
     const root = isolated ? join(base, 'offline') : join(userDir, 'offline');
     const wbproxyDir = isolated ? join(base, 'wbproxy') : join(userDir, 'wbproxy');
     const recheckDir = isolated ? join(base, 'wbproxy-recheck') : join(userDir, 'wbproxy-recheck');
+    // 周测父任务的逐题结果账本固定落在 sessions/<parentId>/weekly/ledger.json；子会话与旧单题不用这个文件。
+    const weeklyDir = scope === 'weekly-parent' ? join(base, 'weekly') : '';
+    const weeklyLedgerFile = weeklyDir ? join(weeklyDir, 'ledger.json') : '';
 
     const poolDir = join(root, 'pool');
     const advisorDir = join(root, 'advisor');
@@ -77,6 +80,8 @@
       bindingRecheckFile: join(classifyDir, 'binding-recheck-requests.json'),
       bindingRecheckResultsFile: join(classifyDir, 'binding-recheck-results.jsonl'),
       wbproxyDir,
+      weeklyDir,
+      weeklyLedgerFile,
       wbproxyTask: join(wbproxyDir, 'task.json'),
       wbproxyResult: join(wbproxyDir, 'result.json'),
       wbproxyCache: join(wbproxyDir, 'result-cache.json'),

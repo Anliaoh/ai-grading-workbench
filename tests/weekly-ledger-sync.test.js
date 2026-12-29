@@ -1,0 +1,152 @@
+'use strict';
+// 周测逐题结果入账：子会话已判待写回结果幂等汇入父任务账本，冲突/越界不覆盖。
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { createWeeklyLedger, syncGradedResults } = require(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'grading', 'weekly-ledger.js'));
+const OfflinePaths = require(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'grading', 'offline-paths.js'));
+
+const RAW = { enabled: true, questions: [
+  { no: '17', title: '17题', totalPapers: 4, keepTail: 1, fullScore: 20, rubric: '17标准' },
+  { no: '18', title: '18题', totalPapers: 3, keepTail: 1, fullScore: 10, rubric: '18标准' }
+] };
+
+function tmpFile() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'weekly-ledger-sync-'));
+  return { dir, file: path.join(dir, 'weekly', 'ledger.json') };
+}
+function child(id, parentId, key, records) {
+  return { id, config: { weeklyParent: { parentId, questionKey: key, questionNo: key } }, records };
+}
+function baseSessions() {
+  return [
+    { id: 'P1', config: { weekly: { enabled: true, questions: [] } }, records: [] },
+    child('c17', 'P1', '17', [
+      { no: '17-01', paperKey: '17', offlineState: 'graded', offlineScore: 18 },
+      { no: '17-02', offlineState: 'graded', offlineScore: 15 },
+      { no: '17-03', paperKey: '17', offlineState: 'rescored', offlineScore: 16, offlineProof: { kind: 'writeback' } },
+      { no: '17-05', paperKey: '17', siteSubmitState: 'submitted' }
+    ]),
+    child('c18', 'P1', '18', [
+      { no: '18-01', paperTitle: '18题', offlineState: 'graded', offlineScore: 7 }
+    ]),
+    child('other-parent', 'P2', '17', [
+      { no: 'x-01', paperKey: '17', offlineState: 'graded', offlineScore: 10 }
+    ]),
+    { ...child('archived', 'P1', '17', [{ no: 'a-01', paperKey: '17', offlineState: 'graded', offlineScore: 10 }]), archived: true }
+  ];
+}
+function seeded() {
+  const { dir, file } = tmpFile();
+  const ledger = createWeeklyLedger({ raw: RAW, file, parentId: 'P1' });
+  assert.equal(ledger.ok, true);
+  return { dir, file, ledger };
+}
+
+test('只把本父任务子会话里 graded 且有数值分数的结果入账为 pending；rescored/其他状态/他父任务/归档不计', () => {
+  const { dir, ledger } = seeded();
+  try {
+    const out = syncGradedResults(ledger, { raw: RAW, parentId: 'P1', sessions: baseSessions() });
+    assert.equal(out.ok, true);
+    assert.equal(out.applied, 3);
+    assert.equal(out.registered, 3);
+    assert.equal(out.duplicates, 0);
+    assert.equal(out.writtenSkipped, 1);
+    assert.equal(out.ignored, 1);
+    assert.deepEqual(out.conflicts, []);
+    assert.deepEqual(out.rejected, []);
+    assert.deepEqual(ledger.pending('17').list.map(x => [x.no, x.score, x.status]), [['17-01', 18, 'pending'], ['17-02', 15, 'pending']]);
+    assert.deepEqual(ledger.pending('18').list.map(x => [x.no, x.score, x.status]), [['18-01', 7, 'pending']]);
+    assert.equal(ledger.status('17', '17-03').code, 'result-not-found');
+    assert.equal(ledger.status('17', 'x-01').code, 'result-not-found');
+    assert.equal(ledger.status('17', 'a-01').code, 'result-not-found');
+    const snap = ledger.snapshot();
+    assert.equal(snap.lanes[0].pending, 2);
+    assert.equal(snap.lanes[1].pending, 1);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('重复同步幂等：同卷同分只算 duplicate，不重复入账、不重置已占的写回状态', () => {
+  const { dir, ledger } = seeded();
+  try {
+    assert.equal(syncGradedResults(ledger, { raw: RAW, parentId: 'P1', sessions: baseSessions() }).applied, 3);
+    const first = ledger.beginWriteback('17', '17-01');
+    assert.equal(first.ok, true);
+    const again = syncGradedResults(ledger, { raw: RAW, parentId: 'P1', sessions: baseSessions() });
+    assert.equal(again.ok, true);
+    assert.equal(again.applied, 0);
+    assert.equal(again.registered, 0);
+    assert.equal(again.duplicates, 3);
+    assert.deepEqual(again.conflicts, []);
+    assert.deepEqual(again.rejected, []);
+    assert.equal(ledger.status('17', '17-01').entry.status, 'writing');
+    assert.equal(ledger.status('17', '17-01').entry.attempt, 1);
+    assert.equal(ledger.status('17', '17-01').entry.token, first.token);
+    assert.equal(ledger.pending('17').list.length, 2);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('同卷不同分记 score-conflict，不覆盖账本里已有的分数与状态', () => {
+  const { dir, ledger } = seeded();
+  try {
+    syncGradedResults(ledger, { raw: RAW, parentId: 'P1', sessions: baseSessions() });
+    const sessions = baseSessions();
+    sessions[1].records[0] = { no: '17-01', paperKey: '17', offlineState: 'graded', offlineScore: 19 };
+    const out = syncGradedResults(ledger, { raw: RAW, parentId: 'P1', sessions });
+    assert.equal(out.ok, false);
+    assert.equal(out.code, 'score-conflict');
+    assert.deepEqual(out.conflicts, [{ questionKey: '17', no: '17-01', ledgerScore: 18, score: 19, code: 'conflicting-score' }]);
+    assert.equal(out.duplicates, 2);
+    assert.equal(ledger.status('17', '17-01').entry.score, 18);
+    assert.equal(ledger.status('17', '17-01').entry.status, 'pending');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('别题 paperKey、graded 缺分数、超满分都被拒绝且不入账', () => {
+  const { dir, ledger } = seeded();
+  try {
+    const sessions = [
+      child('c17', 'P1', '17', [
+        { no: '17-06', paperKey: '18', offlineState: 'graded', offlineScore: 11 },
+        { no: '17-07', paperKey: '17', offlineState: 'graded' },
+        { no: '17-08', paperKey: '17', offlineState: 'graded', offlineScore: 99 }
+      ])
+    ];
+    const out = syncGradedResults(ledger, { raw: RAW, parentId: 'P1', sessions });
+    assert.equal(out.ok, false);
+    assert.equal(out.code, 'rejected-results');
+    assert.equal(out.applied, 0);
+    assert.deepEqual(out.rejected.map(x => [x.no, x.code]), [
+      ['17-06', 'question-mismatch'],
+      ['17-07', 'missing-score'],
+      ['17-08', 'score-out-of-range']
+    ]);
+    assert.deepEqual(ledger.pending('17').list, []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('参数校验与周测账本路径约定：父任务 sessions/<id>/weekly/ledger.json，旧单题/子会话不分配', () => {
+  const { dir, ledger } = seeded();
+  try {
+    assert.equal(syncGradedResults(null, { raw: RAW, parentId: 'P1', sessions: [] }).code, 'ledger-required');
+    assert.equal(syncGradedResults(ledger, { raw: RAW, parentId: '', sessions: [] }).code, 'parent-required');
+    const off = syncGradedResults(ledger, { raw: { enabled: false, questions: [] }, parentId: 'P1', sessions: [] });
+    assert.equal(off.ok, true);
+    assert.equal(off.enabled, false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+
+  const userDir = path.join('C:', 'fake-user');
+  const sessionsDir = path.join('C:', 'fake-sessions');
+  const parentPath = OfflinePaths.resolveOfflinePaths({ id: 'P1', config: { weekly: { enabled: true, questions: [] } } }, { userDir, sessionsDir });
+  assert.equal(parentPath.scope, 'weekly-parent');
+  assert.equal(parentPath.weeklyDir, path.join(sessionsDir, 'P1', 'weekly'));
+  assert.equal(parentPath.weeklyLedgerFile, path.join(sessionsDir, 'P1', 'weekly', 'ledger.json'));
+  const childPath = OfflinePaths.resolveOfflinePaths({ id: 'c1', weeklyParent: { parentId: 'P1', questionKey: '17' }, config: { weeklyParent: { parentId: 'P1', questionKey: '17' } } }, { userDir, sessionsDir });
+  assert.equal(childPath.scope, 'weekly-child');
+  assert.equal(childPath.weeklyLedgerFile, '');
+  const legacyPath = OfflinePaths.resolveOfflinePaths({ id: 'old', config: {} }, { userDir, sessionsDir });
+  assert.equal(legacyPath.scope, 'legacy');
+  assert.equal(legacyPath.weeklyLedgerFile, '');
+});
