@@ -1452,6 +1452,9 @@ let liveStatsBusy = false;
 let fullStatsInFlight = false;
 function applyLiveStats(st) {
   if (!st || !st.ok || !currentView || currentView.archived) return;
+  // 周测父任务的 KPI 只由 weekly-plan 汇总绘制（总份数/已收齐题数/标准验收…）。
+  // 单题快照会把 237 份写成 79 份、3 题写成 0，并重放 num-pulse 动画，数字会每秒闪一次。
+  if (weeklyParentNow()) return;
   // 快照合并统一走 ViewSnapshot：有 canonical 时整包采用主进程口径，
   // 不再用渲染层旧的 currentSession.records 重算覆盖；降级兜底只在旧主进程缺 canonical 时发生。
   const merged = window.ViewSnapshot.applyStats(currentView, st, { fallbackHard: hardTodoOf });
@@ -1549,6 +1552,7 @@ function applyLiveStats(st) {
 }
 async function syncLiveStats() {
   if (liveStatsBusy || fullStatsInFlight || !window.api.sessionStats || !currentView || currentView.archived || document.hidden) return;
+  if (weeklyParentNow()) return;
   liveStatsBusy = true;
   try {
     const st = await window.api.sessionStats();
@@ -1563,6 +1567,8 @@ async function refreshStatsInner(force) {
   let st = null;
   try { st = await window.api.sessionStats(); } catch (e) { return null; }
   if (!st || !st.ok) return null;
+  // 周测父任务不走下面的单题 KPI 写入（会覆盖周测计数并触发 num-pulse 闪烁），只重绘周测口径。
+  if (weeklyParentNow()) { updateStartButton(); return st; }
   // 快照合并统一走 ViewSnapshot：主进程 canonical 是显示口径唯一写源。
   // 复核意见待看带 recheckState=undecided 但分数已写回不算未出分难卷，这个口径由主进程算好；
   // 只有旧主进程 payload 缺 canonical 时才用 fallbackHard 读旧 session 只读兜底。

@@ -92,3 +92,22 @@ test('周测父任务不弹旧单题「继续上次任务」选择层，主按�
   assert.ok(body.includes('act = nextAction();'));
   assert.ok(body.includes("act.kind === 'weekly-dispatch'"));
 });
+
+test('周测父任务不被每秒单题统计快照覆盖（防止 237↔79 与 num-pulse 闪烁）', () => {
+  const liveStart = app.indexOf('function applyLiveStats(st) {');
+  const syncStart = app.indexOf('async function syncLiveStats() {');
+  const innerStart = app.indexOf('async function refreshStatsInner(force) {');
+  const statsStart = app.indexOf('async function refreshStats(force) {');
+  assert.ok(liveStart > 0 && syncStart > liveStart && innerStart > syncStart && statsStart > innerStart);
+  const live = app.slice(liveStart, syncStart);
+  const sync = app.slice(syncStart, innerStart);
+  const inner = app.slice(innerStart, statsStart);
+  // 单题轻量快照：周测父任务直接跳过，不能走到 set('mTotal', st.total) / pulseNum。
+  assert.ok(live.includes('if (weeklyParentNow()) return;'));
+  assert.ok(live.indexOf('if (weeklyParentNow()) return;') < live.indexOf("set('mTotal', st.total)"));
+  assert.ok(sync.includes('if (weeklyParentNow()) return;'));
+  assert.ok(sync.indexOf('if (weeklyParentNow()) return;') < sync.indexOf('liveStatsBusy = true;'));
+  // 整包刷新：周测父任务只重绘周测口径，不再写单题数字和动画。
+  assert.ok(inner.includes('if (weeklyParentNow()) { updateStartButton(); return st; }'));
+  assert.ok(inner.indexOf('if (weeklyParentNow()) { updateStartButton(); return st; }') < inner.indexOf("set('mTotal', st.total)"));
+});
