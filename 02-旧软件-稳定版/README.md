@@ -2,7 +2,9 @@
 
 > 软件版本 **v1.9.514**。这是有完整界面与业务流程的 Electron 主程序，**已适配智学网与上进网两套真实阅卷流程**；其中上进网已完成完整适配并通过一次 937 份真实任务跑通自动登录、0 分过卷、一评、逐点复核、教师处理与自动回写，智学网继续使用既有稳定适配。`main.js` + `preload.js` + `src/app.js` 负责编排，可单测的公共规则放 `src/` 下独立模块，网站差异只放 `src/site-adapters/`。
 >
-> **当前功能基线：`d71365d`（2026-12-26，工作分支 `fix/stage-sync-20261222`）。** 本说明描述当前主线结构；部署记录、验证证据、本轮保留成绩的口径与尚未验收项见 [当前交接（2026-12-26）](../docs/交接-20261226.md)。
+> **已发布稳定单题基线：`d71365d`（2026-12-26，工作分支 `fix/stage-sync-20261222`）。** 其后智学历史恢复/考试绑定修复到 `5b4962c`；部署记录、验证证据、本轮保留成绩的口径与尚未验收项见 [2026-12-26 交接](../docs/交接-20261226.md)。
+>
+> **注意：仓库 HEAD（`0aa6ec0`）含未发布的周测开发骨架。** 它只有隔离内核、源码接线和顺序收集骨架；独立评分池、按题写回、正式界面和安装版验收未完成。不要将 HEAD 整体覆盖安装版，也不要打开真实任务的 `weekly.enabled`。详见 [周测未完成交接（2026-12-29）](../docs/交接-20261229-周测未完成.md)。
 
 ## 运行
 
@@ -11,7 +13,7 @@ npm install
 npm start
 ```
 
-依赖：`electron@45`、`mammoth`、`pdfjs-dist`、`xlsx`。源码不含账号密码、会话、卷图、成绩等运行时数据。仓库根执行 `node --test tests/*.test.js` 跑行为/静态回归测试；当前 42 个测试文件、234 项通过。
+依赖：`electron@45`、`mammoth`、`pdfjs-dist`、`xlsx`。源码不含账号密码、会话、卷图、成绩等运行时数据。仓库根执行 `node --test tests/*.test.js` 跑行为/静态回归测试；当前保留 40 个测试文件、244 项通过（含周测纯逻辑和静态接线检查，不等于周测端到端验收）。
 
 ## 架构地图
 
@@ -59,10 +61,13 @@ src/app.js + index.html + styles.css（工作台、教师核对、复核/收尾/
 | `src/writeback-retry-policy.js`、`src/site-operation-queue.js`、`src/tail-lease.js`、`src/site-stage.js` | 回写有限重试/何时人工；单一站点写队列；尾卷/直判/回评独占租约；页面阶段 |
 | `src/site-review-identity.js`、`site-manual-review.js`、`grade-reconcile-view.js` | 不猜身份；绑定/验证；无主记录由教师定分；成绩核对视图 |
 | `src/view-snapshot.js`、`src/records/package.js` | 防旧异步快照覆盖新界面；记录分享包校验 |
+| `src/grading/weekly-mode.js` | **未发布周测骨架**：逐题配置/留尾、父子进度聚合、顺序收集、内存路由；不负责文件、Electron 或网站操作，未接入评分/写回队列 |
 
 公共层不能包含站点专用条件；站点给参数/证据、规则留L1。上进 `reviewUiOnly: true` 等能力边界要把“UI能力”和“某条自动化已验收”分开写。
 
 ## 判分与回写路径
+
+> 周测模式仍处于开发冻结状态。`main.js` 的 `weekly-plan` 固定返回 `ready:false`，渲染器源码中的开发入口不等同于可用功能；上线前必须按交接文档完成按题评分池、独立写回和正式启动闸。现有判分/回写说明均指已验证的单题主线。
 
 ### 两种判分接入
 
@@ -92,4 +97,4 @@ src/app.js + index.html + styles.css（工作台、教师核对、复核/收尾/
 
 - 当前 `package.json` 的 `build` 是 electron-builder Windows NSIS 配置；产物默认进 `dist-release/`，安装包未进仓库。本机在用安装目录为 `%LOCALAPPDATA%\Programs\AI阅卷工作台\resources\app`，更新时复制变动的真实源码/预加载/模块并正常重启，不更新工作区副本代替安装。
 - 默认数据目录 `~/.ai-grading-workbench`，可设 `JY_DATA_DIR` 指向独立测试数据。修改数据根前停进程、备份会话，不拿测试目录冒充正式成绩。
-- 当前交接见 [docs/交接-20261226.md](../docs/交接-20261226.md)；完整历史流水保存在本机工作区 `HANDOFF-ai-grading-workbench.md`，不推送进仓库。
+- 最新交接见 [docs/交接-20261229-周测未完成.md](../docs/交接-20261229-周测未完成.md)，状态清单见 [docs/周测模式实现状态.md](../docs/周测模式实现状态.md)；稳定单题历史细节见 [docs/交接-20261226.md](../docs/交接-20261226.md)。完整历史流水保存在本机工作区 `HANDOFF-ai-grading-workbench.md`，不推送进仓库。
