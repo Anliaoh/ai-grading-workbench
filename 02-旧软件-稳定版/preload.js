@@ -97,6 +97,8 @@ contextBridge.exposeInMainWorld('api', {
   sessionCurrent: () => ipcRenderer.invoke('session-current'),
   sessionSummary: () => ipcRenderer.invoke('session-summary'),
   weeklyPlan: (payload) => ipcRenderer.invoke('weekly-plan', payload),
+  weeklyLedger: (payload) => ipcRenderer.invoke('weekly-ledger', payload),
+  weeklyLedgerSync: (payload) => ipcRenderer.invoke('weekly-ledger-sync', payload),
   sessionImage: (p) => ipcRenderer.invoke('session-image', p),
   sessionList: () => ipcRenderer.invoke('session-list'),
   sessionOpen: (id) => ipcRenderer.invoke('session-open', id),

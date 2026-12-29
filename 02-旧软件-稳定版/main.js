@@ -24,6 +24,7 @@ const RecordsPackage = require('./src/records/package.js');
 const SiteAdapters = require('./src/site-adapters/index.js');
 const TaskSelection = require('./src/task-selection.js');
 const WeeklyMode = require('./src/grading/weekly-mode.js');
+const WeeklyLedger = require('./src/grading/weekly-ledger.js');
 const OfflinePaths = require('./src/grading/offline-paths.js');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const SiteOperationQueue = require('./src/site-operation-queue.js');
@@ -11832,6 +11833,19 @@ ipcMain.handle('session-summary', () => {
   // 不再把 1000 份原图 base64 通过 IPC 推给界面；界面按卷号按需取图。
   return { ok: !!fresh, session: fresh ? sessionForDisk(fresh) : null, view: fresh ? buildView(fresh) : null };
 });
+// 周测父任务的账本只从 sessions/<parentId>/weekly/ledger.json 读（按会话隔离），
+// 子会话/旧单题会话没有账本路径，直接拒绝，不能落回旧公共目录。
+function readWeeklyLedger(s) {
+  if (!s || !(s.config && s.config.weekly && s.config.weekly.enabled === true)) {
+    return { ok: false, code: 'not-weekly-parent', error: '当前会话不是周测父任务' };
+  }
+  const file = offlinePaths(s).weeklyLedgerFile;
+  if (!file) return { ok: false, code: 'ledger-path-missing', error: '周测父任务缺少账本路径' };
+  const led = WeeklyLedger.createWeeklyLedger({ raw: s.config.weekly, file, parentId: s.id });
+  if (!led.ok) return led;
+  if (!led.enabled) return { ok: true, enabled: false };
+  return { ok: true, enabled: true, exists: fs.existsSync(file), file, snapshot: led.snapshot() };
+}
 ipcMain.handle('weekly-plan', (e, payload) => {
   // 只读预检：按题返回独立的收集目标/当前进度。周测主循环尚未接管前绝不返回可启动状态。
   const s = currentSession();
@@ -11849,8 +11863,12 @@ ipcMain.handle('weekly-plan', (e, payload) => {
     : WeeklyMode.summarizeWeekly(raw, s ? s.records : []);
   if (!plan.ok) return plan;
   if (!plan.enabled) return { ok: true, enabled: false, questions: [], lanes: [] };
+  const ledger = (s && s.config && s.config.weekly && s.config.weekly.enabled)
+    ? readWeeklyLedger(s)
+    : { ok: true, enabled: false };
   return {
     ok: true, enabled: true, ready: false, reason: 'weekly-runtime-not-wired',
+    ledger,
     overall: { ...plan.overall, allCollected: plan.allCollected },
     lanes: plan.lanes.map(x => ({
       lane: x.lane, key: x.key, no: x.no, title: x.title, fullScore: x.fullScore,
@@ -11859,6 +11877,48 @@ ipcMain.handle('weekly-plan', (e, payload) => {
       children: Array.isArray(x.children) ? x.children : []
     }))
   };
+});
+ipcMain.handle('weekly-ledger', (e, payload) => {
+  // 只读账本快照；没有任何写文件动作。parentId 一旦给了就必须等于当前会话。
+  try {
+    const s = currentSession();
+    if (!s) return { ok: false, code: 'no-session', error: '当前没有会话' };
+    const want = String((payload && payload.parentId) || '').trim();
+    if (want && want !== String(s.id || '')) return { ok: false, code: 'parent-mismatch', error: '账本查询的父任务与当前会话不一致' };
+    return readWeeklyLedger(s);
+  } catch (err) {
+    return { ok: false, code: 'ledger-read-failed', error: String((err && err.message) || err) };
+  }
+});
+ipcMain.handle('weekly-ledger-sync', (e, payload) => {
+  // 把各子会话里已判待写回(graded)的结果幂等汇入父任务账本；只写 sessions/<parentId>/weekly/ledger.json。
+  try {
+    const s = currentSession();
+    if (!s) return { ok: false, code: 'no-session', error: '当前没有会话' };
+    const want = String((payload && payload.parentId) || '').trim();
+    if (want && want !== String(s.id || '')) return { ok: false, code: 'parent-mismatch', error: '账本同步的父任务与当前会话不一致' };
+    if (!(s.config && s.config.weekly && s.config.weekly.enabled === true)) {
+      return { ok: false, code: 'not-weekly-parent', error: '当前会话不是周测父任务' };
+    }
+    const file = offlinePaths(s).weeklyLedgerFile;
+    if (!file) return { ok: false, code: 'ledger-path-missing', error: '周测父任务缺少账本路径' };
+    const led = WeeklyLedger.createWeeklyLedger({ raw: s.config.weekly, file, parentId: s.id });
+    if (!led.ok) return led;
+    if (!led.enabled) return { ok: true, enabled: false };
+    const sessions = [];
+    try {
+      if (fs.existsSync(SESSIONS_DIR)) {
+        for (const fn of fs.readdirSync(SESSIONS_DIR)) {
+          if (fn.endsWith('.json')) { const child = readJson(path.join(SESSIONS_DIR, fn), null); if (child) { backfillWeeklyIdentity(child); sessions.push(child); } }
+        }
+      }
+    } catch (err) {}
+    const out = WeeklyLedger.syncGradedResults(led, { raw: s.config.weekly, parentId: s.id, sessions });
+    if (!out.ok) return { ...out, snapshot: led.snapshot(), file };
+    return { ...out, snapshot: led.snapshot(), file };
+  } catch (err) {
+    return { ok: false, code: 'ledger-sync-failed', error: String((err && err.message) || err) };
+  }
 });
 ipcMain.handle('session-image', (e, p) => {
   const no = String((p && p.no) || '');
