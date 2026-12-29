@@ -173,7 +173,7 @@ test('main.js 不再有模块级固化评分池路径；buildView/saveSession �
   assert.ok(main.includes('function withOfflinePaths(session, fn)'));
   assert.match(main, /function buildView\(s\) \{\s*if \(!s\) return null;\s*return withOfflinePaths\(s, \(\) => buildViewScoped\(s\)\);/);
   assert.match(main, /function buildViewScoped\(s\) \{\s*try \{/);
-  assert.match(main, /function saveSession\(s\) \{\s*return withOfflinePaths\(s, \(\) => saveSessionScoped\(s\)\);/);
+  assert.match(main, /function saveSession\(s\) \{\s*const saved = withOfflinePaths\(s, \(\) => saveSessionScoped\(s\)\);\s*try \{ autoSyncParentWeeklyLedger\(s\); \} catch \(e\) \{\}\s*return saved;\s*\}/);
   assert.match(main, /function saveSessionScoped\(s\) \{\s*s\.updatedAt = new Date\(\)\.toISOString\(\);/);
   // 语义不变的路径字面量仍保留：游标/契约/审计文件按解析出的目录拼接
   assert.ok(main.includes("path.join(OFFLINE_ROOT, 'lane-apply-cursors.json')"));

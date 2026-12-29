@@ -10641,8 +10641,43 @@ function backupSessionBeforeSave(s) {
   } catch (e) {}
 }
 
+// 周测子会话判分落盘后，自动把本题「已判待写回」(offlineState==='graded') 的结果幂等汇入
+// 父任务账本，界面/主循环不必再手动调用 weekly-ledger-sync。约束：
+//   - 只认明确登记到某父任务的子会话（config.weeklyParent 或顶层老字段），且父任务在磁盘上
+//     存在、未归档、config.weekly.enabled===true（停用/归档的周测不产生账本）；
+//   - 只写 sessions/<parentId>/weekly/ledger.json，不改父会话 records，不落回旧共享目录；
+//   - 按「已判结果签名」内存去重：同一子会话结果没变时不重复读写账本；出现分数冲突
+//     (out.ok===false) 时不记签名，下次保存仍会尝试并再次报告冲突，绝不覆盖账本已有结果。
+const WEEKLY_LEDGER_SYNC_MEMO = new Map();
+function autoSyncParentWeeklyLedger(s) {
+  if (!s || s.archived === true) return false;
+  const link = WeeklyMode.weeklyParentOf(s);
+  if (!link) return false;
+  const childId = String(s.id || '');
+  const parentId = String(link.parentId || '').trim();
+  if (!childId || !parentId || parentId === childId) return false;
+  const graded = (Array.isArray(s.records) ? s.records : []).filter(r => r && r.no != null && String(r.no) !== ''
+    && String(r.offlineState || '') === 'graded' && r.offlineScore != null && r.offlineScore !== ''
+    && Number.isFinite(Number(r.offlineScore)));
+  if (!graded.length) return false;
+  const sig = graded.map(r => [String(r.no || ''), Number(r.offlineScore), WeeklyMode.questionKey(r.paperKey || '')].join(':')).sort().join(',');
+  if (WEEKLY_LEDGER_SYNC_MEMO.get(childId) === sig) return false;
+  const parent = readJson(sessionPath(parentId), null);
+  if (!parent || parent.archived === true) return false;
+  if (!(parent.config && parent.config.weekly && parent.config.weekly.enabled === true)) return false;
+  const file = offlinePaths(parent).weeklyLedgerFile;
+  if (!file) return false;
+  const owner = String(parent.id || parentId);
+  const led = WeeklyLedger.createWeeklyLedger({ raw: parent.config.weekly, file, parentId: owner });
+  if (!led.ok || !led.enabled) return false;
+  const out = WeeklyLedger.syncGradedResults(led, { raw: parent.config.weekly, parentId: owner, sessions: [s] });
+  if (out && out.ok) WEEKLY_LEDGER_SYNC_MEMO.set(childId, sig);
+  return !!(out && out.ok);
+}
 function saveSession(s) {
-  return withOfflinePaths(s, () => saveSessionScoped(s));
+  const saved = withOfflinePaths(s, () => saveSessionScoped(s));
+  try { autoSyncParentWeeklyLedger(s); } catch (e) {}
+  return saved;
 }
 function saveSessionScoped(s) {
   s.updatedAt = new Date().toISOString();
