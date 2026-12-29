@@ -28,6 +28,7 @@ const WeeklyLedger = require('./src/grading/weekly-ledger.js');
 const WeeklySiteBridge = require('./src/grading/weekly-site-bridge.js');
 const WeeklySiteCycle = require('./src/grading/weekly-site-cycle.js');
 const WeeklyLedgerTicker = require('./src/grading/weekly-ledger-ticker.js');
+const WeeklyWbproxyManifest = require('./src/grading/weekly-wbproxy-manifest.js');
 const OfflinePaths = require('./src/grading/offline-paths.js');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const SiteOperationQueue = require('./src/site-operation-queue.js');
@@ -11933,6 +11934,45 @@ ipcMain.handle('weekly-plan', (e, payload) => {
     }))
   };
 });
+// ===== 周测 WB proxy 外部主控目录约定 =====
+// 外部 WorkBuddy 主控不知道周测子会话的随机 id，只能读父任务固定位置的清单：
+//   sessions/<parentId>/weekly/wbproxy-manifest.json（只读投影，不读结果、不改会话/账本）。
+// 清单把每个当前版本子会话独占的 wbproxy 目录、task/result/start 文件绝对路径写清楚；
+// 旧单题的 ~/.ai-grading-workbench/wbproxy 不在此列。旧版本子会话只出现在 staleChildren。
+async function weeklyWbproxyManifestForCurrentSession(payload) {
+  try {
+    const s = currentSession();
+    if (!s) return { ok: false, code: 'no-session', error: '当前没有会话' };
+    const want = String((payload && payload.parentId) || '').trim();
+    if (want && want !== String(s.id || '')) return { ok: false, code: 'parent-mismatch', error: '周测外部主控目录清单的父任务与当前会话不一致' };
+    if (!(s.config && s.config.weekly && s.config.weekly.enabled === true) || WeeklyMode.weeklyParentOf(s)) {
+      return { ok: false, code: 'not-weekly-parent', error: '当前会话不是周测父任务' };
+    }
+    const weeklyDir = offlinePaths(s).weeklyDir;
+    if (!weeklyDir) return { ok: false, code: 'weekly-dir-missing', error: '周测父任务缺少 weekly 目录' };
+    const sessions = [];
+    try {
+      if (fs.existsSync(SESSIONS_DIR)) {
+        for (const fn of fs.readdirSync(SESSIONS_DIR)) {
+          if (fn.endsWith('.json')) { const child = readJson(path.join(SESSIONS_DIR, fn), null); if (child) { backfillWeeklyIdentity(child); sessions.push(child); } }
+        }
+      }
+    } catch (err) {}
+    const manifest = WeeklyWbproxyManifest.buildWeeklyWbproxyManifest({
+      weekly: s.config.weekly, parentId: s.id, sessions, userDir: USER_DIR, sessionsDir: SESSIONS_DIR
+    });
+    if (!manifest.ok || !manifest.enabled) return manifest;
+    const file = path.join(weeklyDir, WeeklyWbproxyManifest.FILE_NAME);
+    fs.mkdirSync(weeklyDir, { recursive: true });
+    const tmp = file + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2), 'utf8');
+    fs.renameSync(tmp, file);
+    return { ...manifest, file };
+  } catch (err) {
+    return { ok: false, code: 'weekly-wbproxy-manifest-failed', error: String((err && err.message) || err) };
+  }
+}
+ipcMain.handle('weekly-wbproxy-manifest', (e, payload) => weeklyLedgerExclusive(() => weeklyWbproxyManifestForCurrentSession(payload)));
 ipcMain.handle('weekly-ledger', (e, payload) => {
   // 只读账本快照；没有任何写文件动作。parentId 一旦给了就必须等于当前会话。
   try {

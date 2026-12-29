@@ -109,6 +109,7 @@ contextBridge.exposeInMainWorld('api', {
   weeklyLedgerTickerStart: (payload) => ipcRenderer.invoke('weekly-ledger-ticker-start', payload),
   weeklyLedgerTickerStop: () => ipcRenderer.invoke('weekly-ledger-ticker-stop'),
   weeklyLedgerTickerStatus: () => ipcRenderer.invoke('weekly-ledger-ticker-status'),
+  weeklyWbproxyManifest: (payload) => ipcRenderer.invoke('weekly-wbproxy-manifest', payload),
   sessionImage: (p) => ipcRenderer.invoke('session-image', p),
   sessionList: () => ipcRenderer.invoke('session-list'),
   sessionOpen: (id) => ipcRenderer.invoke('session-open', id),
