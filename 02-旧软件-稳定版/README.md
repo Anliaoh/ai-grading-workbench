@@ -13,7 +13,7 @@ npm install
 npm start
 ```
 
-依赖：`electron@45`、`mammoth`、`pdfjs-dist`、`xlsx`。源码不含账号密码、会话、卷图、成绩等运行时数据。仓库根执行 `node --test tests/*.test.js` 跑行为/静态回归测试；当前保留 64 个测试文件、381 项通过（含周测纯逻辑、VM 隔离夹具和静态接线检查，不等于周测端到端验收）。
+依赖：`electron@45`、`mammoth`、`pdfjs-dist`、`xlsx`。源码不含账号密码、会话、卷图、成绩等运行时数据。仓库根执行 `node --test tests/*.test.js` 跑行为/静态回归测试；当前保留 66 个测试文件、389 项通过（含周测纯逻辑、VM 隔离夹具和静态接线检查，不等于周测端到端验收）。
 
 ## 架构地图
 
