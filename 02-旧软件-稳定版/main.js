@@ -16696,6 +16696,43 @@ function recordPackageSafeConfig(raw) {
       }).filter(Boolean)
     };
   }
+  // 周测配置随分享包迁移：父任务每题的材料/标准不能丢，但文件条目只留展示字段，绝不带本机路径。
+  if (c.weekly && typeof c.weekly === 'object') {
+    try {
+      const strip = list => (Array.isArray(list) ? list : []).map(f => {
+        if (!f) return null;
+        if (typeof f === 'string') return { name: path.basename(f) };
+        const o = { name: String(f.name || path.basename(String(f.path || ''))) };
+        for (const kk of ['type', 'size', 'addedAt', 'text', 'error']) if (f[kk] !== undefined) o[kk] = f[kk];
+        return o;
+      }).filter(Boolean);
+      const w = { enabled: !!c.weekly.enabled, questions: [] };
+      for (const q of (Array.isArray(c.weekly.questions) ? c.weekly.questions : [])) {
+        if (!q || typeof q !== 'object') continue;
+        const outQ = {};
+        for (const k of ['key', 'no', 'selectedTaskNo', 'title', 'totalPapers', 'keepTail', 'fullScore', 'rubric', 'answer', 'original']) {
+          if (q[k] !== undefined) outQ[k] = q[k];
+        }
+        for (const k of ['originalFiles', 'answerFiles', 'rubricFiles']) outQ[k] = strip(q[k]);
+        const m = q.materials && typeof q.materials === 'object' ? q.materials : {};
+        outQ.materials = {};
+        for (const k of ['original', 'answer', 'rubric']) {
+          outQ.materials[k] = { text: String((m[k] && m[k].text) || ''), files: strip(m[k] && m[k].files) };
+        }
+        w.questions.push(outQ);
+      }
+      safe.weekly = w;
+    } catch (e) {}
+  }
+  // 子会话归属也随包迁移：只留父任务编号/题号三项，导入后的归档副本仍能认出自己属于哪道题。
+  if (c.weeklyParent && typeof c.weeklyParent === 'object'
+    && String(c.weeklyParent.parentId == null ? '' : c.weeklyParent.parentId).trim()) {
+    safe.weeklyParent = {
+      parentId: String(c.weeklyParent.parentId).trim(),
+      questionKey: String(c.weeklyParent.questionKey == null ? '' : c.weeklyParent.questionKey),
+      questionNo: c.weeklyParent.questionNo == null ? '' : String(c.weeklyParent.questionNo)
+    };
+  }
   const out = normalizeConfig(safe);
   // 分享包只带展示/评分所需的配置；接口地址与密钥绝不离开本机。
   delete out.endpoint;
