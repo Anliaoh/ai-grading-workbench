@@ -27,6 +27,7 @@ const WeeklyMode = require('./src/grading/weekly-mode.js');
 const WeeklyLedger = require('./src/grading/weekly-ledger.js');
 const WeeklySiteBridge = require('./src/grading/weekly-site-bridge.js');
 const WeeklySiteCycle = require('./src/grading/weekly-site-cycle.js');
+const WeeklyResultSync = require('./src/grading/weekly-result-sync.js');
 const WeeklyLedgerTicker = require('./src/grading/weekly-ledger-ticker.js');
 const WeeklyWbproxyManifest = require('./src/grading/weekly-wbproxy-manifest.js');
 const WeeklyDispatch = require('./src/grading/weekly-dispatch.js');
@@ -11946,7 +11947,16 @@ function weeklyLaneRubricStatus(child) {
 }
 ipcMain.handle('weekly-plan', (e, payload) => {
   // 只读预检：按题返回独立的收集目标/当前进度。周测主循环尚未接管前绝不返回可启动状态。
-  const s = currentSession();
+  let s = currentSession();
+  const wantParent = payload && payload.parentId != null ? String(payload.parentId || '').trim() : '';
+  // 写回周期进行中主进程会临时把 CURRENT_FILE 指向某题子会话；进度轮询带 parentId 时应只读
+  // 该父任务自己的文件，才能在当前指针切换期间仍返回父任务的真实进度，不去改指针也不读错账。
+  if (wantParent && (!s || String(s.id || '') !== wantParent)) {
+    try {
+      const candidate = readJson(sessionPath(wantParent), null);
+      if (candidate && String(candidate.id || '') === wantParent) s = candidate;
+    } catch (err) {}
+  }
   const raw = payload && payload.weekly ? payload.weekly : (s && s.config && s.config.weekly) || readConfig().weekly;
   let sessions = [];
   try {
@@ -12296,6 +12306,60 @@ function collectWeeklyChildSessionsForWriteback(parentId, rawWeekly) {
   } catch (err) {}
   return out;
 }
+// 站点回执→账本→子会话的记录闭环：账本 written 只代表网站已确认；子会话的 graded 仍是「待写回」。
+// 这里只把「本父任务、同分、带站点验证证据」的 written 结果用状态机幂等回填为 rescored 并落盘，
+// 不做任何网络提交；落盘用当前磁盘上的子会话快照，避免覆盖评分轮询刚写入的新结果。
+function syncVerifiedWeeklyChildRecords(parentId, rawWeekly, led, at) {
+  const stampAt = (typeof at === 'string' && at && Number.isFinite(Date.parse(at))) ? at : new Date().toISOString();
+  let first;
+  try {
+    first = WeeklyResultSync.syncWeeklyChildRecordsFromLedger({
+      ledger: led,
+      children: collectWeeklyChildSessionsForWriteback(parentId, rawWeekly),
+      parentId, at: stampAt
+    });
+  } catch (err) {
+    return { ok: false, code: 'weekly-record-sync-failed', error: String((err && err.message) || err), changed: 0, changedChildren: [], saved: [], failures: [], alreadySynced: 0, skipped: 0, unverified: [] };
+  }
+  if (!first || !first.ok) {
+    return { ...(first || { code: 'weekly-record-sync-failed', error: '周测子会话记录回填失败' }), changed: 0, changedChildren: [], saved: [], failures: [], alreadySynced: 0, skipped: 0, unverified: [] };
+  }
+  const saved = [];
+  const changedChildren = [];
+  const failures = [];
+  for (const childId of (first.changedChildren || [])) {
+    try {
+      const child = readJson(sessionPath(childId), null);
+      if (!child || String(child.id) !== String(childId)) throw new Error('周测子会话不存在或已损坏');
+      if (child.archived === true) continue;
+      const second = WeeklyResultSync.syncWeeklyChildRecordsFromLedger({ ledger: led, children: [child], parentId, at: stampAt });
+      if (!second || !second.ok) {
+        failures.push({ childId, code: (second && second.code) || 'child-record-sync-failed', error: (second && second.error) || '子会话记录回填失败' });
+        continue;
+      }
+      if (second.changed > 0) {
+        child.updatedAt = stampAt;
+        backupSessionBeforeSave(child);
+        writeJson(sessionPath(child.id), sessionForDisk(child));
+        changedChildren.push(String(childId));
+        saved.push(...(second.synced || []));
+      }
+    } catch (err) {
+      failures.push({ childId: String(childId), code: 'child-record-save-failed', error: String((err && err.message) || err) });
+    }
+  }
+  return {
+    ok: failures.length === 0,
+    ...(failures.length ? { code: 'child-record-save-failed', error: `有 ${failures.length} 份子会话的结果回执没能落盘` } : {}),
+    changed: saved.length,
+    changedChildren,
+    saved,
+    failures,
+    alreadySynced: Number(first.alreadySynced) || 0,
+    skipped: Number(first.skipped) || 0,
+    unverified: first.unverified || []
+  };
+}
 // 周测账本的写回、回读对账、维护周期共用一把进程内单飞锁：同一时刻只允许一轮在跑，
 // 避免两次 IPC 同时切子会话/读写同一份 ledger，导致写回与对账互相踩现场。
 let weeklyLedgerOpBusy = false;
@@ -12350,7 +12414,9 @@ async function weeklyLedgerWritebackForCurrentSession(payload) {
     });
     let snapshot = null;
     try { snapshot = led.snapshot(); } catch (err) {}
-    return { ...out, snapshot, file };
+    const recordSync = syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);
+    try { restore(); } catch (err) {}
+    return { ...out, snapshot, file, recordSync };
   } catch (err) {
     return { ok: false, code: 'weekly-ledger-writeback-failed', error: String((err && err.message) || err) };
   }
@@ -12413,7 +12479,9 @@ async function weeklyLedgerReconcileForCurrentSession(payload) {
     });
     let snapshot = null;
     try { snapshot = led.snapshot(); } catch (err) {}
-    return { ...out, snapshot, file };
+    const recordSync = syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);
+    try { restore(); } catch (err) {}
+    return { ...out, snapshot, file, recordSync };
   } catch (err) {
     return { ok: false, code: 'weekly-ledger-reconcile-failed', error: String((err && err.message) || err) };
   }

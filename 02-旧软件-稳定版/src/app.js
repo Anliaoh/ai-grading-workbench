@@ -42,7 +42,8 @@ let currentSession = null;
 let currentView = null;
 let running = false;
 const COLLECT_ACTION_KINDS = ['collected', 'collect-feeding', 'collect-running', 'collect-ready'];
-const WEEKLY_ACTION_KINDS = ['weekly-loading', 'weekly-error', 'weekly-collecting', 'weekly-dispatch'];
+const WEEKLY_ACTION_KINDS = ['weekly-loading', 'weekly-error', 'weekly-collecting', 'weekly-dispatch',
+  'weekly-takeover', 'weekly-writing', 'weekly-writeback', 'weekly-reconcile', 'weekly-hard'];
 let collectActionBusy = false;
 // 阶段主控：所有会动站点/会话状态的后台模块统一登记，由一个 tick 按当前阶段放行。
 // 解决历史问题：多个独立 setInterval 各自判断条件，在尾卷/回评/收集交界处同时抢同一张阅卷页。
@@ -7529,6 +7530,13 @@ function weeklyParentAct() {
   if (!lanes.length) return { kind: 'weekly-loading', n: 0 };
   const waiting = lanes.filter(l => l.ready !== true);
   if (waiting.length) return { kind: 'weekly-collecting', n: lanes.length, waiting: waiting.length, nos: waiting.map(l => l.no) };
+  try {
+    const flowApi = (typeof WeeklySiteFlow === 'object' && WeeklySiteFlow) ? WeeklySiteFlow : null;
+    if (flowApi && typeof flowApi.chooseAction === 'function') {
+      const picked = flowApi.chooseAction(p, { loggedIn: !!wsLoggedIn, phase: weeklyFlowState().phase });
+      if (picked) return picked;
+    }
+  } catch (e) {}
   return { kind: 'weekly-dispatch', n: lanes.length };
 }
 async function refreshWeeklyParentPlan() {
@@ -7538,6 +7546,215 @@ async function refreshWeeklyParentPlan() {
   try { res = await window.api.weeklyPlan({ parentId: sid }); } catch (e) { res = { ok: false, error: (e && e.message) || String(e) }; }
   if (currentSession && currentSession.id === sid) { weeklyParentPlan = res; _weeklyParentPlanFor = sid; }
   return res;
+}
+
+// ===== 周测父任务：AI 分收齐后由老师接管受控阅卷网站 → 回读对账 → 逐题写回 → 落回子任务记录 =====
+// 这是旧单题「回评写分」的周测专用版本：只动受控网站里的成绩，不改站点地址/账号/父会话配置，
+// 也不走旧单题向导。周期执行在主进程同一把单飞锁内；这里只做节拍、界面进度、登录等待与提示。
+let _weeklySiteFlow = { sid: '', phase: 'idle', lastAutoKey: '', probeAt: 0, note: '', error: '', lastResult: null };
+let _weeklyLoginToken = 0;
+let _weeklySiteCycleBusy = false;
+let _weeklySiteCycleSid = '';
+function weeklyFlowState() {
+  const sid = String((currentSession && currentSession.id) || '');
+  if (_weeklySiteFlow.sid !== sid) {
+    _weeklySiteFlow = { sid, phase: (_weeklySiteCycleBusy && _weeklySiteCycleSid === sid) ? 'writing' : 'idle',
+      lastAutoKey: '', probeAt: 0, note: '', error: '', lastResult: null };
+  }
+  return _weeklySiteFlow;
+}
+function weeklySiteUsableStatus(st) {
+  return !!(st && st.ok === true && (st.ready === true || st.taskList === true));
+}
+async function weeklyRevealSiteForFlow(opts) {
+  let shown = null;
+  try { if (typeof siteEmbedShowInFlow === 'function') shown = await siteEmbedShowInFlow(opts || {}); } catch (e) {}
+  if (!shown) {
+    try { if (window.api.siteShowWindow) await window.api.siteShowWindow({ manual: true }); } catch (e) {}
+  }
+  return !!shown;
+}
+async function weeklyRunSiteWriteback(opts) {
+  const flow = weeklyFlowState();
+  const sid = flow.sid;
+  if (!window.api.weeklyLedgerCycle) { toast('当前版本缺少周测写回接口，请更新后重试', true, 6000); return { ok: false, code: 'weekly-writeback-api-missing' }; }
+  if (_weeklySiteCycleBusy) {
+    if (!(opts && opts.auto)) toast('周测成绩正在写回，请等这一轮走完（不会重复提交）', false, 4000);
+    return { ok: false, code: 'weekly-cycle-busy' };
+  }
+  const adapter = (typeof currentSiteAdapter === 'function') ? currentSiteAdapter() : null;
+  if (!adapter || adapter.id !== 'zhixue') {
+    toast('周测自动写回目前仅支持智学网阅卷网站（每题独立回评+回读确认）', true, 8000);
+    return { ok: false, code: 'weekly-site-unsupported' };
+  }
+  _weeklySiteCycleBusy = true;
+  _weeklySiteCycleSid = sid;
+  flow.phase = 'writing'; flow.error = ''; flow.note = ''; flow.lastResult = null;
+  if (!(opts && opts.auto)) toast('开始写回周测成绩：先只读对账未确认回执，再逐份写回并回读确认…', false, 5000);
+  updateStartButton();
+  // 主进程写回时会临时切到各题子会话；显式按父任务 id 只读计划，才能在本轮进行中持续显示真实进度。
+  let progressBusy = false;
+  const timer = setInterval(async () => {
+    if (progressBusy || !currentSession || String(currentSession.id) !== sid) return;
+    progressBusy = true;
+    try {
+      await refreshWeeklyParentPlan();
+      if (currentSession && String(currentSession.id) === sid) { paintWeeklyParentChrome(); updateStartButton(); }
+    } catch (e) {} finally { progressBusy = false; }
+  }, 1500);
+  let res = null;
+  try {
+    res = await window.api.weeklyLedgerCycle({ parentId: sid });
+  } catch (e) {
+    res = { ok: false, code: 'weekly-writeback-ipc-failed', error: String((e && e.message) || e) };
+  } finally {
+    clearInterval(timer);
+    _weeklySiteCycleBusy = false;
+    _weeklySiteCycleSid = '';
+  }
+  if (!res || typeof res !== 'object') res = { ok: false, code: 'weekly-writeback-no-result', error: '主进程没有返回写回结果' };
+  const out = WeeklySiteFlow.outcomeText(res);
+  flow.lastResult = res;
+  flow.note = out.text;
+  flow.error = out.ok ? '' : out.text;
+  if (currentSession && String(currentSession.id) === sid && _weeklySiteFlow === flow) {
+    await refreshWeeklyParentPlan();
+    flow.phase = 'idle';
+    if (!out.ok && out.counts.written === 0 && out.counts.reconciled === 0 && WeeklySiteFlow.looksLikeLoginProblem(res)) wsLoggedIn = false;
+    updateStartButton();
+    toast(out.text, !out.ok, out.ok ? 8000 : 15000);
+  }
+  return res;
+}
+async function weeklyStartSiteTakeover() {
+  const flow = weeklyFlowState();
+  const sid = flow.sid;
+  const adapter = (typeof currentSiteAdapter === 'function') ? currentSiteAdapter() : null;
+  if (!adapter || adapter.id !== 'zhixue') { toast('周测自动写回目前仅支持智学网阅卷网站；请在站点地址填智学网网址', true, 8000); return; }
+  if (flow.phase === 'writing' || _weeklySiteCycleBusy) { toast('周测成绩正在写回，请等这一轮走完（不会重复提交）', false, 4000); return; }
+  if (flow.phase === 'connecting') {
+    try { if (window.api.siteShowWindow) await window.api.siteShowWindow({ manual: true }); } catch (e) {}
+    toast('正在等待阅卷网站登录确认：请在弹出的受控网站窗口完成登录/验证，成功后会自动写回', false, 6000);
+    return;
+  }
+  if (!cfg.siteUrl) { toast('请先在第1步保存阅卷网站地址，再点接管', true, 6000); return; }
+  if (siteEmbedDismissed) siteEmbedDismissed = false;
+  flow.phase = 'connecting'; flow.lastAutoKey = ''; flow.note = ''; flow.error = ''; flow.probeAt = Date.now();
+  const token = ++_weeklyLoginToken;
+  const alive = () => !!(currentSession && String(currentSession.id) === sid && _weeklySiteFlow === flow && _weeklyLoginToken === token);
+  updateStartButton();
+  toast('正在接管阅卷网站：打开受控网站并检查登录状态…', false, 5000);
+  let ready = false;
+  try {
+    let st = await siteStatusLite();
+    if (!alive()) return;
+    if (weeklySiteUsableStatus(st)) {
+      ready = true;
+    } else {
+      let opened = null;
+      try { opened = await window.api.openGradingSite(cfg.siteUrl); } catch (e) { opened = { ok: false, error: String((e && e.message) || e) }; }
+      if (!alive()) return;
+      if (!opened || opened.ok === false) throw new Error((opened && (opened.error || opened.code)) || '打开阅卷网站失败');
+      let cred = null;
+      try { cred = await window.api.loadCredential(cfg.siteUrl); } catch (e) { cred = { ok: false }; }
+      if (!alive()) return;
+      const hasCred = !!(cred && cred.ok);
+      let teacherVerify = false;
+      let submitted = false, submittedAt = 0, manualShown = false;
+      if (hasCred) {
+        for (let i = 0; i < 15; i++) {
+          await new Promise(r => setTimeout(r, 1000));
+          if (!alive()) return;
+          st = await siteStatusLite();
+          if (!alive()) return;
+          if (weeklySiteUsableStatus(st)) { ready = true; break; }
+          let a = null;
+          if (!submitted) { try { a = await window.api.siteAutofillLogin(); } catch (e) { a = null; } if (!alive()) return; }
+          if (a && a.ok && a.phase === 'teacher-verify') { teacherVerify = true; break; }
+          if (a && a.ok && (a.submitted === true || a.phase === 'filled')) {
+            if (!submitted) submittedAt = Date.now();
+            submitted = true;
+          }
+          if (submitted && Date.now() - submittedAt >= 8000 && !manualShown) {
+            manualShown = true;
+            await weeklyRevealSiteForFlow({ reason: 'login', title: '请确认阅卷网站登录', subtitle: '账号密码已由软件填入；如出现滑块/验证码或登录确认，请在网站窗口完成，进入任务列表后会自动开始写回', badge: '周测自动写回 · 等待登录确认' });
+            if (!alive()) return;
+          }
+        }
+      }
+      if (!alive()) return;
+      if (!ready && !weeklySiteUsableStatus(st)) {
+        // 先把受控网站显出来（内嵌面板或已有的悬浮/受控窗口），让老师能亲手登录/过验证。
+        if (!manualShown) {
+          const badCred = !!(cred && cred.error && /无效|密码|验证码|过期|重新登录|未保存|占位/.test(String(cred.error)));
+          const opts = teacherVerify
+            ? { reason: 'verify', title: '请完成阅卷网站验证', subtitle: '账号密码已自动填好，请在新弹出的阅卷网站完成滑块/验证码，进入任务列表后会自动写回', badge: '周测自动写回 · 等待老师验证' }
+            : { reason: 'login', title: badCred ? '请重新登录阅卷网站' : '请登录阅卷网站', subtitle: badCred ? '保存的凭据未能登录：请在阅卷网站重新输入账号密码并完成验证；登录成功后会自动回写周测成绩' : '请在阅卷网站登录并进入阅卷任务列表；登录成功后会自动写回周测成绩，无需再点主按钮', badge: '周测自动写回 · 等待老师登录' };
+          await weeklyRevealSiteForFlow(opts);
+          if (!alive()) return;
+        }
+        toast(teacherVerify ? '账号密码已填好：请在阅卷网站完成滑块/验证码，进入任务列表后会自动写回' : '请在弹出的阅卷网站完成登录；进入任务列表后会自动写回周测成绩', false, 9000);
+        const deadline = Date.now() + 10 * 60 * 1000;
+        while (alive() && Date.now() < deadline) {
+          await new Promise(r => setTimeout(r, 1500));
+          if (!alive()) return;
+          st = await siteStatusLite();
+          if (!alive()) return;
+          if (weeklySiteUsableStatus(st)) { ready = true; break; }
+        }
+        if (!alive()) return;
+        if (!ready) throw new Error('等待登录/验证确认超时，请重新点击接管');
+      }
+    }
+    if (!alive() || !ready) return;
+    // 接管成功后紧接着写回；在跨 await 前就切到 writing，避免后台 1.8 秒节拍抢跑成并发周期。
+    flow.phase = 'writing'; flow.error = ''; flow.note = ''; flow.lastResult = null; flow.lastAutoKey = '';
+    wsLoggedIn = true;
+    try { if (window.api.siteHideWindow) await window.api.siteHideWindow(); } catch (e) {}
+    if (!alive()) return;
+    await refreshWeeklyParentPlan();
+    if (!alive()) return;
+    updateStartButton();
+    toast('已接管阅卷网站，正在把待写回成绩写入智学网…', false, 5000);
+    await weeklyRunSiteWriteback();
+  } catch (e) {
+    const msg = String((e && e.message) || e || '未知错误');
+    if (_weeklySiteFlow === flow) { flow.phase = 'idle'; flow.error = msg; flow.note = ''; }
+    if (currentSession && String(currentSession.id) === sid && _weeklySiteFlow === flow) {
+      updateStartButton();
+      toast('接管未完成：' + msg, true, 12000);
+    }
+  } finally {
+    if (_weeklySiteFlow === flow && flow.phase === 'connecting') {
+      flow.phase = 'idle';
+      if (currentSession && String(currentSession.id) === sid) updateStartButton();
+    }
+  }
+}
+async function weeklySiteAutoTick() {
+  const flow = weeklyFlowState();
+  if (flow.phase !== 'idle' || _weeklySiteCycleBusy || !weeklyParentNow() || document.hidden) return;
+  const sid = flow.sid;
+  if (!weeklyParentPlan || _weeklyParentPlanFor !== sid || weeklyParentPlan.ok !== true || weeklyParentPlan.enabled !== true) return;
+  const summary = WeeklySiteFlow.summarize(weeklyParentPlan);
+  if (!summary.ready || summary.pending <= 0) return;
+  if (!wsLoggedIn) {
+    if (Date.now() - (flow.probeAt || 0) < 3000) return;
+    flow.probeAt = Date.now();
+    const st = await siteStatusLite();
+    if (currentSession && String(currentSession.id) === sid && _weeklySiteFlow === flow && flow.phase === 'idle' && weeklySiteUsableStatus(st)) {
+      wsLoggedIn = true; flow.lastAutoKey = ''; updateStartButton();
+    }
+    return;
+  }
+  const signatureOf = s => [s.pending, s.ledgerPending, s.ledgerWriting, s.ledgerUnknown, s.written, s.ledgerWritten].join(':');
+  const sig = signatureOf(summary);
+  if (flow.lastAutoKey === sig) return;
+  flow.lastAutoKey = sig;
+  await weeklyRunSiteWriteback({ auto: true });
+  if (currentSession && String(currentSession.id) === sid && _weeklySiteFlow === flow && flow.phase === 'idle') {
+    flow.lastAutoKey = signatureOf(WeeklySiteFlow.summarize(weeklyParentPlan));
+  }
 }
 
 // ===== 周测父任务的状态呈现：只汇总各题子会话，不用旧单题「已批改 0/79」口径 =====
@@ -8209,6 +8426,11 @@ function mainButtonText(act) {
     case 'weekly-error': return '周测进度读取失败（点此重试）';
     case 'weekly-collecting': return `周测过卷中（已收齐 ${act.n - act.waiting}/${act.n} 题）`;
     case 'weekly-dispatch': return `分发 ${act.n} 路子代理改卷`;
+    case 'weekly-takeover': return act.connecting ? '正在接管阅卷网站（等待登录）…' : `接管阅卷网站并写回 ${act.n || 0} 份`;
+    case 'weekly-writing': return `正在写回周测成绩…（待写回 ${act.n || 0} 份）`;
+    case 'weekly-writeback': return `写回 ${act.n || 0} 份成绩到智学网`;
+    case 'weekly-reconcile': return `对账 ${act.n || 0} 份回写未确认成绩`;
+    case 'weekly-hard': return `处理 ${act.n || 0} 份难卷（去对应题目子会话）`;
     // F148：API 模式全程没有 WB 主控任务，不显示「复制指令开新会话续批」
     default: return apiModeNow()
       ? 'API 批改中（核对页确认即可，无需 WorkBuddy）'
@@ -8261,6 +8483,13 @@ function mainButtonTip(act) {
     case 'weekly-error': return '周测进度读取失败，点这里重试；不会改任何数据';
     case 'weekly-collecting': return `周测还有第${(act.nos || []).join('、')}题没到留尾点：点这里只刷新进度，不判分。周测过卷按题逐道来，先逐题过卷收齐`;
     case 'weekly-dispatch': return `所有题都已收齐：点这里为每道题生成子代理指令并复制总控口令，去 WorkBuddy 新会话粘贴发送，主控会并行派 ${act.n} 个子代理各判各题；只有 WB 回复「开始」后子代理才开始判`;
+    case 'weekly-takeover': return act.connecting
+      ? '正在接管阅卷网站：已打开受控网站，请在弹出的窗口完成登录/滑块或验证码；看到阅卷任务列表后会自动写回，不用再点主按钮'
+      : `周测还有 ${act.n} 份 AI 已判分、待写回网站。点这里用受控阅卷网站接管（优先已保存凭据；需要老师时弹出网站窗口登录/过验证）。登录到任务列表后自动开始按题写回并回读确认，不改单题配置、不改变账号`;
+    case 'weekly-writing': return '周测成绩正在按题逐份写回网站并回读确认；回执不明的卷不会自动重发，下一轮先只读对账。请看按钮上的剩余份数，等这一轮走完';
+    case 'weekly-writeback': return `AI 已判出 ${act.n} 份待写回成绩。点这里先只读对账未确认回执，再经智学网回评通道逐份写回并回读确认；写回成功后会自动更新各题子任务的已写回记录，没确认的不会算已写回`;
+    case 'weekly-reconcile': return `有 ${act.n} 份此前回写回执未确认。点这里只读回读智学网阅卷记录表：确认已到账才记账，确认没有该行才重新排队；不会重复提交未知结果`;
+    case 'weekly-hard': return `周测还有 ${act.n} 份 AI 判不了的难卷，只有老师能定分，不会发给网站。请到对应题目的子会话里逐份定分；已写回的成绩会自动同步回子任务记录`;
     // F148：API 模式不提示复制主控指令
     default: return apiModeNow()
       ? 'API 内置 AI 批改中，无需复制指令或重开 WorkBuddy；用工作台的暂停/结束按钮控制'
@@ -8454,7 +8683,7 @@ async function mainAction() {
     await refreshWeeklyParentPlan();
     updateStartButton();
     act = nextAction();
-    if (act.kind !== 'weekly-dispatch') {
+    if (act.kind === 'weekly-loading' || act.kind === 'weekly-error' || act.kind === 'weekly-collecting') {
       if (act.kind === 'weekly-collecting') {
         toast(`周测还没收齐：第${(act.nos || []).join('、')}题没到留尾点。周测过卷按题逐道来，当前不会派子代理、不判分`, true, 6000);
       } else if (act.kind === 'weekly-error') {
@@ -8494,6 +8723,28 @@ async function mainAction() {
       collectActionBusy = false;
       updateStartButton();
     }
+    return;
+  }
+  if (act.kind === 'weekly-takeover') {
+    if (act.connecting) {
+      try { if (window.api.siteShowWindow) await window.api.siteShowWindow({ manual: true }); } catch (e) {}
+      toast('正在等待阅卷网站登录确认：请在弹出的受控网站窗口完成登录/验证，进入任务列表后会自动写回', false, 6000);
+      return;
+    }
+    // 接管会打开/显示受控阅卷网站并等老师登录（可能几分钟）；不要阻塞主按钮的点击处理。
+    weeklyStartSiteTakeover().catch(() => {});
+    return;
+  }
+  if (act.kind === 'weekly-writeback' || act.kind === 'weekly-reconcile') {
+    await weeklyRunSiteWriteback();
+    return;
+  }
+  if (act.kind === 'weekly-writing') {
+    toast('周测成绩正在写回网站并回读确认；请看按钮上的剩余份数，等这一轮走完（不会重复提交）', false, 5000);
+    return;
+  }
+  if (act.kind === 'weekly-hard') {
+    toast(`周测还有 ${act.n || 0} 份 AI 判不了的难卷，只有老师能定分；请到对应题目的子会话里处理，已写回的成绩已同步回来`, false, 8000);
     return;
   }
   // 核对/难卷只是打开本地已收到的卷，绝不能顺手 wakeWorkbuddy：
@@ -8963,8 +9214,10 @@ function updateStartButton() {
     const collectAction = COLLECT_ACTION_KINDS.includes(act.kind) || WEEKLY_ACTION_KINDS.includes(act.kind);
     // F249：表单期(reconcile/second-enter)不被 running 残留禁用——一评已结束，
     // 主循环若还没退干净也不该挡住老师建表单/进二评。
-    b.disabled = formPhase || collectAction || ledgerBlocked ? false
-      : (tailPhase ? (recheckBlocking || !!syncing) : (!!running || recheckBlocking || !!syncing));
+    // 周测写回正由主进程单飞执行时按钮只显示进度、暂时禁用防连点；接管等待登录时仍可点（把网站窗口叫出来）。
+    b.disabled = act.kind === 'weekly-writing' ? true
+      : (formPhase || collectAction || ledgerBlocked ? false
+        : (tailPhase ? (recheckBlocking || !!syncing) : (!!running || recheckBlocking || !!syncing)));
     b.textContent = formPhase || collectAction || ledgerBlocked ? mainButtonText(act)
       : ((!tailPhase && running) ? '批改中…'
       : (recheckBlocking ? '正在复核…' : (syncing ? '同步中…' : mainButtonText(act))));
@@ -16227,6 +16480,14 @@ registerStageJob({
   intervalMs: 5000,
   when: () => !!weeklyParentNow() && !document.hidden,
   run: async () => { await weeklyPoolPollTick(); }
+});
+// 周测父任务：AI 分收齐且受控阅卷网站已登录时，自动把 graded 结果对账/写回/回读确认，
+// 并把网站已确认的结果同步回子任务记录。未登录只做静默只读探测，不会自动弹登录窗或乱点网站。
+registerStageJob({
+  name: 'weeklyParentSiteWriteback',
+  intervalMs: 1800,
+  when: () => !!weeklyParentNow() && !document.hidden,
+  run: async () => { await weeklySiteAutoTick(); }
 });
 setInterval(() => { stageDispatcherTick().catch(() => {}); }, 500);
 // 批改/回写在跑时，卡片与副标题跟随主进程的轻量快照（约 1 秒）；切回前台立即补一次。

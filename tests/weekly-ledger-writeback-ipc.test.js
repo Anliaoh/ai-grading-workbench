@@ -16,6 +16,7 @@ const OfflinePaths = require(path.join(SRC, 'src', 'grading', 'offline-paths.js'
 const Bridge = require(path.join(SRC, 'src', 'grading', 'weekly-site-bridge.js'));
 const SiteReviewIdentity = require(path.join(SRC, 'src', 'site-review-identity.js'));
 const WeeklySiteCycle = require(path.join(SRC, 'src', 'grading', 'weekly-site-cycle.js'));
+const WeeklyResultSync = require(path.join(SRC, 'src', 'grading', 'weekly-result-sync.js'));
 
 const RAW = { enabled: true, questions: [
   { no: '17', title: '17题', totalPapers: 4, keepTail: 1, fullScore: 20, rubric: '17标准' },
@@ -69,7 +70,9 @@ function harness() {
 
   const ctx = {
     ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
-    fs, path, console, WeeklyMode, WeeklyLedger, WeeklySiteBridge: Bridge, WeeklySiteCycle,
+    fs, path, console, WeeklyMode, WeeklyLedger, WeeklySiteBridge: Bridge, WeeklySiteCycle, WeeklyResultSync,
+    sessionForDisk: (s) => JSON.parse(JSON.stringify(s)),
+    backupSessionBeforeSave: () => {},
     SESSIONS_DIR: sessionsDir,
     CURRENT_FILE: currentFile, CONFIG_FILE: configFile,
     currentSession: () => cur,
@@ -196,6 +199,17 @@ test('成功路径：只切到本父任务的真实子会话逐题写回、带�
   assert.deepEqual(seen.map(x => x.current), ['c17', 'c17', 'c18']);
   assert.deepEqual(seen.map(x => x.selectedTaskNo), ['17', '17', '18']);
   assert.ok(seen.every(x => x.weeklyEnabled === false));
+  // 网站回执入账后同步回子会话：原 graded 待写回→rescored 已写回，并标明来自账本回执。
+  assert.equal(r.recordSync.ok, true);
+  assert.equal(r.recordSync.changed, 3);
+  assert.deepEqual(Array.from(r.recordSync.changedChildren), ['c17', 'c18']);
+  const saved17 = JSON.parse(fs.readFileSync(path.join(h.sessionsDir, 'c17.json'), 'utf8'));
+  const saved18 = JSON.parse(fs.readFileSync(path.join(h.sessionsDir, 'c18.json'), 'utf8'));
+  assert.deepEqual(saved17.records.map(x => x.offlineState), ['rescored', 'rescored']);
+  assert.deepEqual(saved17.records.map(x => x.offlineProof.kind), ['writeback', 'writeback']);
+  assert.ok(saved17.records.every(x => x.weeklyResultSync.source === 'weekly-ledger' && x.weeklyResultSync.proofKind === 'weekly-site-writeback'));
+  assert.equal(saved18.records[0].offlineState, 'rescored');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(h.sessionsDir, 'x17.json'), 'utf8')).records[0].offlineState, 'graded');
 
   // 写完后现场恢复：当前会话回到父任务、配置文件回到父任务配置
   assert.equal(h.currentId(), 'P1');

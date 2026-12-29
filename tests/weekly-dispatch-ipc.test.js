@@ -79,12 +79,16 @@ test('app.js：周测父任务「总份数」显示各题卷数之和，六格�
 });
 
 test('app.js：周测父任务主按钮优先走 weekly 动作，点分发才调 weeklyDispatch 并复制口令', () => {
-  assert.ok(app.includes("const WEEKLY_ACTION_KINDS = ['weekly-loading', 'weekly-error', 'weekly-collecting', 'weekly-dispatch'];"));
+  for (const kind of ['weekly-loading', 'weekly-error', 'weekly-collecting', 'weekly-dispatch',
+    'weekly-takeover', 'weekly-writing', 'weekly-writeback', 'weekly-reconcile', 'weekly-hard']) {
+    assert.ok(app.includes(`'${kind}'`), kind);
+  }
   const nextFn = section(app, 'function nextAction() {', '  // 网站记录已经超出本机可归属的范围');
   assert.ok(nextFn.includes('const wAct = weeklyParentAct();'));
   assert.ok(nextFn.includes('if (wAct) return wAct;'));
   const actFn = section(app, 'function weeklyParentAct() {', 'async function refreshWeeklyParentPlan() {');
   assert.ok(actFn.includes("return { kind: 'weekly-dispatch', n: lanes.length };"));
+  assert.ok(actFn.includes('flowApi.chooseAction(p, { loggedIn: !!wsLoggedIn, phase: weeklyFlowState().phase })'));
   assert.ok(actFn.includes("return { kind: 'weekly-collecting', n: lanes.length, waiting: waiting.length, nos: waiting.map(l => l.no) };"));
   const nowFn = section(app, 'function weeklyParentNow() {', 'function weeklyParentAct() {');
   assert.ok(nowFn.includes('WeeklyMode.weeklyParentOf(currentSession)'));
