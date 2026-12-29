@@ -12026,6 +12026,68 @@ ipcMain.handle('weekly-ledger-writeback', async (e, payload) => {
     return { ok: false, code: 'weekly-ledger-writeback-failed', error: String((err && err.message) || err) };
   }
 });
+// 周测 unknown 条目的只读回读对账：只读智学网阅卷记录表，绝不提交任何分数。
+ipcMain.handle('weekly-ledger-reconcile', async (e, payload) => {
+  try {
+    const s = currentSession();
+    if (!s) return { ok: false, code: 'no-session', error: '当前没有会话' };
+    const want = String((payload && payload.parentId) || '').trim();
+    if (want && want !== String(s.id || '')) return { ok: false, code: 'parent-mismatch', error: '账本对账的父任务与当前会话不一致' };
+    if (!(s.config && s.config.weekly && s.config.weekly.enabled === true) || WeeklyMode.weeklyParentOf(s)) {
+      return { ok: false, code: 'not-weekly-parent', error: '当前会话不是周测父任务' };
+    }
+    const file = offlinePaths(s).weeklyLedgerFile;
+    if (!file) return { ok: false, code: 'ledger-path-missing', error: '周测父任务缺少账本路径' };
+    const led = WeeklyLedger.createWeeklyLedger({ raw: s.config.weekly, file, parentId: s.id });
+    if (!led.ok) return led;
+    if (!led.enabled) return { ok: true, enabled: false };
+    if (!fs.existsSync(file)) return { ok: false, code: 'ledger-not-found', error: '还没有周测结果账本，没有可对账的结果' };
+    if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, code: 'site-window-closed', error: '受控窗口未打开，未回读任何分数' };
+    const adapter = gradingSiteAdapter();
+    if (!adapter || adapter.id !== 'zhixue') {
+      return { ok: false, code: 'weekly-site-unsupported', error: '当前站点不支持周测按题回读对账（仅智学网阅卷记录表），未对账' };
+    }
+    const children = collectWeeklyChildSessionsForWriteback(s.id);
+    const parentConfig = s.config || {};
+    const restore = () => {
+      writeJson(CURRENT_FILE, { id: s.id });
+      writeJson(CONFIG_FILE, normalizeConfig(parentConfig || readConfig()));
+    };
+    const out = await WeeklySiteBridge.reconcileWeeklySiteUnknown({
+      ledger: led, children,
+      openChild: async (childId) => {
+        const child = readJson(sessionPath(childId), null);
+        if (!child || String(child.id) !== String(childId)) throw new Error('周测子会话不存在或已损坏');
+        const link = WeeklyMode.weeklyParentOf(child);
+        if (!link || String(link.parentId || '') !== String(s.id || '')) throw new Error('该子会话不属于当前周测父任务');
+        writeJson(CURRENT_FILE, { id: child.id });
+        writeJson(CONFIG_FILE, normalizeConfig(child.config || readConfig()));
+      },
+      readback: async (item) => {
+        // 只读：按子会话里这份记录的绑定身份核对网站阅卷记录表的当前分数，不选行提交、不改分数。
+        const child = item && item.child;
+        const rec = child && (Array.isArray(child.records) ? child.records : []).find(r => r && String(r.no || '') === String(item.no || ''));
+        if (!rec) return { ok: false, code: 'record-not-found', error: '子会话里找不到该答卷记录，未完成回读' };
+        const bound = SiteReviewIdentity.identityOf(rec.siteIdentity);
+        if (!bound) return { ok: false, code: 'site-review-identity-unbound', error: '这份答卷没有绑定网站阅卷行身份，无法只读核对' };
+        const inv = await readZhixueReviewInventory();
+        if (!inv || !inv.ok) return { ok: false, code: (inv && inv.code) || 'review-inventory-failed', error: (inv && inv.error) || '智学网阅卷记录盘点失败' };
+        const proof = SiteReviewIdentity.verifyBoundRow(inv.rows, bound);
+        if (!proof || !proof.ok) return { ok: false, code: (proof && proof.code) || 'identity-invalid-row', error: (proof && proof.error) || '绑定身份核对失败' };
+        const score = Number(proof.row && proof.row.score);
+        if (!Number.isFinite(score)) return { ok: false, code: 'readback-score-unavailable', error: '回读到的阅卷记录没有有效分数' };
+        return { ok: true, present: true, score, row: proof.rowNo, note: 'zhixue-review-inventory' };
+      },
+      restore,
+      questionKeys: payload && Array.isArray(payload.questionKeys) ? payload.questionKeys : undefined
+    });
+    let snapshot = null;
+    try { snapshot = led.snapshot(); } catch (err) {}
+    return { ...out, snapshot, file };
+  } catch (err) {
+    return { ok: false, code: 'weekly-ledger-reconcile-failed', error: String((err && err.message) || err) };
+  }
+});
 ipcMain.handle('session-image', (e, p) => {
   const no = String((p && p.no) || '');
   const sid = String((p && p.sessionId) || (currentSession() && currentSession().id) || '');

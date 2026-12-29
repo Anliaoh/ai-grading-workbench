@@ -14,6 +14,7 @@ const WeeklyMode = require(path.join(SRC, 'src', 'grading', 'weekly-mode.js'));
 const WeeklyLedger = require(path.join(SRC, 'src', 'grading', 'weekly-ledger.js'));
 const OfflinePaths = require(path.join(SRC, 'src', 'grading', 'offline-paths.js'));
 const Bridge = require(path.join(SRC, 'src', 'grading', 'weekly-site-bridge.js'));
+const SiteReviewIdentity = require(path.join(SRC, 'src', 'site-review-identity.js'));
 
 const RAW = { enabled: true, questions: [
   { no: '17', title: '17题', totalPapers: 4, keepTail: 1, fullScore: 20, rubric: '17标准' },
@@ -35,7 +36,11 @@ function harness() {
   const configFile = path.join(dir, 'config.json');
   const handlers = {};
   const calls = [];
-  const state = { winOpen: true, adapter: { id: 'zhixue' }, rescore: async (p) => { calls.push(p); return { handled: false }; } };
+  const state = {
+    winOpen: true, adapter: { id: 'zhixue' }, rescore: async (p) => { calls.push(p); return { handled: false }; },
+    inventory: async () => ({ ok: false, code: 'review-inventory-failed', error: '测试未注入盘点' }),
+    inventoryCalls: []
+  };
   let cur = null;
 
   const parent = { id: 'P1', config: { weekly: RAW, siteUrl: 'https://www.zhixue.com/' }, records: [] };
@@ -76,13 +81,23 @@ function harness() {
     backfillWeeklyIdentity: () => {},
     gradingWin: { isDestroyed: () => !state.winOpen },
     gradingSiteAdapter: () => state.adapter,
-    zhixueReviewRescore: async (payload) => await state.rescore(payload)
+    zhixueReviewRescore: async (payload) => await state.rescore(payload),
+    SiteReviewIdentity,
+    readZhixueReviewInventory: async () => {
+      let id = null;
+      try { id = JSON.parse(fs.readFileSync(currentFile, 'utf8')).id; } catch (e) {}
+      let config = null;
+      try { config = JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch (e) {}
+      state.inventoryCalls.push({ id, config });
+      return await state.inventory();
+    }
   };
   vm.runInNewContext(slice(), ctx, { filename: 'main-weekly-ledger-slice.js' });
 
   return {
     dir, sessionsDir, currentFile, configFile, handlers, calls, state, parent, child17, child18, foreign,
     setCurrent: (s) => { cur = s; },
+    saveSession: (s) => { fs.writeFileSync(path.join(sessionsDir, String(s.id) + '.json'), JSON.stringify(s), 'utf8'); },
     currentId: () => JSON.parse(fs.readFileSync(currentFile, 'utf8')).id,
     configFileJson: () => JSON.parse(fs.readFileSync(configFile, 'utf8')),
     ledgerFile: path.join(sessionsDir, 'P1', 'weekly', 'ledger.json'),
@@ -307,4 +322,136 @@ test('questionKeys 只处理指定题：另一题的 pending 不被切会话、�
   assert.equal(led.status('17', '17-01').entry.attempt, 0);
   assert.equal(led.status('17', '17-02').entry.attempt, 0);
   assert.equal(h.currentId(), 'P1');
+});
+
+test('静态接线：main 注册 weekly-ledger-reconcile，preload 暴露 weeklyLedgerReconcile，对账块不调用任何会提交分数的通道', () => {
+  assert.match(main, /ipcMain\.handle\('weekly-ledger-reconcile', async \(e, payload\) => \{/);
+  assert.match(preload, /weeklyLedgerReconcile:\s*\(payload\)\s*=>\s*ipcRenderer\.invoke\('weekly-ledger-reconcile', payload\)/);
+  const bridgeSrc = fs.readFileSync(path.join(SRC, 'src', 'grading', 'weekly-site-bridge.js'), 'utf8');
+  const fn = bridgeSrc.slice(bridgeSrc.indexOf('async function reconcileWeeklySiteUnknown'), bridgeSrc.indexOf('// 周测逐题写回入口'));
+  assert.ok(fn.length > 0, 'weekly-site-bridge.js 应包含 reconcileWeeklySiteUnknown 实现');
+  assert.ok(!/\brescore\s*\(/.test(fn), '对账桥不得调用会提交分数的 rescore');
+  const block = main.slice(main.indexOf("ipcMain.handle('weekly-ledger-reconcile'"), main.indexOf("ipcMain.handle('session-image'"));
+  assert.ok(block.length > 0);
+  assert.ok(!block.includes('zhixueReviewRescore') && !block.includes('submitScoreToSite'), '对账 handler 不得调用提交通道');
+  assert.ok(block.includes('readZhixueReviewInventory'), '对账 handler 应只读阅卷记录表');
+  const plan = main.slice(main.indexOf("ipcMain.handle('weekly-plan'"), main.indexOf("ipcMain.handle('weekly-ledger'"));
+  assert.ok(plan.includes("ready: false, reason: 'weekly-runtime-not-wired'"));
+});
+
+test('只读对账 IPC：unknown 凭绑定身份回读同分→written；网站无此身份→保持 unknown；全程不调回评提交、切子会话后恢复父任务', async (t) => {
+  const h = harness();
+  t.after(h.cleanup);
+  h.setCurrent(h.parent);
+  assert.equal(h.handlers['weekly-ledger-sync'](null, {}).ok, true);
+  // 给两份子会话记录加上网站绑定身份并落盘（真实形态来自站点行绑定）
+  h.child17.records[0].siteIdentity = { id: 'row-17-01', userCode: 'S001' };
+  h.child18.records[0].siteIdentity = { id: 'row-18-01', userCode: 'S002' };
+  h.saveSession(h.child17);
+  h.saveSession(h.child18);
+  // 把 17-01、18-01 置为 unknown（模拟上次写回提交后未读到确认）
+  const led0 = h.readLedger();
+  for (const [key, no] of [['17', '17-01'], ['18', '18-01']]) {
+    const b = led0.beginWriteback(key, no);
+    assert.equal(b.ok, true);
+    assert.equal(led0.markUnknown(key, no, b.token, 'review-submit-unconfirmed').ok, true);
+  }
+  h.state.inventory = async () => {
+    const id = h.currentId();
+    if (id === 'c17') return { ok: true, totalCount: 1, rows: [{ id: 'row-17-01', userCode: 'S001', score: 18, rowNo: 4 }] };
+    return { ok: true, totalCount: 2, rows: [{ id: 'row-17-01', userCode: 'S001', score: 18, rowNo: 4 }, { id: 'row-XX', userCode: 'S999', score: 10, rowNo: 9 }] };
+  };
+  const r = await h.handlers['weekly-ledger-reconcile'](null, { parentId: 'P1' });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(r.written.map(x => x.no), ['17-01']);
+  assert.equal(r.written[0].score, 18);
+  assert.equal(r.retried.length, 0);
+  assert.equal(r.held.length, 1);
+  assert.equal(r.held[0].no, '18-01');
+  assert.equal(r.held[0].code, 'identity-not-found');
+  const led = h.readLedger();
+  const w = led.status('17', '17-01').entry;
+  assert.equal(w.status, 'written');
+  assert.equal(w.proof.kind, 'readback');
+  assert.equal(w.proof.present, true);
+  assert.equal(w.proof.score, 18);
+  assert.equal(w.proof.note, 'zhixue-review-inventory');
+  const u = led.status('18', '18-01').entry;
+  assert.equal(u.status, 'unknown');
+  assert.equal(u.attempt, 1);
+  assert.equal(led.status('17', '17-02').entry.status, 'pending');
+  assert.equal(led.status('17', '17-02').entry.attempt, 0);
+  // 每次回读都发生在正确的子会话上下文里，看完恢复父任务现场
+  assert.deepEqual(h.state.inventoryCalls.map(x => x.id), ['c17', 'c18']);
+  assert.equal(h.state.inventoryCalls[0].config.selectedTaskNo, '17');
+  assert.equal(h.state.inventoryCalls[1].config.selectedTaskNo, '18');
+  assert.equal(h.currentId(), 'P1');
+  assert.equal(h.configFileJson().weekly.enabled, true);
+  // 全程没有走会提交分数的回评通道
+  assert.equal(h.calls.length, 0);
+  // 再对账一次：已 written 的 17-01 不再回读，只复查仍 unknown 的 18-01
+  h.state.inventoryCalls.length = 0;
+  const again = await h.handlers['weekly-ledger-reconcile'](null, { parentId: 'P1' });
+  assert.equal(again.ok, true);
+  assert.equal(again.written.length, 0);
+  assert.equal(again.held.length, 1);
+  assert.deepEqual(h.state.inventoryCalls.map(x => x.id), ['c18']);
+  assert.equal(h.currentId(), 'P1');
+  assert.equal(h.calls.length, 0);
+  // 对账之后写回：17-01 已结账不再重发；18-01 仍 unknown 不允许重排；只有本就 pending 的 17-02 被写回
+  h.state.rescore = async (p) => { h.calls.push(p); return { handled: true, ok: true, verifiedScore: p.score, row: 12, verifiedBy: 'bound-identity-confirm-readback' }; };
+  const wb = await h.handlers['weekly-ledger-writeback'](null, { parentId: 'P1' });
+  assert.equal(wb.ok, true, JSON.stringify(wb));
+  assert.deepEqual(wb.written.map(x => x.no), ['17-02']);
+  assert.deepEqual(h.calls.map(p => p.no), ['17-02']);
+  const after = h.readLedger();
+  assert.equal(after.status('17', '17-01').entry.status, 'written');
+  assert.equal(after.status('18', '18-01').entry.status, 'unknown');
+  assert.equal(after.status('18', '18-01').entry.attempt, 1);
+  assert.equal(after.status('17', '17-02').entry.status, 'written');
+  assert.equal(h.currentId(), 'P1');
+});
+
+test('只读对账 IPC 预检：无会话/非周测父任务/父任务不符/无账本/窗口未开/站点不支持都拒绝且不读网站；无绑定身份保持 unknown', async (t) => {
+  const h = harness();
+  t.after(h.cleanup);
+  h.setCurrent(null);
+  assert.equal((await h.handlers['weekly-ledger-reconcile'](null, {})).code, 'no-session');
+  h.setCurrent(h.child17);
+  assert.equal((await h.handlers['weekly-ledger-reconcile'](null, {})).code, 'not-weekly-parent');
+  h.setCurrent(h.parent);
+  assert.equal((await h.handlers['weekly-ledger-reconcile'](null, { parentId: 'OTHER' })).code, 'parent-mismatch');
+  assert.equal((await h.handlers['weekly-ledger-reconcile'](null, {})).code, 'ledger-not-found');
+  assert.equal(fs.existsSync(h.ledgerFile), false);
+  assert.equal(h.handlers['weekly-ledger-sync'](null, {}).ok, true);
+  h.state.winOpen = false;
+  assert.equal((await h.handlers['weekly-ledger-reconcile'](null, {})).code, 'site-window-closed');
+  h.state.winOpen = true;
+  h.state.adapter = { id: 'yuejuan' };
+  assert.equal((await h.handlers['weekly-ledger-reconcile'](null, {})).code, 'weekly-site-unsupported');
+  h.state.adapter = { id: 'zhixue' };
+  assert.equal(h.state.inventoryCalls.length, 0);
+  assert.equal(h.calls.length, 0);
+  // 全 pending 没有 unknown 时不对账、不切会话
+  const h2 = harness();
+  t.after(h2.cleanup);
+  h2.setCurrent(h2.parent);
+  h2.handlers['weekly-ledger-sync'](null, {});
+  const none = await h2.handlers['weekly-ledger-reconcile'](null, {});
+  assert.equal(none.ok, true);
+  assert.equal(none.written.length + none.retried.length + none.held.length, 0);
+  assert.equal(h2.state.inventoryCalls.length, 0);
+  assert.equal(h2.currentId(), 'P1');
+  // 有 unknown 但记录的网站身份未绑定：保持 unknown，不读盘点
+  const led = h2.readLedger();
+  const b = led.beginWriteback('17', '17-01');
+  assert.equal(b.ok, true);
+  assert.equal(led.markUnknown('17', '17-01', b.token, 'unconfirmed').ok, true);
+  const r = await h2.handlers['weekly-ledger-reconcile'](null, {});
+  assert.equal(r.ok, true);
+  assert.equal(r.held.length, 1);
+  assert.equal(r.held[0].code, 'site-review-identity-unbound');
+  assert.equal(h2.state.inventoryCalls.length, 0);
+  assert.equal(h2.currentId(), 'P1');
+  assert.equal(h2.readLedger().status('17', '17-01').entry.status, 'unknown');
 });

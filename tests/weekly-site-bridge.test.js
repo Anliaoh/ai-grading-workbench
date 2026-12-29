@@ -345,3 +345,155 @@ test('超过 maxAttempts 停在 pending 并报 blocked：不再切会话、不�
   assert.equal(calls.filter(x => x === 'rescore').length, 3);
   assert.equal(seed.led.status('18', '18-01').entry.status, 'pending');
 });
+
+function markUnknown(led, key, no, reason) {
+  const b = led.beginWriteback(key, no);
+  assert.equal(b.ok, true, 'beginWriteback ' + key + '/' + no);
+  const u = led.markUnknown(key, no, b.token, reason || 'writeback-unconfirmed');
+  assert.equal(u.ok, true, 'markUnknown ' + key + '/' + no);
+  return b;
+}
+
+test('reconcileWeeklySiteUnknown：只读对账把 unknown 按回读证据转 written / 退 pending，不调用写回通道', async (t) => {
+  const children = childrenFixture();
+  const seed = seededLedger(t, children);
+  markUnknown(seed.led, '17', '17-01');
+  markUnknown(seed.led, '18', '18-01');
+  let cur = 'P1';
+  const opened = [], readbacks = [], restores = [];
+  const out = await Bridge.reconcileWeeklySiteUnknown({
+    ledger: seed.led, children,
+    openChild: async (id) => { opened.push(id); cur = id; },
+    readback: async (item) => {
+      readbacks.push({ no: item.no, current: cur, childId: item.childId, child: item.child && item.child.id, score: item.score });
+      if (item.no === '17-01') return { ok: true, present: true, score: 18, row: 3, note: 'zhixue-review-inventory' };
+      if (item.no === '18-01') return { ok: true, present: false, note: 'inventory-says-missing' };
+      throw new Error('不应回读非 unknown 结果');
+    },
+    restore: async () => { restores.push(cur); cur = 'P1'; }
+  });
+  assert.equal(out.ok, true);
+  assert.deepEqual(opened, ['c17', 'c18']);
+  assert.equal(restores.length, 2);
+  assert.equal(cur, 'P1');
+  assert.equal(readbacks.length, 2);
+  assert.deepEqual(readbacks.map(x => x.current), ['c17', 'c18']);
+  assert.deepEqual(readbacks.map(x => x.child), ['c17', 'c18']);
+  assert.deepEqual(out.written.map(x => x.no), ['17-01']);
+  assert.deepEqual(out.retried.map(x => x.no), ['18-01']);
+  assert.equal(out.held.length, 0);
+  const w = seed.led.status('17', '17-01').entry;
+  assert.equal(w.status, 'written');
+  assert.equal(w.proof.kind, 'readback');
+  assert.equal(w.proof.present, true);
+  assert.equal(w.proof.score, 18);
+  assert.equal(w.proof.note, 'zhixue-review-inventory');
+  const p = seed.led.status('18', '18-01').entry;
+  assert.equal(p.status, 'pending');
+  assert.equal(p.reason, 'readback-missing');
+  assert.equal(p.attempt, 1);
+  const untouched = seed.led.status('17', '17-02').entry;
+  assert.equal(untouched.status, 'pending');
+  assert.equal(untouched.attempt, 0);
+
+  // 再跑一遍：已没有 unknown 可对账，不再回读、不再切会话
+  readbacks.length = 0; opened.length = 0; restores.length = 0;
+  const again = await Bridge.reconcileWeeklySiteUnknown({
+    ledger: seed.led, children,
+    openChild: async (id) => { opened.push(id); cur = id; },
+    readback: async (item) => { readbacks.push(item.no); return { ok: true, present: true, score: 0 }; },
+    restore: async () => { cur = 'P1'; }
+  });
+  assert.equal(again.ok, true);
+  assert.equal(readbacks.length, 0);
+  assert.equal(opened.length, 0);
+
+  // 退 pending 的那题可重新进入写回队列；已 written 的 17-01 不再出现，17-02 也还在队列里
+  const attempted = [];
+  const wb = await Writeback.runWeeklyWriteback({
+    ledger: seed.led,
+    write: async (item) => { attempted.push(item.no); return { ok: true, confirmed: true }; }
+  });
+  assert.equal(wb.ok, true);
+  assert.deepEqual(attempted.slice().sort(), ['17-02', '18-01']);
+  assert.equal(seed.led.status('18', '18-01').entry.status, 'written');
+  assert.equal(seed.led.status('18', '18-01').entry.attempt, 2);
+  assert.equal(seed.led.status('17', '17-01').entry.attempt, 1);
+});
+
+test('reconcileWeeklySiteUnknown：分数不符/读回异常/找不到持卷子会话都保持 unknown，不猜', async (t) => {
+  const children = childrenFixture();
+  const seed = seededLedger(t, children);
+  markUnknown(seed.led, '17', '17-01');
+  markUnknown(seed.led, '17', '17-02');
+  markUnknown(seed.led, '18', '18-01');
+  let cur = 'P1';
+  const rbCalls = [];
+  const out = await Bridge.reconcileWeeklySiteUnknown({
+    ledger: seed.led,
+    children: children.slice(0, 1), // 没有 c18：18-01 找不到持卷子会话
+    openChild: async (id) => { cur = id; },
+    readback: async (item) => {
+      rbCalls.push(item.no);
+      if (item.no === '17-01') return { ok: true, present: true, score: 19, note: 'wrong-score' };
+      if (item.no === '17-02') throw new Error('inventory exploded');
+      return { ok: true, present: true, score: 7 };
+    },
+    restore: async () => { cur = 'P1'; }
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.written.length, 0);
+  assert.equal(out.retried.length, 0);
+  assert.deepEqual(rbCalls, ['17-01', '17-02']);
+  const byNo = Object.fromEntries(out.held.map(x => [x.no, x]));
+  assert.equal(byNo['17-01'].code, 'readback-score-mismatch');
+  assert.equal(byNo['17-02'].code, 'readback-failed');
+  assert.equal(byNo['18-01'].code, 'child-record-missing');
+  assert.equal(cur, 'P1');
+  assert.equal(seed.led.status('17', '17-01').entry.status, 'unknown');
+  assert.equal(seed.led.status('17', '17-02').entry.status, 'unknown');
+  assert.equal(seed.led.status('18', '18-01').entry.status, 'unknown');
+
+  // 回读返回 ok:false（如无身份绑定/盘点失败）：保留具体原因，仍 unknown
+  const out2 = await Bridge.reconcileWeeklySiteUnknown({
+    ledger: seed.led, children, questionKeys: ['17'],
+    openChild: async () => {},
+    readback: async () => ({ ok: false, code: 'site-review-identity-unbound', error: '没有绑定身份' }),
+    restore: async () => {}
+  });
+  assert.equal(out2.ok, true);
+  assert.equal(out2.held.length, 2);
+  for (const h of out2.held) { assert.equal(h.code, 'site-review-identity-unbound'); assert.equal(h.error, '没有绑定身份'); }
+  assert.equal(seed.led.status('18', '18-01').entry.status, 'unknown');
+});
+
+test('reconcileWeeklySiteUnknown：参数/站点校验与 questionKeys 限定', async (t) => {
+  const children = childrenFixture();
+  const seed = seededLedger(t, children);
+  markUnknown(seed.led, '17', '17-01');
+  markUnknown(seed.led, '18', '18-01');
+  const base = {
+    ledger: seed.led, children,
+    openChild: async () => {},
+    readback: async () => ({ ok: true, present: true, score: 0 }),
+    restore: async () => {}
+  };
+  assert.equal((await Bridge.reconcileWeeklySiteUnknown({ ...base, siteId: 'yuejuan' })).code, 'weekly-site-unsupported');
+  assert.equal((await Bridge.reconcileWeeklySiteUnknown({ ...base, ledger: null })).code, 'ledger-required');
+  assert.equal((await Bridge.reconcileWeeklySiteUnknown({ ...base, readback: null })).code, 'site-bridge-incomplete');
+  assert.equal((await Bridge.reconcileWeeklySiteUnknown({ ...base, openChild: null })).code, 'site-bridge-incomplete');
+
+  const seen = [];
+  const out = await Bridge.reconcileWeeklySiteUnknown({
+    ...base, questionKeys: ['18'],
+    readback: async (item) => { seen.push(item.no); return { ok: true, present: true, score: 7 }; }
+  });
+  assert.equal(out.ok, true);
+  assert.deepEqual(seen, ['18-01']);
+  assert.equal(seed.led.status('18', '18-01').entry.status, 'written');
+  assert.equal(seed.led.status('17', '17-01').entry.status, 'unknown');
+  assert.equal(seed.led.status('17', '17-02').entry.status, 'pending');
+  const bad = await Bridge.reconcileWeeklySiteUnknown({ ...base, questionKeys: ['99'] });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.errors[0].code, 'unknown-question');
+});

@@ -100,6 +100,7 @@ contextBridge.exposeInMainWorld('api', {
   weeklyLedger: (payload) => ipcRenderer.invoke('weekly-ledger', payload),
   weeklyLedgerSync: (payload) => ipcRenderer.invoke('weekly-ledger-sync', payload),
   weeklyLedgerWriteback: (payload) => ipcRenderer.invoke('weekly-ledger-writeback', payload),
+  weeklyLedgerReconcile: (payload) => ipcRenderer.invoke('weekly-ledger-reconcile', payload),
   sessionImage: (p) => ipcRenderer.invoke('session-image', p),
   sessionList: () => ipcRenderer.invoke('session-list'),
   sessionOpen: (id) => ipcRenderer.invoke('session-open', id),

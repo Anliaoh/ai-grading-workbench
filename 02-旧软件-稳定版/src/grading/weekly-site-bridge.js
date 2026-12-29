@@ -143,6 +143,89 @@
     return { write, pick: item => pickWeeklyChildForItem(children, item) };
   }
 
+  // 周测 unknown 条目的只读回读对账（主进程 IPC 用）：逐条把账本里 status==='unknown' 的结果
+  // 找持卷子会话 → 切到该子会话 → 调注入的只读 readback（绝不复用会提交分数的 rescore）→
+  // 交给 reconcileWeeklyUnknown：现场同分→written，确认没有→pending 才有机会重排；其余保持 unknown。
+  async function reconcileWeeklySiteUnknown(options) {
+    const o = options && typeof options === 'object' ? options : {};
+    if (o.siteId != null && cleanText(o.siteId) !== 'zhixue') {
+      return { ok: false, code: 'weekly-site-unsupported', error: '当前站点不支持周测按题回读对账（仅智学网阅卷记录表），未对账' };
+    }
+    if (!WeeklyWriteback || typeof WeeklyWriteback.reconcileWeeklyUnknown !== 'function') {
+      return { ok: false, code: 'writeback-driver-missing', error: '缺少周测回读对账驱动器' };
+    }
+    const ledger = o.ledger;
+    if (!ledger || ledger.ok === false || typeof ledger.snapshot !== 'function' || typeof ledger.pending !== 'function' || typeof ledger.reconcile !== 'function') {
+      return { ok: false, code: 'ledger-required', error: '周测对账需要有效的账本' };
+    }
+    if (typeof o.openChild !== 'function' || typeof o.readback !== 'function') {
+      return { ok: false, code: 'site-bridge-incomplete', error: '周测站点对账需要注入 openChild 与 readback' };
+    }
+    const children = Array.isArray(o.children) ? o.children : [];
+    let snap;
+    try { snap = ledger.snapshot(); } catch (err) { return { ok: false, code: 'ledger-snapshot-invalid', error: String((err && err.message) || err) }; }
+    if (!snap || !Array.isArray(snap.lanes)) return { ok: false, code: 'ledger-snapshot-invalid', error: '周测账本快照无效，未对账' };
+    const allKeys = snap.lanes.map(l => String(l.key));
+    const keys = Array.isArray(o.questionKeys) ? o.questionKeys.map(String) : allKeys;
+    const out = { ok: true, written: [], retried: [], held: [], errors: [] };
+    for (const key of keys) {
+      if (!allKeys.includes(key)) { out.errors.push({ questionKey: key, code: 'unknown-question' }); continue; }
+      const pend = ledger.pending(key);
+      if (!pend || !pend.ok) { out.errors.push({ questionKey: key, code: (pend && pend.code) || 'pending-failed' }); continue; }
+      const unknowns = pend.list.filter(x => x.status === 'unknown');
+      for (const u of unknowns) {
+        const no = String(u.no);
+        const item = { questionKey: key, no, score: u.score };
+        const target = pickWeeklyChildForItem(children, item);
+        if (!target.ok) {
+          out.held.push({ questionKey: key, no, score: u.score, attempt: u.attempt, code: target.code, error: target.error });
+          continue;
+        }
+        const child = children.find(c => c && String(c.id) === target.childId) || null;
+        let failure = null;
+        let res;
+        try {
+          await o.openChild(target.childId, { childId: target.childId, questionKey: key, no, score: item.score, attempt: u.attempt, mode: 'readback' });
+          res = await WeeklyWriteback.reconcileWeeklyUnknown({
+            ledger, questionKey: key, no,
+            readback: async (asked) => {
+              let rb;
+              try { rb = await o.readback({ childId: target.childId, child, questionKey: key, no, score: asked.score, attempt: asked.attempt }); }
+              catch (err) { failure = { code: 'readback-failed', error: String((err && err.message) || err) }; throw err; }
+              if (!rb || rb.ok === false) {
+                failure = { code: cleanText(rb && rb.code) || 'readback-unavailable', error: cleanText(rb && rb.error) || '网站回读不可用' };
+                return { present: undefined };
+              }
+              return rb;
+            }
+          });
+        } catch (err) {
+          res = { ok: false, code: (failure && failure.code) || 'reconcile-failed', error: String((err && err.message) || err) };
+        } finally {
+          try { if (typeof o.restore === 'function') await o.restore(); } catch (e) {}
+        }
+        if (res && res.ok === true && res.status === 'written') {
+          out.written.push({ questionKey: key, no, score: u.score, attempt: u.attempt, proof: res.proof || null });
+          continue;
+        }
+        if (res && res.ok === true && res.status === 'pending') {
+          out.retried.push({ questionKey: key, no, score: u.score, attempt: u.attempt, code: 'readback-missing' });
+          continue;
+        }
+        const code = (res && res.code) || 'reconcile-failed';
+        const mapped = code === 'readback-inconclusive' && failure && failure.code;
+        out.held.push({
+          questionKey: key, no, score: u.score, attempt: u.attempt,
+          code: mapped ? failure.code : code,
+          error: cleanText(mapped ? failure.error : ((res && res.error) || (failure && failure.error))) || '回读对账未完成，保持 unknown'
+        });
+      }
+    }
+    out.ok = out.errors.length === 0;
+    if (!out.ok) out.code = 'reconcile-driver-errors';
+    return out;
+  }
+
   // 周测逐题写回入口（主进程 IPC 用）：把站点桥交给 weekly-writeback 驱动器执行。
   async function runWeeklySiteWriteback(options) {
     const o = options && typeof options === 'object' ? options : {};
@@ -161,5 +244,5 @@
     });
   }
 
-  return { pickWeeklyChildForItem, interpretWeeklyRescore, createWeeklySiteWriter, runWeeklySiteWriteback, notSentCode };
+  return { pickWeeklyChildForItem, interpretWeeklyRescore, createWeeklySiteWriter, runWeeklySiteWriteback, reconcileWeeklySiteUnknown, notSentCode };
 });
