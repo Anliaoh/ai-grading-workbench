@@ -11927,6 +11927,7 @@ ipcMain.handle('weekly-plan', (e, payload) => {
       totalPapers: x.total, keepTail: x.keepTail, target: x.target, collected: x.collected,
       read: x.read, ready: x.ready, scored: x.scored, pending: x.pending, written: x.written, tailReserved: x.tailReserved,
       children: Array.isArray(x.children) ? x.children : [],
+      ...(Array.isArray(x.staleChildren) && x.staleChildren.length ? { staleChildren: x.staleChildren } : {}),
       ...(x.materialsVersion ? { materialsVersion: x.materialsVersion } : {}),
       ...(x.standardVersion ? { standardVersion: x.standardVersion } : {})
     }))
@@ -11975,8 +11976,11 @@ ipcMain.handle('weekly-ledger-sync', (e, payload) => {
   }
 });
 // 逐题写回前列出属于该父任务的周测子会话（只读会话文件，不落盘）。
-function collectWeeklyChildSessionsForWriteback(parentId) {
+// 改版门槛：只返回材料/标准版本与父任务当前配置一致的子会话；旧版本子会话不参与写回、回读对账与评分池轮询。
+function collectWeeklyChildSessionsForWriteback(parentId, rawWeekly) {
   const out = [];
+  const cfg = WeeklyMode.normalizeWeeklyConfig(rawWeekly);
+  const questionByKey = new Map(cfg.ok && cfg.enabled ? cfg.questions.map(q => [q.key, q]) : []);
   try {
     if (fs.existsSync(SESSIONS_DIR)) {
       for (const fn of fs.readdirSync(SESSIONS_DIR)) {
@@ -11985,6 +11989,8 @@ function collectWeeklyChildSessionsForWriteback(parentId) {
         if (!child || !child.id) continue;
         const link = WeeklyMode.weeklyParentOf(child);
         if (!link || String(link.parentId || '') !== String(parentId || '')) continue;
+        const q = questionByKey.get(WeeklyMode.questionKey(link.questionKey || link.questionNo || ''));
+        if (q && WeeklyMode.weeklyVersionConflict(q, link)) continue;
         out.push(child);
       }
     }
@@ -12022,7 +12028,7 @@ async function weeklyLedgerWritebackForCurrentSession(payload) {
     if (!adapter || adapter.id !== 'zhixue') {
       return { ok: false, code: 'weekly-site-unsupported', error: '当前站点不支持周测按题写回（仅智学网回评通道），未写回' };
     }
-    const children = collectWeeklyChildSessionsForWriteback(s.id);
+    const children = collectWeeklyChildSessionsForWriteback(s.id, s.config.weekly);
     const parentConfig = s.config || {};
     const restore = () => {
       writeJson(CURRENT_FILE, { id: s.id });
@@ -12072,7 +12078,7 @@ async function weeklyLedgerReconcileForCurrentSession(payload) {
     if (!adapter || adapter.id !== 'zhixue') {
       return { ok: false, code: 'weekly-site-unsupported', error: '当前站点不支持周测按题回读对账（仅智学网阅卷记录表），未对账' };
     }
-    const children = collectWeeklyChildSessionsForWriteback(s.id);
+    const children = collectWeeklyChildSessionsForWriteback(s.id, s.config.weekly);
     const parentConfig = s.config || {};
     const restore = () => {
       writeJson(CURRENT_FILE, { id: s.id });
@@ -12156,7 +12162,7 @@ async function weeklyLedgerPoolPollForCurrentSession(payload) {
     const wantKeys = payload && Array.isArray(payload.questionKeys)
       ? new Set(payload.questionKeys.map(k => WeeklyMode.questionKey(String(k || ''))))
       : null;
-    let children = collectWeeklyChildSessionsForWriteback(s.id)
+    let children = collectWeeklyChildSessionsForWriteback(s.id, s.config.weekly)
       .filter(child => child && child.id && child.archived !== true);
     if (wantKeys && wantKeys.size) {
       children = children.filter(child => wantKeys.has(WeeklyMode.questionKey((WeeklyMode.weeklyParentOf(child) || {}).questionKey || '')));

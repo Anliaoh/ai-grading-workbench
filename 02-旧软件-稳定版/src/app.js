@@ -13803,7 +13803,8 @@ async function workspaceStartWeekly(weekly) {
         cfg = (ro.session && ro.session.config) || cfg; running = false;
         switchView('dashboard'); renderSession();
         toast(`周测：继续第${q.no}题已收过的子会话（不重新创建）`, false, 6000);
-        return { ok: true, childId };
+        const openedLink = WeeklyMode.weeklyParentOf(ro.session);
+        return { ok: true, childId, link: openedLink || undefined };
       },
       createChild: async (childCfg, q) => {
         const r = await window.api.sessionNew({ config: childCfg, rubric: childCfg.rubric || '' });

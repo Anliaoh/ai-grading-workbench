@@ -123,7 +123,7 @@ test('静态接线：main 注册 weekly-pool-poll 并走单飞锁，preload 暴�
   assert.match(block, /ipcMain\.handle\('weekly-pool-poll', \(e, payload\) => weeklyLedgerExclusive\(\(\) => weeklyLedgerPoolPollForCurrentSession\(payload\)\)\);/);
   const pool = block.slice(block.indexOf('async function weeklyLedgerPoolPollForCurrentSession'), block.indexOf("ipcMain.handle('weekly-pool-poll'"));
   assert.match(pool, /out = await withOfflinePaths\(child, \(\) => runOfflinePoll\(\)\);/);
-  assert.match(pool, /collectWeeklyChildSessionsForWriteback\(s\.id\)/);
+  assert.match(pool, /collectWeeklyChildSessionsForWriteback\(s\.id, s\.config\.weekly\)/);
   assert.ok(!/zhixueReviewRescore|readZhixueReviewInventory|runOfflineDispatch|sessionOpen|zhixueReview/.test(pool), '评分池轮询只应用各自结果文件，不直接调用回评/盘点/派活');
   assert.match(preload, /weeklyPoolPoll: \(payload\) => ipcRenderer\.invoke\('weekly-pool-poll', payload\)/);
   assert.match(main, /ready: false, reason: 'weekly-runtime-not-wired'/);

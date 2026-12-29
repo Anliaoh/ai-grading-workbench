@@ -328,7 +328,7 @@
     if (!owner) return { ok: false, code: 'parent-required', error: '同步周测结果需要父任务标识' };
     const byKey = new Map(cfg.questions.map(q => [WeeklyMode.questionKey(q.key), q]));
     const sessions = Array.isArray(o.sessions) ? o.sessions : [];
-    const out = { ok: true, registered: 0, applied: 0, duplicates: 0, writtenSkipped: 0, ignored: 0, conflicts: [], rejected: [] };
+    const out = { ok: true, registered: 0, applied: 0, duplicates: 0, writtenSkipped: 0, ignored: 0, staleSkipped: 0, conflicts: [], rejected: [], staleChildren: [] };
     for (const s of sessions) {
       if (!s || s.archived === true) continue;
       const link = WeeklyMode.weeklyParentOf(s);
@@ -336,6 +336,13 @@
       const key = WeeklyMode.questionKey(link.questionKey || link.questionNo || '');
       const q = byKey.get(key);
       if (!q) continue;
+      // 改版门槛：材料/标准版本与父任务当前配置不一致的旧子会话，不把它里面任何成绩入账。
+      const versionConflicts = WeeklyMode.weeklyVersionConflict(q, link);
+      if (versionConflicts) {
+        out.staleSkipped++;
+        out.staleChildren.push({ childId: String(s.id || ''), questionKey: key, conflicts: versionConflicts });
+        continue;
+      }
       const records = Array.isArray(s.records) ? s.records : [];
       for (const r of records) {
         if (!r || r.no == null || String(r.no) === '') continue;

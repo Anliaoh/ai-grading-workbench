@@ -122,6 +122,23 @@
     return link;
   }
 
+  // 改版门槛：子会话出生时记下的材料/标准版本必须与父任务当前配置完全一致。
+  // 任一侧有版本而另一侧没有（旧子会话未登记版本/父任务清掉版本）也视为不一致；
+  // 两侧都未登记版本时保持旧行为，老数据不受影响。返回 null 表示可复用，否则返回差异列表。
+  function weeklyVersionConflict(question, link) {
+    const q = question && typeof question === 'object' ? question : {};
+    const l = link && typeof link === 'object' ? link : {};
+    const pairs = [
+      ['materialsVersion', cleanText(q.materialsVersion), cleanText(l.materialsVersion)],
+      ['standardVersion', cleanText(q.standardVersion), cleanText(l.standardVersion)]
+    ];
+    const conflicts = [];
+    for (const [field, configured, recorded] of pairs) {
+      if (configured !== recorded) conflicts.push({ field, configured, recorded });
+    }
+    return conflicts.length ? conflicts : null;
+  }
+
   // 过卷接到一份新原卷时先落在所属题；没有可识别题目标题的卷不能塞进任意一路。
   function admitPaper(question, record) {
     if (!question || !record) return { ok: false, code: 'missing' };
@@ -212,13 +229,22 @@
     if (!owner) return { ok: false, error: '周测缺少父任务标识' };
     const allSessions = Array.isArray(sessions) ? sessions : [];
     const records = [];
+    const questionByKey = new Map(cfg.questions.map(q => [q.key, q]));
     const children = new Map(cfg.questions.map(q => [q.key, []]));
+    const staleByKey = new Map(cfg.questions.map(q => [q.key, []]));
     for (const s of allSessions) {
       if (!s || s.archived === true || !Array.isArray(s.records)) continue;
       const link = weeklyParentOf(s);
       if (!link || cleanText(link.parentId) !== owner) continue;
       const key = questionKey(link.questionKey || link.questionNo || '');
       if (!children.has(key)) continue;
+      // 改版门槛：材料/标准版本与当前题目不一致的旧子会话不计数、不进 children 列表，
+      // 恢复时就不会把它当成可续跑的子会话；只作为 staleChildren 提示人工查看。
+      const versionConflicts = weeklyVersionConflict(questionByKey.get(key), link);
+      if (versionConflicts) {
+        staleByKey.get(key).push({ childId: String(s.id || ''), conflicts: versionConflicts });
+        continue;
+      }
       children.get(key).push(String(s.id || ''));
       for (const r of s.records) {
         if (!r) continue;
@@ -230,7 +256,13 @@
     }
     const summary = summarizeWeekly(raw, records);
     if (!summary.ok) return summary;
-    const lanes = summary.lanes.map(x => ({ ...x, children: (children.get(questionKey(x.key)) || []).slice() }));
+    const lanes = summary.lanes.map(x => {
+      const lk = questionKey(x.key);
+      const laneOut = { ...x, children: (children.get(lk) || []).slice() };
+      const stale = staleByKey.get(lk) || [];
+      if (stale.length) laneOut.staleChildren = stale.slice();
+      return laneOut;
+    });
     return { ...summary, lanes, children: Object.fromEntries(children) };
   }
 
@@ -269,16 +301,26 @@
       const key = questionKey(link.questionKey || link.questionNo || '');
       const own = buckets.get(key);
       if (!own) continue;
-      own.children.push({ id: String(s.id || ''), records: Array.isArray(s.records) ? s.records : [] });
+      own.children.push({ id: String(s.id || ''), records: Array.isArray(s.records) ? s.records : [], link });
     }
     const lanes = [...buckets.values()].map(({ lane, question, children }) => {
-      const records = children.flatMap(c => weeklyLaneRecords(question, c.records));
+      // 改版门槛：版本快照对不上的旧子会话不再列为可复用子会话，也不参与已收进度。
+      const stale = [];
+      const usable = [];
+      for (const c of children) {
+        const conflicts = weeklyVersionConflict(question, c.link);
+        if (conflicts) stale.push({ childId: c.id, conflicts });
+        else usable.push(c);
+      }
+      const records = usable.flatMap(c => weeklyLaneRecords(question, c.records));
       const state = collectionState(question, records);
-      return {
+      const laneOut = {
         lane, key: question.key, no: question.no,
-        childIds: children.map(c => c.id).filter(Boolean),
+        childIds: usable.map(c => c.id).filter(Boolean),
         ...state
       };
+      if (stale.length) laneOut.staleChildren = stale;
+      return laneOut;
     });
     return { ok: true, enabled: true, lanes };
   }
@@ -316,6 +358,17 @@
           try { opened = await o.openChild(childId, q); } catch (e) { opened = { ok: false, error: String(e && e.message || e) }; }
           if (!opened || opened.ok === false) {
             return { ok: false, reason: 'open-child-failed', error: (opened && opened.error) || `打开第${q.no}题已有子会话失败`, lanes };
+          }
+          // 改版门槛（运行时兜底）：调用方即使把一个版本不符的旧子会话传进来，也绝不续跑它。
+          if (opened.link && typeof opened.link === 'object') {
+            const versionConflicts = weeklyVersionConflict(q, opened.link);
+            if (versionConflicts) {
+              const state = collectionState(q, []);
+              const lane = { lane: lanes.length + 1, key: q.key, no: q.no, childId, childIds: [childId], collected: state.collected, target: state.target, total: state.total, keepTail: state.keepTail, read: state.read, ready: false, runOk: false, resumed: true, error: `第${q.no}题的材料/标准版本已变更，旧子会话不再复用，请新建本题子会话`, versionConflicts };
+              lanes.push(lane);
+              if (typeof o.onLane === 'function') { try { await o.onLane(lane); } catch (e) {} }
+              return { ok: false, reason: 'question-version-changed', error: lane.error, lanes };
+            }
           }
         }
         // 已收满的题直接跳过，绝不重新过卷/重新创建。
@@ -398,5 +451,5 @@
     };
   }
 
-  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, weeklyParentOf, admitPaper, childConfigForQuestion, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, aggregateWeeklyProgress, existingWeeklyChildren, collectQuestionsInOrder, createWeeklyRouter };
+  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, weeklyParentOf, weeklyVersionConflict, admitPaper, childConfigForQuestion, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, aggregateWeeklyProgress, existingWeeklyChildren, collectQuestionsInOrder, createWeeklyRouter };
 });
