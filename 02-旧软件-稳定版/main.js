@@ -10555,10 +10555,32 @@ function repairOfflineFlags(s) {
   return changed;
 }
 
+// 周测身份持久化：子会话里的每一份卷都记住自己属于哪道题、来自哪个父任务。
+// 不能只在聚合时临时贴 paperKey——重启、导入、结果消费、写回对账都要靠卷自己的题目归属。
+function weeklyIdentityOf(s) {
+  const wp = s && s.weeklyParent && typeof s.weeklyParent === 'object' ? s.weeklyParent : null;
+  if (!wp || !wp.parentId || !wp.questionKey) return null;
+  return { parentId: String(wp.parentId), questionKey: String(wp.questionKey), questionNo: String(wp.questionNo || wp.questionKey) };
+}
+function stampWeeklyRecordIdentity(rec, identity) {
+  if (!rec || !identity) return false;
+  const key = identity.questionKey, pid = identity.parentId, qno = identity.questionNo;
+  if (rec.paperKey === key && rec.weeklyParentId === pid && rec.weeklyQuestionNo === qno) return false;
+  rec.paperKey = key; rec.weeklyParentId = pid; rec.weeklyQuestionNo = qno;
+  return true;
+}
+function backfillWeeklyIdentity(s) {
+  const identity = weeklyIdentityOf(s);
+  if (!identity) return 0;
+  let n = 0;
+  for (const r of (Array.isArray(s.records) ? s.records : [])) if (stampWeeklyRecordIdentity(r, identity)) n++;
+  return n;
+}
 function currentSession() {
   const cur = readJson(CURRENT_FILE, null);
   if (!cur || !cur.id) return null;
   const s = hydrateSessionImages(readJson(sessionPath(cur.id), null));
+  if (s) backfillWeeklyIdentity(s);
   if (s && !s.archived && !s.imported && !(Array.isArray(s.records) && s.records.length)) {
     // 旧版新建会话时没认出同场智学历史；启动/恢复时再补一次，不要求老师重新建任务。
     try {
@@ -11818,7 +11840,7 @@ ipcMain.handle('weekly-plan', (e, payload) => {
   try {
     if (fs.existsSync(SESSIONS_DIR)) {
       for (const fn of fs.readdirSync(SESSIONS_DIR)) {
-        if (fn.endsWith('.json')) { const child = readJson(path.join(SESSIONS_DIR, fn), null); if (child) sessions.push(child); }
+        if (fn.endsWith('.json')) { const child = readJson(path.join(SESSIONS_DIR, fn), null); if (child) { backfillWeeklyIdentity(child); sessions.push(child); } }
       }
     }
   } catch (e) {}
@@ -11922,6 +11944,7 @@ ipcMain.handle('session-open', (e, id) => {
   if (!fs.existsSync(file)) return { ok: false, error: '这条历史记录不存在' };
   const s = readJson(file, null);
   if (!s || !s.id) return { ok: false, error: '历史记录已损坏' };
+  if (!s.archived && !s.imported && backfillWeeklyIdentity(s) > 0) saveSession(s);
   if (!s.archived && !s.imported && !(Array.isArray(s.records) && s.records.length)) {
     try {
       const merged = mergeAbandonedSameQuestionSessions(s);
@@ -12136,8 +12159,11 @@ ipcMain.handle('session-record', (e, p) => {
   }
   const aiScore = (p.aiScore == null && p.score == null) ? null : Number(p.aiScore == null ? p.score : p.aiScore);
   const finalScore = (zeroSubmit || offlineWait) ? 0 : (hard ? null : Number(p.score));
+  const weeklyIdentity = weeklyIdentityOf(s);
   const rec = {
     no: String(p.no || `第${s.records.length + 1}份`),
+    // 周测子会话：卷的题目归属随卷持久化（单题会话不写这些字段，保持旧记录形状逐字段兼容）。
+    ...(weeklyIdentity ? { paperKey: weeklyIdentity.questionKey, weeklyParentId: weeklyIdentity.parentId, weeklyQuestionNo: weeklyIdentity.questionNo } : {}),
     aiScore: Number.isFinite(aiScore) ? aiScore : null,
     score: Number.isFinite(finalScore) ? finalScore : null,
     confidence: Number.isFinite(Number(p.confidence)) ? Number(p.confidence) : null,

@@ -13758,6 +13758,15 @@ async function workspaceStartWeekly(weekly) {
   if (!wsInfoConfirmed) { toast('请先确认信息', true); return; }
   if (cfg.aiMode !== 'wbproxy') { toast('周测当前使用 WorkBuddy 代理模式，请先切换评分方式', true); return; }
   if (!window.api.sessionNew || !window.api.sessionOpen) { toast('当前安装版不支持周测执行器，请更新安装版', true); return; }
+  // 硬闸：周测运行时尚未验收前，后端 weekly-plan 固定 ready:false；渲染器必须拿到明确的 ready:true
+  // 才允许写配置、建父/子会话、落卷。预检失败只能给明确诊断，不能带着半成品继续跑。
+  let weeklyGate = null;
+  try { weeklyGate = await window.api.weeklyPlan({ weekly: weekly.norm }); } catch (e) { weeklyGate = { ok: false, error: (e && e.message) || String(e) }; }
+  if (!weeklyGate || weeklyGate.ok !== true || weeklyGate.ready !== true) {
+    const why = weeklyGate && (weeklyGate.error || weeklyGate.reason);
+    toast('周测运行时尚未就绪，本次没有创建任何任务' + (why ? '（' + why + '）' : ''), true, 12000);
+    return;
+  }
   cfg = collectConfig();
   cfg.weekly = weekly.norm;
   cfg.totalPapers = weekly.norm.questions.reduce((n, q) => n + Number(q.totalPapers), 0);
