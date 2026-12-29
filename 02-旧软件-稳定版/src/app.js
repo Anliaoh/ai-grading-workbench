@@ -13782,8 +13782,29 @@ async function workspaceStartWeekly(weekly) {
     const parent = await window.api.sessionNew({ config: cfg, rubric: cfg.rubric || '' });
     if (!parent || !parent.ok) { toast((parent && parent.error) || '创建周测父任务失败', true); return; }
     parentId = parent.session.id;
+    // 重启恢复：父会话刚建好/打开时它就是当前会话；先读它下面已经登记的子会话，交给执行器
+    // 跳过已收满的题、续跑未收满的题。同一题出现多个未归档子会话时执行器会报 duplicate-children 并停止。
+    const existingByKey = {};
+    try {
+      const gp = await window.api.weeklyPlan({ weekly: cfg.weekly });
+      if (gp && gp.ok && gp.enabled && Array.isArray(gp.lanes)) {
+        for (const lane of gp.lanes) {
+          if (lane && lane.key != null) existingByKey[lane.key] = Array.isArray(lane.children) ? lane.children.slice() : [];
+        }
+      }
+    } catch (e) {}
     const out = await WeeklyMode.collectQuestionsInOrder({
       raw: cfg.weekly, parentId, parentConfig: cfg,
+      existingChildren: existingByKey,
+      openChild: async (childId, q) => {
+        const ro = await window.api.sessionOpen(childId);
+        if (!ro || !ro.ok) return { ok: false, error: (ro && ro.error) || `打开第${q.no}题已有子会话失败` };
+        currentSession = ro.session; currentView = ro.view;
+        cfg = (ro.session && ro.session.config) || cfg; running = false;
+        switchView('dashboard'); renderSession();
+        toast(`周测：继续第${q.no}题已收过的子会话（不重新创建）`, false, 6000);
+        return { ok: true, childId };
+      },
       createChild: async (childCfg, q) => {
         const r = await window.api.sessionNew({ config: childCfg, rubric: childCfg.rubric || '' });
         if (!r || !r.ok) return { ok: false, error: (r && r.error) || `创建第${q.no}题子会话失败` };
@@ -13798,7 +13819,7 @@ async function workspaceStartWeekly(weekly) {
     });
     try {
       const ro = await window.api.sessionOpen(parentId);
-      if (ro && ro.ok) { currentSession = ro.session; currentView = ro.view; cfg = ro.config || cfg; }
+      if (ro && ro.ok) { currentSession = ro.session; currentView = ro.view; cfg = (ro.session && ro.session.config) || ro.config || cfg; }
       await refreshSession();
     } catch (e) {}
     if (out && out.ok) toast('周测逐题过卷已全部完成；下一步接入逐题评分与写回', false, 10000);

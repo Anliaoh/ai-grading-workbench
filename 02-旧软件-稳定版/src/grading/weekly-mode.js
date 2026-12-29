@@ -212,8 +212,55 @@
     return { ...summary, lanes, children: Object.fromEntries(children) };
   }
 
+  // 只把归属本题（或尚未写归属、由本子会话登记的题号兜底）的记录算进本题；
+  // 带着别题 paperKey 的记录一律不计，和 aggregateWeeklyProgress 的过滤口径保持一致。
+  function weeklyLaneRecords(question, records) {
+    const key = questionKey(question.key);
+    const list = [];
+    for (const r of (Array.isArray(records) ? records : [])) {
+      if (!r) continue;
+      const tagged = questionKey(r.paperKey || '');
+      if (tagged && tagged !== key) continue;
+      list.push({ ...r, paperKey: question.key });
+    }
+    return list;
+  }
+
   // 逐题启动独立子会话。依赖由渲染层注入；只有上一题确实收满自己的 target 才开下一题，
-  // 断线/暂停中途返回时保留已完成的子会话，不重开覆盖，也不把未完成说成成功。
+  // 断线/暂停/重启后再次进入时，先认已经登记到本父任务的子会话：
+  //   - 已收满的题直接跳过（不重新创建、不重新过卷）；
+  //   - 未收满的题打开原子会话继续过卷（不创建第二个子会话）；
+  //   - 同一题存在多个未归档子会话时绝不猜，直接报 duplicate-children 交人工处理。
+  // 这样跨重启不会重复建子会话，也不会把同一批卷在两个子会话里各记一遍。
+  function existingWeeklyChildren(raw, parentId, sessions) {
+    const cfg = normalizeWeeklyConfig(raw);
+    if (!cfg.ok) return cfg;
+    if (!cfg.enabled) return cfg;
+    const owner = cleanText(parentId);
+    if (!owner) return { ok: false, error: '周测缺少父任务标识' };
+    const allSessions = Array.isArray(sessions) ? sessions : [];
+    const buckets = new Map(cfg.questions.map((q, i) => [q.key, { lane: i + 1, question: q, children: [] }]));
+    for (const s of allSessions) {
+      if (!s || s.archived === true) continue;
+      const link = s.config && s.config.weeklyParent;
+      if (!link || cleanText(link.parentId) !== owner) continue;
+      const key = questionKey(link.questionKey || link.questionNo || '');
+      const own = buckets.get(key);
+      if (!own) continue;
+      own.children.push({ id: String(s.id || ''), records: Array.isArray(s.records) ? s.records : [] });
+    }
+    const lanes = [...buckets.values()].map(({ lane, question, children }) => {
+      const records = children.flatMap(c => weeklyLaneRecords(question, c.records));
+      const state = collectionState(question, records);
+      return {
+        lane, key: question.key, no: question.no,
+        childIds: children.map(c => c.id).filter(Boolean),
+        ...state
+      };
+    });
+    return { ok: true, enabled: true, lanes };
+  }
+
   async function collectQuestionsInOrder(opts) {
     const o = opts && typeof opts === 'object' ? opts : {};
     const cfg = normalizeWeeklyConfig(o.raw);
@@ -222,20 +269,60 @@
     if (typeof o.createChild !== 'function' || typeof o.runChild !== 'function' || typeof o.readChild !== 'function') {
       return { ok: false, error: '周测收集执行器缺少运行时接口' };
     }
+    const existing = o.existingChildren && typeof o.existingChildren === 'object' ? o.existingChildren : {};
     const lanes = [];
     for (const q of cfg.questions) {
       const built = childConfigForQuestion(o.parentConfig || {}, q, o.parentId);
       if (!built.ok) return { ok: false, error: built.error, lanes };
-      let created;
-      try { created = await o.createChild(built.config, q); } catch (e) { created = { ok: false, error: String(e && e.message || e) }; }
-      if (!created || !created.ok) return { ok: false, reason: 'create-child-failed', error: (created && created.error) || '创建周测子会话失败', lanes };
-      const childId = created.childId || (created.session && created.session.id) || '';
+      const prior = Array.isArray(existing[q.key]) ? existing[q.key].map(x => cleanText(x)).filter(Boolean) : [];
+      if (prior.length > 1) {
+        const state = collectionState(q, []);
+        const lane = { lane: lanes.length + 1, key: q.key, no: q.no, childId: '', childIds: prior, collected: state.collected, target: state.target, total: state.total, keepTail: state.keepTail, read: state.read, ready: false, runOk: false, error: `第${q.no}题有 ${prior.length} 个未归档子会话，无法判断以哪个为准` };
+        lanes.push(lane);
+        if (typeof o.onLane === 'function') { try { await o.onLane(lane); } catch (e) {} }
+        return { ok: false, reason: 'duplicate-children', error: lane.error, lanes };
+      }
+      let childId = '';
+      let created = null;
+      let resumed = false;
+      let priorLane = null;
+      if (prior.length === 1) {
+        childId = prior[0];
+        resumed = true;
+        if (typeof o.openChild === 'function') {
+          let opened;
+          try { opened = await o.openChild(childId, q); } catch (e) { opened = { ok: false, error: String(e && e.message || e) }; }
+          if (!opened || opened.ok === false) {
+            return { ok: false, reason: 'open-child-failed', error: (opened && opened.error) || `打开第${q.no}题已有子会话失败`, lanes };
+          }
+        }
+        // 已收满的题直接跳过，绝不重新过卷/重新创建。
+        let priorRecords = [];
+        try { priorRecords = await o.readChild({ childId, resumed: true }, q); } catch (e) { priorRecords = []; }
+        const before = collectionState(q, weeklyLaneRecords(q, priorRecords));
+        if (before.ready) {
+          priorLane = { lane: lanes.length + 1, key: q.key, no: q.no, childId, collected: before.collected, target: before.target, total: before.total, keepTail: before.keepTail, read: before.read, ready: true, runOk: true, resumed: true, skipped: true, error: '' };
+        } else {
+          created = { ok: true, childId, resumed: true };
+        }
+      } else {
+        let c;
+        try { c = await o.createChild(built.config, q); } catch (e) { c = { ok: false, error: String(e && e.message || e) }; }
+        if (!c || !c.ok) return { ok: false, reason: 'create-child-failed', error: (c && c.error) || '创建周测子会话失败', lanes };
+        created = c;
+        childId = c.childId || (c.session && c.session.id) || '';
+      }
+      if (priorLane) {
+        lanes.push(priorLane);
+        if (typeof o.onLane === 'function') { try { await o.onLane(priorLane); } catch (e) {} }
+        continue;
+      }
       let ran;
       try { ran = await o.runChild(created, q); } catch (e) { ran = { ok: false, error: String(e && e.message || e) }; }
       let records = [];
       try { records = await o.readChild(created, q); } catch (e) { records = []; }
-      const own = collectionState(q, (Array.isArray(records) ? records : []).map(r => ({ ...r, paperKey: q.key })));
-      const lane = { lane: lanes.length + 1, key: q.key, no: q.no, childId, collected: own.collected, target: own.target, total: own.total, keepTail: own.keepTail, read: own.read, ready: own.ready, runOk: !ran || ran.ok !== false, error: (ran && ran.error) || '' };
+      const own = collectionState(q, weeklyLaneRecords(q, records));
+      const lane = { lane: lanes.length + 1, key: q.key, no: q.no, childId, collected: own.collected, target: own.target, total: own.total, keepTail: own.keepTail, read: own.read, ready: own.ready, runOk: !ran || ran.ok !== false, resumed, error: (ran && ran.error) || '' };
       lanes.push(lane);
       if (typeof o.onLane === 'function') { try { await o.onLane(lane); } catch (e) {} }
       if (!own.ready) return { ok: false, reason: own.collected > 0 ? 'collection-interrupted' : 'not-collected', error: lane.error || `第${q.no}题尚未收满`, lanes };
@@ -289,5 +376,5 @@
     };
   }
 
-  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, admitPaper, childConfigForQuestion, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, aggregateWeeklyProgress, collectQuestionsInOrder, createWeeklyRouter };
+  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, admitPaper, childConfigForQuestion, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, aggregateWeeklyProgress, existingWeeklyChildren, collectQuestionsInOrder, createWeeklyRouter };
 });
