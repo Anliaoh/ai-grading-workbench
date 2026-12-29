@@ -25,7 +25,10 @@ test('main.js：require WeeklyDispatch，weekly-dispatch 走 ledger 互斥，只
   assert.ok(fn.includes("code: 'not-weekly-parent'"));
   assert.ok(fn.includes("code: 'weekly-not-collected'"));
   assert.ok(fn.includes("code: 'weekly-children-missing'"));
-  assert.ok(fn.includes("code: 'weekly-rubric-missing'"));
+  assert.ok(fn.includes("code: 'weekly-rubric-prompt-failed'"));
+  assert.ok(fn.includes('WeeklyDispatch.buildWeeklyRubricPrompt({'));
+  assert.ok(fn.includes('rubricFirst: true, gradePrompt: res.prompt'));
+  assert.ok(fn.includes('rubricFirst: out.rubricFirst'));
   assert.ok(fn.includes('WeeklyMode.aggregateWeeklyProgress(s.config.weekly, s.id, sessions)'));
   assert.ok(fn.includes('WeeklyDispatch.buildWeeklyDispatchInstruction({ parentId: s.id, file, lanes: items })'));
   assert.ok(fn.includes('fs.renameSync(tmp, file)'));
@@ -40,7 +43,8 @@ test('main.js：子会话准备在自己的 offline 作用域里做，固定 1 �
   assert.ok(fn.includes('collectPrepareDispatchForSession(child, { save: (c) => saveWeeklyChildScoped(c || child) })'));
   assert.ok(fn.includes('const bb = buildStaticGradeBatches(child);'));
   assert.ok(fn.includes('waitingRubric: true'));
-  assert.ok(fn.includes('const prompt = buildStaticGradeInstruction(child.config, 1);'));
+  assert.ok(fn.includes('const prompt = buildStaticGradeInstruction(child.config, 1, child);'));
+  assert.ok(fn.includes('prePrompt = buildStaticGradeInstruction(child.config, 1, child)'));
   const saveFn = section(main, 'function saveWeeklyChildScoped(child) {', '// 必须在 withOfflinePaths(child, ...) 里调用');
   assert.ok(saveFn.includes('writeJson(sessionPath(child.id), sessionForDisk(child));'));
   assert.ok(!saveFn.includes('CURRENT_FILE'), '子会话保存绝不能写 CURRENT_FILE');
@@ -85,4 +89,48 @@ test('app.js：周测父任务主按钮优先走 weekly 动作，点分发才调
   const sumFn = section(app, 'async function renderWeeklyParentSummary() {', 'function renderWsFiles() {');
   assert.ok(sumFn.includes('weeklyParentPlan = res; _weeklyParentPlanFor = sid;'));
   assert.ok(sumFn.includes('updateStartButton();'));
+});
+
+test('main.js：周测父任务后台验收子会话 rubric.ai.json，验收后建 p1 清单并预生成评分指令，不切 CURRENT_FILE', () => {
+  const handler = section(main, "ipcMain.handle('weekly-rubric-sync', (e, payload) => {", "ipcMain.handle('weekly-ledger',");
+  assert.ok(handler.includes('const s = currentSession();'));
+  assert.ok(handler.includes("code: 'parent-mismatch'"));
+  assert.ok(handler.includes('return weeklyRubricSync(s);'));
+  assert.ok(preload.includes("weeklyRubricSync: (payload) => ipcRenderer.invoke('weekly-rubric-sync', payload),"));
+  const fn = section(main, 'function weeklyRubricSync(parent) {', "ipcMain.handle('weekly-dispatch'");
+  assert.ok(fn.includes('const s = parent || currentSession();'));
+  assert.ok(fn.includes('loadWeeklySessionsForDispatch()'));
+  assert.ok(fn.includes('WeeklyMode.aggregateWeeklyProgress(s.config.weekly, s.id, sessions)'));
+  assert.ok(fn.includes('r = withOfflinePaths(child, () => {'));
+  assert.ok(fn.includes('if (!fs.existsSync(offlinePaths().rubricAiFile)) return { ok: false, pending: true };'));
+  assert.ok(fn.includes('Number(off0.lanes) !== 1'));
+  assert.ok(fn.includes('saveWeeklyChildScoped(child);'));
+  assert.ok(fn.includes('const g = ingestAiRubric(child);'));
+  assert.ok(fn.includes("path.join(offlinePaths().root, 'p1', 'instruction.md')"));
+  assert.ok(fn.includes('buildStaticGradeInstruction(child.config, 1, child)'));
+  assert.ok(!/saveSession\s*\(/.test(fn), '后台验收不得调 saveSession（会切走当前会话）');
+  assert.ok(!/CURRENT_FILE/.test(fn));
+  // 守护进程顺序：父任务周测验收分支必须在原单会话验收之前，并且只认父任务
+  const daemon = section(main, 'function startRubricAiDaemon() {', 'function offlinePartDir(');
+  const iWeekly = daemon.indexOf('weeklyRubricSync(s)');
+  const iSelf = daemon.indexOf('const r = ingestAiRubric(s);');
+  assert.ok(iWeekly > 0 && iSelf > iWeekly, '周测验收分支应在单会话验收之前');
+  assert.ok(daemon.includes('s.config.weekly.enabled === true && !WeeklyMode.weeklyParentOf(s)'));
+  assert.ok(daemon.includes('_weeklyRubricNotified'));
+  assert.ok(daemon.includes("mainWindow.webContents.send('rubric-ai-updated', { weekly: true"));
+  // 子会话加载时水合磁盘图（records 只有 imageFile 没有 image）
+  const load = section(main, 'function loadWeeklySessionsForDispatch() {', 'function saveWeeklyChildScoped(child) {');
+  assert.ok(load.includes('hydrateSessionImages(one)'));
+  // 显式传子会话，不依赖 currentSession()：ensureOfflineRubric / buildStaticGradeInstruction / collectPrepare 都认 override
+  assert.ok(main.includes('function ensureOfflineRubric(cfg, lanes, sessionOverride) {'));
+  assert.ok(main.includes('const current = sessionOverride || currentSession();'));
+  assert.ok(main.includes('function buildStaticGradeInstruction(cfg, lane, sessionOverride) {'));
+  assert.ok(main.includes('ensureOfflineRubric(cfg, lanes, sessionOverride);'));
+  assert.ok(main.includes('ensureOfflineRubric(cfg, lanes, s);'));
+  // 界面收到 weekly 型 rubric-ai-updated：刷新周测计划与主按钮并走周测提示，不误报普通单题文案
+  const listener = section(app, 'window.api.onRubricAiUpdated(async (p) => {', '      await loadFocusedRubric();');
+  assert.ok(listener.includes('p.weekly === true'));
+  assert.ok(listener.includes('await refreshWeeklyParentPlan();'));
+  assert.ok(listener.includes('updateStartButton();'));
+  assert.ok(listener.includes('题的标准答案已通过软件验收'));
 });

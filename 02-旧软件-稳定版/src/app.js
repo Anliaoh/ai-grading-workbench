@@ -16073,8 +16073,16 @@ window.__stageDebug = () => ({
 });
 // AI 主控提交/更新标准答案后，主进程会通知；已打开的核对页无需退出重进即可看到结果。
 if (window.api.onRubricAiUpdated) {
-  window.api.onRubricAiUpdated(async () => {
+  window.api.onRubricAiUpdated(async (p) => {
     try {
+      if (p && p.weekly === true) {
+        // 周测父任务：某题子会话的 rubric.ai.json 已由软件自动验收并建好该题判分清单。
+        // 刷新周测计划与主按钮；不改当前会话、不自动派评分子代理（要老师点主按钮复制口令唤 WB）。
+        try { await refreshWeeklyParentPlan(); } catch (e) {}
+        try { updateStartButton(); } catch (e) {}
+        toast(`周测：第 ${(p.nos || []).join('、')} 题的标准答案已通过软件验收，这题的判分清单已建好。全部收齐后点主按钮即可把评分口令复制给 WB。`, false, 6000);
+        return;
+      }
       await loadFocusedRubric();
       renderReviewRubric();
       if ($('simRubricText')) renderReviewRubric('simRubricText', 'simRubricMeta');

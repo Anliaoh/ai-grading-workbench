@@ -633,11 +633,28 @@ function ingestAiRubric(s) {
 }
 
 let rubricAiTimer = null;
+const _weeklyRubricNotified = new Map();
 function startRubricAiDaemon() {
   if (rubricAiTimer) return;
   rubricAiTimer = setInterval(() => {
     try {
       const s = currentSession();
+      // 周测父任务：逐题子会话的 rubric.ai.json 也在这个后台周期里自动验收（总控写进各自 offline 目录）。
+      // 只对前台打开的父任务轮询；验收成功会自动建好该题的 p1/batch.json 与 p1/instruction.md。
+      if (s && s.config && s.config.weekly && s.config.weekly.enabled === true && !WeeklyMode.weeklyParentOf(s)) {
+        const w = weeklyRubricSync(s);
+        if (w && w.ok && Array.isArray(w.lanes)) {
+          const fresh = [];
+          for (const x of w.lanes) {
+            if (!x || !x.accepted) continue;
+            const k = String(s.id) + '#' + String(x.no);
+            if (_weeklyRubricNotified.get(k) !== String(x.version || '')) { _weeklyRubricNotified.set(k, String(x.version || '')); fresh.push(x); }
+          }
+          if (fresh.length && mainWindow && !mainWindow.isDestroyed()) {
+            try { mainWindow.webContents.send('rubric-ai-updated', { weekly: true, count: fresh.length, nos: fresh.map(x => x.no) }); } catch (e2) {}
+          }
+        }
+      }
       if (!s || s.archived || s.phase === 'done' || !offlineEnabled(s.config || {})) return;
       const r = ingestAiRubric(s);
       if (r && r.accepted && mainWindow && !mainWindow.isDestroyed()) {
@@ -1905,8 +1922,10 @@ function focusRubricText(full, label, maxScore) {
 }
 
 // rubric 只写一次：子代理读一次就知道判分口径，不用每批重读 30KB（旧协议的 batch.json 每批都带全文）
-function ensureOfflineRubric(cfg, lanes) {
-  const current = currentSession();
+function ensureOfflineRubric(cfg, lanes, sessionOverride) {
+  // 周测在子会话的隔离作用域里生成指令时，CURRENT_FILE 仍指向父任务；必须显式传子会话，
+  // 否则会把子会话刚验收好的 rubric.json 覆盖成占位声明（readAcceptedRubric 认的是子会话 id）。
+  const current = sessionOverride || currentSession();
   const accepted = readAcceptedRubric(current && current.id, cfg);
   if (accepted) {
     const saved = readJson(offlinePaths().rubricFile, null);
@@ -9690,12 +9709,12 @@ function buildStaticGradeBatches(s) {
 // 子代理读 pK/batch.json（本路全部卷）判完写 result.jsonl 即收工——无 dispatch/wake/relay/换班/stop。
 // F332：静态判分指令 = 原版评分规则全文(一字不改) + 静态机制(读batch/判完收工/无派活核)。
 // 老师发现F330重写时把评分标准血泪规则删过头(逐空对位/否定意思/红框口径等)——这里从原版逐段照抄补回。
-function buildStaticGradeInstruction(cfg, lane) {
+function buildStaticGradeInstruction(cfg, lane, sessionOverride) {
   const k = Math.max(1, Math.min(LANE_MAX, Math.floor(Number(lane) || 1)));
   const part = offlinePartDir(k).replace(/\\/g, '/');
   const root = offlinePaths().root.replace(/\\/g, '/');
   const lanes = offlineLanes(cfg);
-  ensureOfflineRubric(cfg, lanes);
+  ensureOfflineRubric(cfg, lanes, sessionOverride);
   try { fs.mkdirSync(part, { recursive: true }); } catch (e) {}
   const lines = [
     `你是【离线批改子代理·第 ${k} 路】。你不碰阅卷网站、不登录、不提交分数；只读本地文件判分。`,
@@ -11985,7 +12004,16 @@ function loadWeeklySessionsForDispatch() {
   try {
     if (fs.existsSync(SESSIONS_DIR)) {
       for (const fn of fs.readdirSync(SESSIONS_DIR)) {
-        if (fn.endsWith('.json')) { const one = readJson(path.join(SESSIONS_DIR, fn), null); if (one) { backfillWeeklyIdentity(one); sessions.push(one); } }
+        if (fn.endsWith('.json')) {
+          const one = readJson(path.join(SESSIONS_DIR, fn), null);
+          if (one) {
+            backfillWeeklyIdentity(one);
+            // 磁盘上的 records 只有 imageFile（图在 sessions/<id>/images 里）；离线清单/写分卷图都要用 r.image，
+            // 和 currentSession() 一样从磁盘图水合（不写回磁盘：save 时 sessionForDisk 会去掉 image）。
+            try { hydrateSessionImages(one); } catch (e) {}
+            sessions.push(one);
+          }
+        }
       }
     }
   } catch (e) {}
@@ -12016,10 +12044,21 @@ function prepareWeeklyChildStaticBatch(child) {
   if (changed) saveWeeklyChildScoped(child);
   const bb = buildStaticGradeBatches(child);
   if (!bb || !bb.ok) {
-    if (bb && bb.waitingRubric) return { ok: false, code: 'weekly-rubric-missing', waitingRubric: true, error: bb.error || '等待验收标准答案' };
+    if (bb && bb.waitingRubric) {
+      // 标准答案还没验收：也先把「验收后这份评分子代理指令的原文」生成出来（写到 p1/instruction.md）。
+      // buildStaticGradeInstruction 只落指令/占位，不建 batch；总控验收通过后直接按这份原文派子代理。
+      let prePrompt = '';
+      try { prePrompt = buildStaticGradeInstruction(child.config, 1, child); } catch (e) { prePrompt = ''; }
+      return {
+        ok: false, code: 'weekly-rubric-missing', waitingRubric: true,
+        error: bb.error || '等待验收标准答案',
+        root: offlinePaths().root.replace(/\\/g, '/'),
+        prompt: prePrompt
+      };
+    }
     return { ok: false, code: 'weekly-batch-failed', error: (bb && bb.error) || '生成本题静态清单失败' };
   }
-  const prompt = buildStaticGradeInstruction(child.config, 1);
+  const prompt = buildStaticGradeInstruction(child.config, 1, child);
   return { ok: true, prompt, total: bb.total, part: offlinePartDir(1) };
 }
 
@@ -12050,6 +12089,7 @@ async function weeklyDispatchForCurrentSession(payload) {
     if (bad.length) return { ok: false, code: 'weekly-children-missing', error: `这些题没有唯一子会话：${bad.map(l => '第' + l.no + '题').join('、')}`, lanes: bad.map(l => l.no) };
     const items = [];
     const missingRubric = [];
+    const rubricFirstNos = [];
     for (const lane of lanes) {
       const childId = String(lane.children[0] || '');
       const child = sessions.find(x => String(x.id || '') === childId);
@@ -12057,13 +12097,27 @@ async function weeklyDispatchForCurrentSession(payload) {
       let res = null;
       try { res = withOfflinePaths(child, () => prepareWeeklyChildStaticBatch(child)); } catch (err) { res = { ok: false, error: String((err && err.message) || err) }; }
       if (!res || !res.ok) {
-        if (res && res.waitingRubric) { missingRubric.push(lane.no); continue; }
+        if (res && res.waitingRubric) {
+          // 没有验收 rubric：不让老师干等。给总控本人一份【标准答案核对指令】，
+          // 由总控在 WB 会话请老师确认→写子会话 rubric.ai.json→软件自动验收。
+          const q = ((s.config.weekly && Array.isArray(s.config.weekly.questions)) ? s.config.weekly.questions : [])
+            .find(x => x && String(x.key) === String(lane.key)) || {};
+          const rp = WeeklyDispatch.buildWeeklyRubricPrompt({
+            no: lane.no, title: lane.title || q.title || '', childId: child.id,
+            fullScore: q.fullScore, scoreStep: (child.config && child.config.scoreStep), root: res.root
+          });
+          if (!rp.ok) return { ok: false, code: 'weekly-rubric-prompt-failed', error: `第${lane.no}题：${rp.error}` };
+          items.push({
+            no: lane.no, title: lane.title || '', childId: child.id,
+            prompt: rp.text, rubricFirst: true, gradePrompt: res.prompt || ''
+          });
+          rubricFirstNos.push(lane.no);
+          missingRubric.push(lane.no);
+          continue;
+        }
         return { ok: false, code: (res && res.code) || 'weekly-prepare-failed', error: `第${lane.no}题：${(res && res.error) || '准备静态清单失败'}` };
       }
       items.push({ no: lane.no, title: lane.title || '', childId: child.id, prompt: res.prompt });
-    }
-    if (missingRubric.length) {
-      return { ok: false, code: 'weekly-rubric-missing', waiting: missingRubric, error: `第${missingRubric.join('、')}题还没验收标准答案（AI 主控核对原始答案并提交 rubric.ai.json 后自动生成判分清单），暂不能分发` };
     }
     fs.mkdirSync(weeklyDir, { recursive: true });
     const file = path.join(weeklyDir, `weekly-dispatch-${items.length}.md`);
@@ -12072,12 +12126,77 @@ async function weeklyDispatchForCurrentSession(payload) {
     const tmp = file + '.tmp';
     fs.writeFileSync(tmp, out.text, 'utf8');
     fs.renameSync(tmp, file);
-    return { ok: true, laneCount: out.laneCount, names: out.names, lanes: out.lanes, file, clipboard: out.clipboard };
+    return {
+      ok: true, laneCount: out.laneCount, names: out.names, lanes: out.lanes, file, clipboard: out.clipboard,
+      rubricFirst: out.rubricFirst, // 这些题还没有验收 rubric：总控先核对标准答案、等软件验收后才派评分子代理
+      missingRubric
+    };
   } catch (err) {
     return { ok: false, code: 'weekly-dispatch-failed', error: String((err && err.message) || err) };
   }
 }
+// 周测父任务的后台「子会话标准答案自动验收」：总控按【标准答案核对指令】把 rubric.ai.json 写进
+// 子会话自己的 offline 目录；父任务在前台打开时这里按秒检查每道有唯一子会话的已登记题，
+// 验收通过即由 ingestAiRubric 建好该题的 p1/batch.json，并确保 p1/instruction.md 已生成。
+// 只写子会话自己的 offline 目录与会话文件，绝不改父任务的分数/records，也不改 CURRENT_FILE。
+function weeklyRubricSync(parent) {
+  try {
+    const s = parent || currentSession();
+    if (!s) return { ok: false, code: 'no-session', error: '当前没有会话' };
+    if (!(s.config && s.config.weekly && s.config.weekly.enabled === true) || WeeklyMode.weeklyParentOf(s)) {
+      return { ok: false, code: 'not-weekly-parent', error: '当前会话不是周测父任务' };
+    }
+    const sessions = loadWeeklySessionsForDispatch();
+    const plan = WeeklyMode.aggregateWeeklyProgress(s.config.weekly, s.id, sessions);
+    if (!plan.ok || !plan.enabled) return { ok: false, error: (plan && plan.error) || '周测配置未启用' };
+    const lanes = Array.isArray(plan.lanes) ? plan.lanes : [];
+    const out = [];
+    for (const lane of lanes) {
+      const ids = Array.isArray(lane.children) ? lane.children : [];
+      if (ids.length !== 1) { out.push({ no: lane.no, accepted: false, code: 'weekly-children-missing' }); continue; }
+      const child = sessions.find(x => String(x.id || '') === String(ids[0]));
+      if (!child) { out.push({ no: lane.no, accepted: false, code: 'weekly-child-missing' }); continue; }
+      let r = null;
+      try {
+        r = withOfflinePaths(child, () => {
+          if (!fs.existsSync(offlinePaths().rubricAiFile)) return { ok: false, pending: true };
+          const cf = child.config || {};
+          const off0 = (cf.offline && typeof cf.offline === 'object') ? cf.offline : {};
+          if (Number(off0.lanes) !== 1) { child.config = { ...cf, offline: { ...off0, lanes: 1 } }; saveWeeklyChildScoped(child); }
+          const g = ingestAiRubric(child);
+          if (g && (g.accepted || g.already)) {
+            try {
+              if (!fs.existsSync(path.join(offlinePaths().root, 'p1', 'instruction.md'))) buildStaticGradeInstruction(child.config, 1, child);
+            } catch (e) {}
+          }
+          return g;
+        });
+      } catch (e) { r = { ok: false, error: String((e && e.message) || e) }; }
+      out.push({
+        no: lane.no,
+        accepted: !!(r && (r.accepted || r.already)),
+        pending: !!(r && r.pending),
+        version: (r && r.version) || '',
+        total: (r && Number.isFinite(Number(r.total))) ? Number(r.total) : undefined,
+        error: (r && r.error) || ''
+      });
+    }
+    return { ok: true, lanes: out, accepted: out.filter(x => x.accepted).map(x => x.no) };
+  } catch (e) {
+    return { ok: false, code: 'weekly-rubric-sync-failed', error: String((e && e.message) || e) };
+  }
+}
 ipcMain.handle('weekly-dispatch', (e, payload) => weeklyLedgerExclusive(() => weeklyDispatchForCurrentSession(payload)));
+ipcMain.handle('weekly-rubric-sync', (e, payload) => {
+  try {
+    const s = currentSession();
+    const want = String((payload && payload.parentId) || '').trim();
+    if (want && (!s || want !== String(s.id || ''))) return { ok: false, code: 'parent-mismatch', error: '周测标准答案验收的父任务与当前会话不一致' };
+    return weeklyRubricSync(s);
+  } catch (err) {
+    return { ok: false, code: 'weekly-rubric-sync-failed', error: String((err && err.message) || err) };
+  }
+});
 ipcMain.handle('weekly-ledger', (e, payload) => {
   // 只读账本快照；没有任何写文件动作。parentId 一旦给了就必须等于当前会话。
   try {
@@ -12677,7 +12796,7 @@ function collectPrepareDispatchForSession(s, opts) {
     try { fs.mkdirSync(offlinePaths().annotateDir, { recursive: true }); } catch (e) {}
     // 清掉旧索引重建（collectFirst 是全新一轮，避免上一轮残留）
     try { fs.rmSync(offlinePaths().indexFile, { force: true }); } catch (e) {}
-    ensureOfflineRubric(cfg, lanes);
+    ensureOfflineRubric(cfg, lanes, s);
     let seq = 0, noImage = 0;
     const at = new Date().toISOString();
     for (const r of recs) {
