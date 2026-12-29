@@ -225,6 +225,23 @@
       return { ok: true, questionKey: own.question.key, no: entry.no, status: 'unknown' };
     }
 
+    // 只有调用方能确认「这次写回肯定没发出去」时才允许撤销占锁回到 pending；
+    // 拿到 unknown（发没发不知道）不能走这里，必须经回读对账 reconcile。
+    function cancelWriteback(key, no, token, reason) {
+      const { own, entry } = entryOf(key, no);
+      if (!own) return { ok: false, code: 'unknown-question' };
+      if (!entry) return { ok: false, code: 'result-not-found' };
+      if (entry.status !== 'writing') return { ok: false, code: 'not-writing', status: entry.status };
+      if (!entry.token || String(token || '') !== entry.token) return { ok: false, code: 'token-mismatch' };
+      entry.status = 'pending';
+      entry.token = '';
+      entry.updatedAt = stamp();
+      entry.reason = String(reason || '').trim() || 'not-sent';
+      entry.proof = null;
+      save();
+      return { ok: true, questionKey: own.question.key, no: entry.no, status: 'pending', attempt: entry.attempt };
+    }
+
     // 只对 unknown 的结果接受回读证据：现场确实有分→written；确认没有→才回到 pending 安全重排。
     function reconcile(key, no, evidence) {
       const { own, entry } = entryOf(key, no);
@@ -291,7 +308,7 @@
     return {
       ok: true, enabled: true, file,
       recovered: recovered.map(r => ({ ...r })),
-      register, applyResult, beginWriteback, confirmWriteback, markUnknown, reconcile,
+      register, applyResult, beginWriteback, confirmWriteback, markUnknown, cancelWriteback, reconcile,
       pending, nextPending, status, snapshot
     };
   }
