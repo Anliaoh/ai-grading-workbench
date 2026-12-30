@@ -10706,6 +10706,12 @@ function backfillWeeklyIdentity(s) {
   for (const r of (Array.isArray(s.records) ? s.records : [])) if (stampWeeklyRecordIdentity(r, identity)) n++;
   return n;
 }
+// A cold start can ask for currentSession dozens of times (window init, pollers,
+// advisors).  The abandoned-session lookup reads every history JSON, so doing it
+// on every read made the window unresponsive as the history grew.  A session's
+// empty abandoned history only needs to be checked once per process; explicit
+// session-new/session-open keep their own one-shot recovery paths.
+const autoMergeCheckedSessionIds = new Set();
 function currentSession() {
   const scoped = (typeof scopedRequestSession === 'function') ? scopedRequestSession() : null;
   if (scoped) {
@@ -10718,8 +10724,9 @@ function currentSession() {
   if (!cur || !cur.id) return null;
   const s = hydrateSessionImages(readJson(sessionPath(cur.id), null));
   if (s) backfillWeeklyIdentity(s);
-  if (s && !s.archived && !s.imported && !(Array.isArray(s.records) && s.records.length)) {
+  if (s && !s.archived && !s.imported && !(Array.isArray(s.records) && s.records.length) && !autoMergeCheckedSessionIds.has(s.id)) {
     // 旧版新建会话时没认出同场智学历史；启动/恢复时再补一次，不要求老师重新建任务。
+    autoMergeCheckedSessionIds.add(s.id);
     try {
       const merged = mergeAbandonedSameQuestionSessions(s);
       if (merged) {
