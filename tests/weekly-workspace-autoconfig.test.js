@@ -102,3 +102,13 @@ test('周测留尾数热输入：只走专用小通道，不改整卷材料、�
   assert.ok(quickUi.length > 50 && quickUi.length < 1800);
   assert.ok(!/collectConfig\(|buildWeeklyFromWorkspace|writeConfig/.test(quickUi));
 });
+
+test('周测后台标准答案验收：未分发不空扫历史，分发后只读已登记的少量子会话', () => {
+  const daemon = main.slice(main.indexOf('function startRubricAiDaemon() {'), main.indexOf('function offlinePartDir('));
+  assert.match(daemon, /const wd = offlinePaths\(s\)\.weeklyDir/);
+  assert.ok(daemon.indexOf('if (!wd || !fs.existsSync(wd)) return;') < daemon.indexOf('const w = weeklyRubricSync(s)'));
+  const sync = main.slice(main.indexOf('function weeklyRubricSync(parent) {'), main.indexOf("ipcMain.handle('weekly-dispatch'"));
+  assert.match(sync, /const knownChildren = _weeklyRubricChildren\.get\(cacheKey\)/);
+  assert.match(sync, /if \(!sessions\) sessions = loadWeeklySessionsForDispatch\(\)/);
+  assert.ok(!/for \(const s of sessions\) hydrateSessionImages/.test(sync));
+});

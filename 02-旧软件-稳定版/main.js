@@ -674,6 +674,9 @@ function ingestAiRubric(s) {
 
 let rubricAiTimer = null;
 const _weeklyRubricNotified = new Map();
+// 周测子会话 ID 只在首次验收时从历史里找一次。之后只读这几份子会话，
+// 不再每秒把全部历史会话（几百 MB）连同图片重新读一遍。
+const _weeklyRubricChildren = new Map();
 function startRubricAiDaemon() {
   if (rubricAiTimer) return;
   rubricAiTimer = setInterval(() => {
@@ -682,6 +685,9 @@ function startRubricAiDaemon() {
       // 周测父任务：逐题子会话的 rubric.ai.json 也在这个后台周期里自动验收（总控写进各自 offline 目录）。
       // 只对前台打开的父任务轮询；验收成功会自动建好该题的 p1/batch.json 与 p1/instruction.md。
       if (s && s.config && s.config.weekly && s.config.weekly.enabled === true && !WeeklyMode.weeklyParentOf(s)) {
+        // 还没开始分发时没有周测子会话，绝不能为“空轮询”去读全部历史。
+        const wd = offlinePaths(s).weeklyDir;
+        if (!wd || !fs.existsSync(wd)) return;
         const w = weeklyRubricSync(s);
         if (w && w.ok && Array.isArray(w.lanes)) {
           const fresh = [];
@@ -12418,6 +12424,7 @@ async function weeklyDispatchForCurrentSession(payload) {
       items.push({ no: lane.no, title: lane.title || '', childId: child.id, prompt: res.prompt });
     }
     fs.mkdirSync(weeklyDir, { recursive: true });
+    try { _weeklyRubricChildren.set(String(s.id || ''), [...new Set(lanes.flatMap(l => l.children || []).map(String))]); } catch (e) {}
     const file = path.join(weeklyDir, `weekly-dispatch-${items.length}.md`);
     const out = WeeklyDispatch.buildWeeklyDispatchInstruction({ parentId: s.id, file, lanes: items });
     if (!out.ok) return out;
@@ -12444,10 +12451,25 @@ function weeklyRubricSync(parent) {
     if (!(s.config && s.config.weekly && s.config.weekly.enabled === true) || WeeklyMode.weeklyParentOf(s)) {
       return { ok: false, code: 'not-weekly-parent', error: '当前会话不是周测父任务' };
     }
-    const sessions = loadWeeklySessionsForDispatch();
+    const cacheKey = String(s.id || '');
+    const knownChildren = _weeklyRubricChildren.get(cacheKey);
+    let sessions = null;
+    if (Array.isArray(knownChildren) && knownChildren.length) {
+      sessions = [];
+      for (const id of knownChildren) {
+        const child = readJson(sessionPath(id), null);
+        if (!child) { sessions = null; break; }
+        backfillWeeklyIdentity(child);
+        sessions.push(child);
+      }
+    }
+    if (!sessions) sessions = loadWeeklySessionsForDispatch();
     const plan = WeeklyMode.aggregateWeeklyProgress(s.config.weekly, s.id, sessions);
     if (!plan.ok || !plan.enabled) return { ok: false, error: (plan && plan.error) || '周测配置未启用' };
     const lanes = Array.isArray(plan.lanes) ? plan.lanes : [];
+    const childIds = [];
+    for (const lane of lanes) for (const id of (Array.isArray(lane.children) ? lane.children : [])) childIds.push(String(id));
+    if (childIds.length) _weeklyRubricChildren.set(cacheKey, [...new Set(childIds)]);
     const out = [];
     for (const lane of lanes) {
       const ids = Array.isArray(lane.children) ? lane.children : [];
