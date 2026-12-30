@@ -51,7 +51,10 @@
     if (!s.ready) return null;
     const st = state && typeof state === 'object' ? state : {};
     const phase = clean(st.phase) || 'idle';
-    if (s.pending > 0) {
+    // 老师手工定分后会直接成为 rescored，overall.pending 会先变成 0；但周测账本里
+    // 新生成的题目结果仍在 pending/writing/unknown，必须继续走对账/写回，不能转头先去判难卷。
+    const ledgerWork = s.ledgerPending + s.ledgerWriting + s.ledgerUnknown;
+    if (s.pending > 0 || ledgerWork > 0) {
       const counts = { n: Math.max(s.pending, s.ledgerPending + s.ledgerWriting), pending: s.pending, unknown: s.ledgerUnknown };
       if (phase === 'writing') return { kind: 'weekly-writing', ...counts };
       if (phase === 'connecting' || st.loggedIn !== true) {

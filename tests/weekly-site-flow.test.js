@@ -53,6 +53,21 @@ test('chooseAction：写回进行中显示进度；只剩 unknown 时先只读�
     { kind: 'weekly-dispatch', n: 2 });
 });
 
+test('chooseAction：老师手工定分后记录已是 rescored，账本待写回仍优先于难卷且不会丢失', () => {
+  const teacherScored = plan({ pending: 0, written: 199, scored: 222, entered: 222, undecided: 6 }, [
+    { pending: 2, writing: 0, unknown: 0, written: 73 },
+    { pending: 0, writing: 0, unknown: 0, written: 69 }
+  ]);
+  assert.equal(summarize(teacherScored).ledgerPending, 2);
+  assert.deepEqual(chooseAction(teacherScored, { loggedIn: true, phase: 'idle' }),
+    { kind: 'weekly-writeback', n: 2, pending: 0, unknown: 0 });
+  assert.equal(chooseAction(teacherScored, { loggedIn: false, phase: 'idle' }).kind, 'weekly-takeover');
+  const writing = plan({ pending: 0, undecided: 6 }, [{ pending: 2, writing: 0, unknown: 0, written: 73 }]);
+  assert.equal(chooseAction(writing, { loggedIn: true, phase: 'writing' }).kind, 'weekly-writing');
+  const unknownOnly = plan({ pending: 0, undecided: 6 }, [{ pending: 0, writing: 0, unknown: 1, written: 74 }]);
+  assert.equal(chooseAction(unknownOnly, { loggedIn: true, phase: 'idle' }).kind, 'weekly-reconcile');
+});
+
 test('outcomeText：全部确认才报成功；对账退回后本轮写成的 retried 不算未解决', () => {
   const res = {
     ok: true, stepErrors: [],

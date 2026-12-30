@@ -59,7 +59,7 @@ test('渲染器：新阶段只在周测父任务运行；主按钮分支调用�
   const tick = section(app, 'async function weeklySiteAutoTick() {', '// ===== 周测父任务的状态呈现');
   assert.ok(tick.includes("if (flow.phase !== 'idle' || _weeklySiteCycleBusy || !weeklyParentNow() || document.hidden) return;"));
   assert.ok(tick.includes('const summary = WeeklySiteFlow.summarize(weeklyParentPlan);'));
-  assert.ok(tick.includes('if (!summary.ready || summary.pending <= 0) return;'));
+  assert.ok(tick.includes("summary.pending <= 0 && summary.ledgerPending + summary.ledgerWriting + summary.ledgerUnknown <= 0"), '手工定分后账本剩余待写回不能因记录已 rescored 被自动节拍忽略');
   assert.ok(tick.includes('await siteStatusLite();'));
   assert.ok(tick.includes('await weeklyAdvanceSiteToTaskList(st, flow)'), '后台登录探测也要从教师首页自动进入任务列表');
   assert.ok(tick.includes('await weeklyRunSiteWriteback({ auto: true });'));

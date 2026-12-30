@@ -7752,7 +7752,9 @@ async function weeklySiteAutoTick() {
   const sid = flow.sid;
   if (!weeklyParentPlan || _weeklyParentPlanFor !== sid || weeklyParentPlan.ok !== true || weeklyParentPlan.enabled !== true) return;
   const summary = WeeklySiteFlow.summarize(weeklyParentPlan);
-  if (!summary.ready || summary.pending <= 0) return;
+  // 老师手工定分的卷会先把记录变成 rescored（overall.pending=0），但账本中新结果仍可能是
+  // pending/writing/unknown；不能因此停止对账写回，否则手工分只留在本机、永远不进来源账本。
+  if (!summary.ready || (summary.pending <= 0 && summary.ledgerPending + summary.ledgerWriting + summary.ledgerUnknown <= 0)) return;
   if (!wsLoggedIn) {
     if (Date.now() - (flow.probeAt || 0) < 3000) return;
     flow.probeAt = Date.now();
