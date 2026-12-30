@@ -12,6 +12,7 @@ const preload = fs.readFileSync(path.join(SRC, 'preload.js'), 'utf8');
 const WeeklyMode = require(path.join(SRC, 'src', 'grading', 'weekly-mode.js'));
 const OfflinePaths = require(path.join(SRC, 'src', 'grading', 'offline-paths.js'));
 const WeeklyLedger = require(path.join(SRC, 'src', 'grading', 'weekly-ledger.js'));
+const WeeklyReviewQueue = require(path.join(SRC, 'src', 'grading', 'weekly-review-queue.js'));
 
 const RAW = { enabled: true, questions: [
   { no: '17', title: '17题', totalPapers: 4, keepTail: 1, fullScore: 20, rubric: '17标准' },
@@ -32,7 +33,7 @@ function harness() {
   let cur = null;
   const ctx = {
     ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
-    fs, path, WeeklyMode, WeeklyLedger,
+    fs, path, WeeklyMode, WeeklyLedger, WeeklyReviewQueue,
     SESSIONS_DIR: sessionsDir,
     currentSession: () => cur,
     offlinePaths: (s) => OfflinePaths.resolveOfflinePaths(s, { userDir: dir, sessionsDir }),

@@ -87,7 +87,8 @@ test('周测父任务回归原版六格 KPI：沿用原标签，已批改/待批
   // 已批改 = 网站已确认录入的卷（written 写回回执 + collect-zero 零分卷）；待批改 = 总份数 − 已批改。
   // 均分只取实际录入卷的 enteredAvgScore；待写回/难卷/尾卷必须分项列清，不能把已出分待写回的卷叫待录入。
   assert.ok(fn.includes("const scored = Math.max(0, Number(overall.scored) || 0);"));
-  assert.ok(fn.includes("const hard = Math.max(0, Number(overall.undecided) || 0);"));
+  assert.ok(fn.includes("const reviewCounts = plan.review && plan.review.counts ? plan.review.counts : null;"));
+  assert.ok(fn.includes("const hard = reviewCounts ? Math.max(0, Number(reviewCounts.hard) || 0) : Math.max(0, Number(overall.undecided) || 0);"));
   assert.ok(fn.includes("const enteredRaw = Number(overall.entered);"));
   assert.ok(fn.includes('const entered = Number.isFinite(enteredRaw) ? Math.max(0, enteredRaw) : Math.max(0, scored - pendingWrite);'));
   assert.ok(fn.includes("const todo = Math.max(0, sumTotal - entered);"));
@@ -180,23 +181,22 @@ test('周测父任务不跑旧单题站内校准（避免回评表巡检把按�
   assert.ok(!/weeklyParentNow\(\)\s*\)\s*return/.test(body.slice(guard + 80)), '只拦周测父任务，不能把普通单题校准也拦掉');
 });
 
-test('周测父页难卷入口：按各题 undecided 找到子会话，写回进行中禁止切题，完成后打开老师定分页', () => {
+test('周测父页统一入口：所有题目的待办在自己的核对页处理，不再为了难卷切子会话', () => {
   const planBody = main.slice(main.indexOf("ipcMain.handle('weekly-plan'"), main.indexOf('// ===== 周测 WB proxy 外部主控目录约定 ====='));
-  assert.ok(planBody.includes("child.records.filter(r => r && r.offlineState === 'undecided').length"));
-  assert.ok(planBody.includes('written: x.written, undecided, tailReserved: x.tailReserved'));
-  const fnAt = app.indexOf('async function openWeeklyHardReview() {');
-  assert.ok(fnAt > 0);
-  const fn = app.slice(fnAt, app.indexOf('\n}\n', fnAt) + 3);
-  assert.ok(fn.includes("if (_weeklySiteCycleBusy || _weeklySiteFlow.phase === 'writing')"));
-  assert.ok(fn.indexOf("if (_weeklySiteCycleBusy || _weeklySiteFlow.phase === 'writing')") < fn.indexOf('window.api.sessionOpen'));
-  assert.ok(fn.includes('Number(l.undecided) > 0'));
-  assert.ok(fn.includes('String(lane.children[0])'));
-  assert.ok(fn.includes('await refreshSession();') && fn.includes("switchView('dashboard');") && fn.includes('openUndecidedReview();'));
-  assert.ok(!/workspaceOpenSite|wakeWorkbuddy|weeklyLedgerWriteback|siteEval/.test(fn), '只切本地会话，不碰网站/不唤醒WB/不再写回');
+  assert.ok(planBody.includes('const review = WeeklyReviewQueue.buildSnapshot({ parentId: s.id, children: sessions });'));
+  assert.ok(planBody.includes('review: { counts: review.counts, byQuestion: review.byQuestion }'));
+  const open = app.slice(app.indexOf('async function openWeeklyReviewUnified('), app.indexOf('// ---------- 会话与工作台 ----------'));
+  assert.ok(open.includes('window.api.weeklyReviewSnapshot({ parentId })'));
+  assert.ok(open.includes("switchView('review')"));
+  assert.ok(open.includes('applyWeeklyReviewSnapshot(res, String(startKey || \'\'))'));
+  assert.ok(!/sessionOpen|workspaceOpenSite|wakeWorkbuddy|weeklyLedgerWriteback|siteEval/.test(open), '统一待办不能切会话、碰网站或唤醒 WB');
+  const action = app.slice(app.indexOf("if (act.kind === 'weekly-review') {"), app.indexOf("if (act.kind === 'weekly-review') {") + 240);
+  assert.ok(action.includes('await openWeeklyReviewUnified()'));
   const todo = app.slice(app.indexOf('function renderTodoBar() {'), app.indexOf('function ', app.indexOf('function renderTodoBar() {') + 20));
-  assert.ok(todo.includes('const weeklyParentTodo = (typeof weeklyParentNow === \'function\' && !!weeklyParentNow());'));
-  assert.ok(todo.includes('{ kind: \'judge\', el: \'todoJudge\', n: weeklyParentTodo ? weeklyHardN : Number(v.pendingJudgement || 0), weeklyParent: weeklyParentTodo },'));
-  assert.ok(app.includes("if (typeof weeklyParentNow === 'function' && weeklyParentNow()) openWeeklyHardReview();\n      else openUndecidedReview();"));
-  const action = app.slice(app.indexOf("if (act.kind === 'weekly-hard') {"), app.indexOf("if (act.kind === 'weekly-hard') {") + 260);
-  assert.ok(action.includes('openWeeklyHardReview();'));
+  assert.ok(todo.includes('weeklyReviewCounts'));
+  assert.ok(todo.includes("weeklyAll: !!(weeklyParentTodo && weeklyReviewCounts)"));
+  assert.ok(!/openWeeklyHardReview/.test(todo));
+  const decide = app.slice(app.indexOf('async function weeklyReviewDecide('), app.indexOf('async function reviewDecide('));
+  assert.ok(decide.includes('const owner = reviewOwnerPayload(item);'));
+  assert.ok(decide.includes('await applyDecision(item.no, act, override, comment, draftAnnotations, false, null, owner)'));
 });

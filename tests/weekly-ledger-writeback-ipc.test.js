@@ -18,6 +18,7 @@ const Bridge = require(path.join(SRC, 'src', 'grading', 'weekly-site-bridge.js')
 const SiteReviewIdentity = require(path.join(SRC, 'src', 'site-review-identity.js'));
 const WeeklySiteCycle = require(path.join(SRC, 'src', 'grading', 'weekly-site-cycle.js'));
 const WeeklyResultSync = require(path.join(SRC, 'src', 'grading', 'weekly-result-sync.js'));
+const WeeklyReviewQueue = require(path.join(SRC, 'src', 'grading', 'weekly-review-queue.js'));
 
 const RAW = { enabled: true, questions: [
   { no: '17', title: '17题', totalPapers: 4, keepTail: 1, fullScore: 20, rubric: '17标准' },
@@ -80,7 +81,7 @@ function harness() {
 
   const ctx = {
     ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
-    fs, path, console, WeeklyMode, WeeklyLedger, WeeklySiteBridge: Bridge, WeeklySiteCycle, WeeklyResultSync,
+    fs, path, console, WeeklyMode, WeeklyLedger, WeeklyReviewQueue, WeeklySiteBridge: Bridge, WeeklySiteCycle, WeeklyResultSync,
     sessionForDisk: (s) => JSON.parse(JSON.stringify(s)),
     backupSessionBeforeSave: () => {},
     SESSIONS_DIR: sessionsDir,

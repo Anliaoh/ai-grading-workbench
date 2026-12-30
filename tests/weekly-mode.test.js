@@ -25,6 +25,16 @@ test('一题的已提交数只推进自己进度，不借用别题记录', () =>
   assert.deepEqual(W.collectionState(q17, recs), { collected: 1, read: 76, total: 79, keepTail: 2, target: 77, ready: false });
 });
 
+test('周测：老师已定分待写回仍算已收，不因站点状态变成 unknown 退回“过卷中”', () => {
+  const q20 = { key: '20', no: '20', totalPapers: 3, keepTail: 1 };
+  const recs = [
+    { no: 'keep', paperKey: '20', siteSubmitState: 'submitted', siteSubmitted: true, collectCount: 1 },
+    { no: 'hard1', paperKey: '20', siteSubmitState: 'unknown', siteSubmitted: false, collectCount: { readCount: 2, confirmedAt: '2026-12-29T12:34:57.070Z' }, offlineState: 'graded', offlineScore: 3 },
+    { no: 'hard2', paperKey: '20', siteSubmitState: 'unknown', siteSubmitted: false, collectCount: { readCount: 3, confirmedAt: '2026-12-29T12:34:57.070Z' }, offlineState: 'graded', offlineScore: 5 }
+  ];
+  assert.deepEqual(W.collectionState(q20, recs), { collected: 3, read: 3, total: 3, keepTail: 1, target: 2, ready: true });
+});
+
 test('结果按题路由：题号错、卷号错、超满分都拒绝', () => {
   const q = W.normalizeWeeklyConfig({ enabled: true, questions }).questions[0];
   const own = { no: 'A1', paperKey: '17', paperTitle: '第17题' };

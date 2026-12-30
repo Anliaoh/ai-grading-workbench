@@ -43,7 +43,11 @@ let currentView = null;
 let running = false;
 const COLLECT_ACTION_KINDS = ['collected', 'collect-feeding', 'collect-running', 'collect-ready'];
 const WEEKLY_ACTION_KINDS = ['weekly-loading', 'weekly-error', 'weekly-collecting', 'weekly-dispatch',
-  'weekly-takeover', 'weekly-writing', 'weekly-writeback', 'weekly-reconcile', 'weekly-hard'];
+  'weekly-takeover', 'weekly-writing', 'weekly-writeback', 'weekly-reconcile', 'weekly-hard', 'weekly-review'];
+// 周测统一核对页：worker 会话仍是各题的 owner；这里只给当前父页面一份带归属的只读快照。
+// 核对/改分后写回子会话磁盘，但不切主进程 current session，老师始终留在同一张跨题清单。
+let weeklyReviewUi = null;
+let weeklyReviewLoading = false;
 let collectActionBusy = false;
 // 阶段主控：所有会动站点/会话状态的后台模块统一登记，由一个 tick 按当前阶段放行。
 // 解决历史问题：多个独立 setInterval 各自判断条件，在尾卷/回评/收集交界处同时抢同一张阅卷页。
@@ -1374,9 +1378,120 @@ async function fillThumbElement(el, rec, sid) {
   if (src && el.dataset.thumbKey === key) el.src = src;
 }
 
+// 周测统一核对页的只读投影。真实记录仍属于各题子会话；当前渲染层保留父会话身份，
+// 仅用这组 helper 把查看/确认/定分定向到记录的 owner，绝不切换主进程的当前会话。
+function weeklyReviewModeNow() { return !!(weeklyReviewUi && weeklyReviewUi.parentId); }
+function reviewItemKey(it) {
+  return weeklyReviewModeNow() && it && it.weeklyOwnerId
+    ? String(it.weeklyOwnerId) + '\n' + String(it.no || '') : String((it && it.no) || '');
+}
+function reviewOwnerPayload(it) {
+  if (!weeklyReviewModeNow() || !it || !it.weeklyOwnerId) return {};
+  return {
+    weeklyParentId: String(weeklyReviewUi.parentId), weeklyOwnerId: String(it.weeklyOwnerId),
+    weeklyFullScore: Number(it.weeklyFullScore) || 0, weeklyScoreStep: Number(it.weeklyScoreStep) || 0
+  };
+}
+function weeklyReviewRecord(it) {
+  return ((currentSession && currentSession.records) || []).find(r => r && String(r.no) === String(it && it.no)
+    && (!weeklyReviewModeNow() || String(r.weeklyOwnerId || '') === String(it.weeklyOwnerId || ''))) || {};
+}
+function applyWeeklyReviewSnapshot(res, keepKey = '') {
+  if (!weeklyReviewModeNow()) return;
+  const ui = weeklyReviewUi;
+  if (!res || res.ok !== true || String(res.sessionId || '') !== ui.parentId) {
+    toast('周测统一待办刷新失败：' + ((res && res.error) || '未知错误'), true);
+    return;
+  }
+  ui.counts = res.counts || {}; ui.queues = res.queues || {}; ui.byQuestion = res.byQuestion || [];
+  const recs = Array.isArray(res.records) ? res.records : [];
+  currentSession.records = recs;
+  currentView.auditPool = Array.isArray(ui.queues.audit) ? ui.queues.audit.map(String) : [];
+  const oldIndex = keepKey ? reviewItems.findIndex(it => reviewItemKey(it) === keepKey) : -1;
+  reviewItems = recs.map(reviewRecToItem);
+  reviewOnlyMode = true; reviewPickMode = false; reviewAllMode = false; reviewAuditMode = false;
+  reviewBlockerMode = false; reviewReadOnly = false; reviewPointTag = null;
+  reviewIndex = !reviewItems.length ? 0 : (oldIndex >= 0 ? Math.min(oldIndex, reviewItems.length - 1) : 0);
+}
+async function closeWeeklyReview() {
+  if (!weeklyReviewUi) return;
+  weeklyReviewUi = null;
+  focusedRubricOwnerKey = '';
+  const btn = $('btnGenHardOpinion'); if (btn) btn.hidden = false;
+  const sim = $('btnFindSimilar'); if (sim) { sim.hidden = false; sim.disabled = false; }
+  switchView('dashboard');
+  // 投影期间 refreshSession 被拦住，免得后台快照把子会话记录覆盖回父任务。
+  // 关闭时先恢复父任务自己的会话与视图，再刷新统计；否则工作台会继续拿投影的 records 算账。
+  try { await refreshSession(); } catch (e) {}
+  try { await refreshStats(true); } catch (e) {}
+  updateStartButton();
+}
+async function refreshWeeklyReview(keepKey = '') {
+  if (!weeklyReviewModeNow()) return false;
+  const parentId = weeklyReviewUi.parentId;
+  weeklyReviewLoading = true;
+  try {
+    const res = await window.api.weeklyReviewSnapshot({ parentId });
+    if (!weeklyReviewModeNow() || weeklyReviewUi.parentId !== parentId) return false;
+    applyWeeklyReviewSnapshot(res, keepKey);
+    return res && res.ok === true;
+  } catch (e) {
+    toast('周测统一待办刷新失败：' + ((e && e.message) || String(e)), true);
+    return false;
+  } finally { weeklyReviewLoading = false; }
+}
+
+// 父任务统一核对入口：只拉待老师处理的投影记录，不切换主进程/当前会话，也不动尾卷租约。
+// 没有待办时留在父任务工作台；有则进原版核对页，后续上一份/下一份/直接点卷号都在这张清单里。
+let weeklyReviewOpenBusy = false;
+async function openWeeklyReviewUnified(startKey = '') {
+  if (!weeklyParentNow() || !window.api.weeklyReviewSnapshot) return false;
+  if (weeklyReviewOpenBusy) return false;
+  const parentId = String(currentSession.id || '');
+  weeklyReviewOpenBusy = true;
+  try {
+    let res = null;
+    try { res = await window.api.weeklyReviewSnapshot({ parentId }); } catch (e) { res = { ok: false, error: (e && e.message) || String(e) }; }
+    if (!currentSession || String(currentSession.id || '') !== parentId || !weeklyParentNow()) return false;
+    if (!res || res.ok !== true) {
+      toast('读取周测统一待办失败：' + ((res && res.error) || '未知错误'), true, 8000);
+      return false;
+    }
+    if (!Array.isArray(res.records) || !res.records.length) {
+      toast('周测各题目前没有待你处理的卷；需要继续批改或写回时，用右边主按钮', false, 5000);
+      return false;
+    }
+    // 统一待办只读投影；不继承普通尾卷直判的租约与自动换卷状态。
+    try { if (typeof TailLease !== 'undefined' && TailLease.reset) TailLease.reset(); } catch (e) {}
+    // 进入前先定格归属；快照渲染失败时不在父会话上留下半开的核对模式。
+    weeklyReviewUi = { parentId, counts: {}, queues: {}, byQuestion: [], startKey: String(startKey || '') };
+    try {
+      applyWeeklyReviewSnapshot(res, String(startKey || ''));
+    } catch (e) {
+      weeklyReviewUi = null;
+      toast('展开周测统一待办失败：' + ((e && e.message) || String(e)), true, 8000);
+      return false;
+    }
+    if ($('reviewTitle')) $('reviewTitle').textContent = '周测统一待办（全部题目）';
+    if ($('view-review')) $('view-review').classList.remove('readonly');
+    switchView('review');
+    renderReviewItem();
+    focusWeeklyRubricForCurrent();
+    const kinds = weeklyReviewUi.queues && typeof weeklyReviewUi.queues === 'object' ? weeklyReviewUi.queues : {};
+    const names = { hard: '难卷', recheck: '二评', audit: '抽检', tail: '尾卷' };
+    const parts = Object.keys(names).filter(k => res.counts && Number(res.counts[k]) > 0).map(k => `${names[k]} ${Number(res.counts[k])} 份`);
+    toast(`周测统一待办已打开：${parts.join('、') || (res.records.length + ' 份')}；全部题目都在这一张清单里`, false, 5000);
+    return true;
+  } finally {
+    weeklyReviewOpenBusy = false;
+    try { updateStartButton(); } catch (e) {}
+  }
+}
+
 // ---------- 会话与工作台 ----------
 async function refreshSession() {
-
+  // 统一待办显示的是子会话记录的只读投影；后台刷新不得把它覆盖成父任务的空记录。
+  if (weeklyReviewModeNow()) return;
   const r = await window.api.sessionSummary();
 
   // sessionSummary 是大包，可能比后来的几轮轻量统计更晚返回。旧 revision 只能丢弃，
@@ -2722,7 +2837,7 @@ async function waitReviewScoreAfterSubmit(rowId, wantScore, timeoutMs, readAhead
     error: '回评后分值未确认'
   };
 }
-async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint, autoRescore = false, readAheadSecrets = [], prelocated = null) {
+async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint, autoRescore = false, readAheadSecrets = [], prelocated = null, ownerScope = null) {
   let silentOn = false;
   try {
     // 静默模式：整个回评链路都在后台受控窗口执行，老师桌面上不出现网站窗口
@@ -2741,7 +2856,7 @@ async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint, autoRes
           return { ok: false, code: 'identity-api-missing', error: '回写身份核对接口未加载，已禁止按旧行号猜着改分；请更新并重启软件' };
         }
         // 目标学生由主进程从记录的交卷时绑定身份决定；已阅数/本地序号不再参与。
-        const zx = await window.api.siteZhixueReview({ no, score, autoRescore: !!autoRescore });
+        const zx = await window.api.siteZhixueReview({ no, score, autoRescore: !!autoRescore, ...(ownerScope || {}) });
         if (zx && zx.handled) return zx;
         return { ok: false, code: 'identity-review-unhandled', error: '智学网回评未通过身份核对入口处理，已停止，未改动分数' };
       }
@@ -3016,16 +3131,26 @@ function queuesForOfflineWrite(rec) {
 }
 
 // 提交一份核对决定：AI分通过只确认本地；教师改分要先跳到对应答题卡核对卷号再提交
-async function applyDecision(no, act, scoreOverride, teacherComment = '', annotations = [], all = false, pointTag = null) {
-  if (!viewedItems.has(no)) { toast('请先在核对窗口查看这份原卷', true); return false; }
-  const rec = (currentSession.records || []).find(r => r.no === no) || {};
+async function applyDecision(no, act, scoreOverride, teacherComment = '', annotations = [], all = false, pointTag = null, owner = null) {
+  const itemKey = weeklyReviewModeNow() && owner && owner.weeklyOwnerId ? String(owner.weeklyOwnerId) + '\n' + String(no) : String(no);
+  if (!viewedItems.has(itemKey)) { toast('请先在核对窗口查看这份原卷', true); return false; }
+  const scoped = !!(weeklyReviewModeNow() && owner && owner.weeklyOwnerId);
+  const rec = (currentSession.records || []).find(r => r && String(r.no) === String(no)
+    && (!scoped || String(r.weeklyOwnerId || '') === String(owner.weeklyOwnerId))) || {};
+  const scope = scoped ? reviewOwnerPayload(rec) : null;
+  const fullScore = scoped ? Number(owner.weeklyFullScore) || 0 : 0;
+  const scoreStep = scoped ? (Number(owner.weeklyScoreStep) || 1) : cfg.scoreStep;
+  const clampForRec = v => {
+    if (!scoped) return clampMaxScore(v);
+    return fullScore > 0 ? Math.min(Number(v), fullScore) : Number(v);
+  };
   let score;
   if (act === 'confirm') {
     score = rec.aiScore != null ? Number(rec.aiScore) : NaN;
   } else {
     score = Number(scoreOverride);
     if (!Number.isFinite(score)) { toast('请填写教师分数', true); return false; }
-    score = clampMaxScore(roundStep(score, cfg.scoreStep));
+    score = clampForRec(roundStep(score, scoreStep));
   }
   if (!Number.isFinite(score)) { toast('AI 没有给出分数，难卷请用教师打分', true); return false; }
 
@@ -3038,7 +3163,7 @@ async function applyDecision(no, act, scoreOverride, teacherComment = '', annota
       submitted = `已记下教师分 ${score} 分，已加入待回写队列，将由软件按顺序录入网站；`;
     } else {
       // F281（2026-12-10 假成功bug）：不能拿本地分当网站分跳过提交；必须回读确认。
-      const reviewed = await siteReviewRescore(no, score, rec);
+      const reviewed = await siteReviewRescore(no, score, rec, undefined, undefined, undefined, undefined, undefined, scope);
       if (!reviewed.ok) { toast(reviewed.error, true); return false; }
       submitted = `已通过网站回评将 ${score} 分改到答题卡 ${no}；`;
     }
@@ -3046,8 +3171,8 @@ async function applyDecision(no, act, scoreOverride, teacherComment = '', annota
   // 已直接回评的卷传 siteReviewed:true；待写队列里的难卷不传，让主进程保持 GRADED+offlineScore。
   // 两条路都保存教师意见、标注、闸门状态和新意见复核标记。
   const r = act === 'confirm'
-    ? await window.api.sessionConfirm({ no, teacherComment, annotations, all, pointTag })
-    : await window.api.sessionReviewScore({ no, score, reason: '教师看原卷后核对改分', teacherComment, annotations, all, pointTag,
+    ? await window.api.sessionConfirm({ no, teacherComment, annotations, all, pointTag, ...(scope || {}) })
+    : await window.api.sessionReviewScore({ no, score, reason: '教师看原卷后核对改分', teacherComment, annotations, all, pointTag, ...(scope || {}),
         siteReviewed: !queuedForWrite });
   if (!r.ok) { toast(r.error, true); return false; }
   // F224（老师要求）：三类改分（核对卷/难卷/尾卷）产生判例导致的复核，都要明确提醒进二评，
@@ -3056,7 +3181,8 @@ async function applyDecision(no, act, scoreOverride, teacherComment = '', annota
     ? `；已标出 ${r.feedbackCount} 份同类卷待按判例复核——请重开 WorkBuddy 会话进二评，由新子代理复核（软件不会自己改分）`
     : '';
   toast(submitted + (act === 'confirm' ? '已确认，没问题' : queuedForWrite ? '正在排队' : '已按教师分通过') + fbTip, false, r.feedbackCount ? 8000 : undefined);
-  await refreshSession();
+  if (scoped) { await refreshWeeklyReview(itemKey); renderReviewItem(); focusWeeklyRubricForCurrent(); }
+  else await refreshSession();
   return true;
 }
 
@@ -3234,11 +3360,12 @@ function sliceRubricForAssignment(raw, assign) {
 // offline/rubric.json 里是软件已按当前题号裁剪好的评分细则；核对页优先用它，
 // 而不是上传的转抄图片全文（整页答案表）再自己裁。缓存起来，进入核对页前 load 一次。
 let focusedRubricCache = null;
-async function loadFocusedRubric() {
+let focusedRubricOwnerKey = '';
+async function loadFocusedRubric(owner = null) {
   focusedRubricCache = null;
   try {
     if (!window.api.offlineRubricRead) return;
-    const r = await window.api.offlineRubricRead();
+    const r = await window.api.offlineRubricRead(owner && owner.weeklyOwnerId ? owner : undefined);
     if (r && r.ok && r.source === 'workbuddy-ai' && !r.unfocused && String(r.rubric || '').trim()) {
       focusedRubricCache = {
         rubric: String(r.rubric), images: Array.isArray(r.images) ? r.images : [],
@@ -3248,6 +3375,22 @@ async function loadFocusedRubric() {
       focusedRubricCache = { pending: true, message: String(r.message || 'AI 主控正在核对原答案，自动整理本题标准答案与评分要点…') };
     }
   } catch (e) {}
+}
+
+// 统一清单可跨 19/20/21 题，各题满分、步长和评分标准不同；切换当前卷时按归属题重读。
+function focusWeeklyRubricForCurrent() {
+  if (!weeklyReviewModeNow()) return;
+  const it = reviewCurrent();
+  const key = it ? String(it.weeklyOwnerId || '') : '';
+  focusedRubricOwnerKey = key;
+  focusedRubricCache = null;
+  renderReviewRubric();
+  if (!it || !key) return;
+  loadFocusedRubric(reviewOwnerPayload(it)).then(() => {
+    if (!weeklyReviewModeNow() || focusedRubricOwnerKey !== key) return;
+    const now = reviewCurrent();
+    if (now && String(now.weeklyOwnerId || '') === key) renderReviewRubric();
+  }).catch(() => {});
 }
 
 // 核对窗口里展示评分标准，方便老师对照原卷核对/改分；同类卷页复用同一套渲染
@@ -3365,7 +3508,11 @@ function reviewRecToItem(r) {
     resolved: !!r.allReviewed || !!r.reviewedAt, needsRecheck: !!r.needsRecheck,
     feedbackComment: r.feedbackComment || '', doubt: r.offlineDoubt || r.recheckDoubt || '',
     hardOpinion: r.hardOpinion || '',
-    hasBoxes: Array.isArray(r.annotations) && r.annotations.length > 0
+    hasBoxes: Array.isArray(r.annotations) && r.annotations.length > 0,
+    weeklyOwnerId: r.weeklyOwnerId || '', weeklyParentId: r.weeklyParentId || '',
+    weeklyQuestionNo: r.weeklyOwnerQuestionNo || '', weeklyFullScore: r.weeklyFullScore || 0,
+    weeklyScoreStep: r.weeklyScoreStep || 0, reviewQueues: Array.isArray(r.reviewQueues) ? r.reviewQueues : [],
+    reviewKey: r.weeklyOwnerId ? String(r.weeklyOwnerId) + '\n' + String(r.no || '') : String(r.no || '')
   };
 }
 
@@ -3939,6 +4086,7 @@ function openReview(startNo, all = false, onlyNos = null, pick = false, pointTag
 // 「改完某一种卷中途退出核对页，则变成当时对应的按钮」——switchView 本身不刷按钮，
 // 所以这里补一次 refreshStats + updateStartButton，否则退出来还写着进去前那一类的文案。
 function closeReview() {
+  if (weeklyReviewModeNow()) { closeWeeklyReview(); return; }
   // 老师离开核对页后，尾卷阶段不再独占站点。否则提交后网站没自动换卷、或老师手动
   // 关闭核对页时，reviewTailMode/tailDirectLoop 会一直为真，普通回评队列被迫让路，
   // 最后一份教师分就会永远停在“待回写”。
@@ -4123,6 +4271,10 @@ function renderCommentLog(rec, item) {
   if (!all.length && !pending) { box.hidden = true; box.innerHTML = ''; return; }
   box.hidden = false;
   const rows = [];
+  // 周测统一页的判例来自不同题目子会话：同一个题号在不同题里可能重复，且撤销/改意见要跨会话回退
+  // 分数、判例库、网站回评，不能按裸 no 操作当前会话（父会话里没有这份卷）。统一页先不提供这两个按钮；
+  // 需要撤销时到对应题目子会话的“历史记录”里处理。
+  const weeklyUnified = weeklyReviewModeNow();
   if (pending) {
     // 这条来自 feedback 链路（或同类卷批量标记），结构上原本没有撤销按钮；
     // 撤回只清标记、不动分数，避免老师填错意见后无从下手。
@@ -4139,8 +4291,8 @@ function renderCommentLog(rec, item) {
       <span class="rl-tag">老师补充</span>
       ${pendPt ? `<span class="rl-tag">针对 ${esc(pendPt)}</span>` : ''}
       <span class="rl-text">${esc(pending)}${aiLine}<span class="rl-flag">待按此复核${caseText}</span></span>
-      <button class="btn tiny ghost rl-undo" data-fbedit="${noAttr}" title="就地改这条意见，分数和待复核标记都不动">改</button>
-      <button class="btn tiny ghost rl-undo" data-fbundo="${noAttr}" title="撤回这条判例：意见、得分点、判例副作用一起收回，按它改过的同类卷标待重判">撤回判例</button>
+      ${weeklyUnified ? '<span class="rl-flag">请到该题子会话处理此意见</span>' : `<button class="btn tiny ghost rl-undo" data-fbedit="${noAttr}" title="就地改这条意见，分数和待复核标记都不动">改</button>
+      <button class="btn tiny ghost rl-undo" data-fbundo="${noAttr}" title="撤回这条判例：意见、得分点、判例副作用一起收回，按它改过的同类卷标待重判">撤回判例</button>`}
     </div>`);
   }
   all.forEach((l, i) => {
@@ -4152,7 +4304,7 @@ function renderCommentLog(rec, item) {
     }
     const scoreText = l.score == null ? '难卷' : `${l.score} 分`;
     const undone = !!l.undone;
-    const canUndo = i === 0 && !undone;
+    const canUndo = i === 0 && !undone && !weeklyUnified;
     // 最新一条对应的就是 record 上那个点位；旧的日志没存，不硬猜
     const rowPt = i === 0 && rec ? pointTagText(rec.teacherPoint) : '';
     rows.push(`<div class="rl-item${undone ? ' rl-undone' : ''}">
@@ -4163,7 +4315,7 @@ function renderCommentLog(rec, item) {
       ${canUndo ? `<button class="btn tiny ghost rl-undo" data-undo="${esc(rec.no || '')}" title="撤回这条判例：分数、意见、得分点、判例副作用一起收回，当场写回网站">撤回判例</button>` : (undone ? '<span class="rl-flag">已撤回</span>' : '')}
     </div>`);
   });
-  box.innerHTML = `<div class="rl-head">已提交判例 · 最新在上，可撤回最近一条（改分 + 意见 + 得分点一起撤）</div>` + rows.join('');
+  box.innerHTML = `<div class="rl-head">${weeklyUnified ? '已提交判例 · 最新在上（周测统一页暂不支持改意见或撤销；需要时请到对应题目子会话的“历史记录”处理）' : '已提交判例 · 最新在上，可撤回最近一条（改分 + 意见 + 得分点一起撤）'}</div>` + rows.join('');
 }
 
 // 撤销最近一次提交：先把网站回评改回提交前的分数，成功后才回退本地
@@ -4253,15 +4405,21 @@ function renderReviewCaseList(activeNo) {
   if (!list) return;
   if (!reviewOnlyMode || !reviewItems.length) { list.hidden = true; return; }
   list.hidden = false;
-  if ($('reviewCaseListTitle')) $('reviewCaseListTitle').textContent = reviewBlockerMode ? '待处理清单' : (reviewAuditMode ? '抽检清单' : '难卷清单');
+  if ($('reviewCaseListTitle')) $('reviewCaseListTitle').textContent = weeklyReviewModeNow() ? '周测统一待办（全部题目）' : (reviewBlockerMode ? '待处理清单' : (reviewAuditMode ? '抽检清单' : '难卷清单'));
   if ($('reviewCaseListCount')) $('reviewCaseListCount').textContent = `共 ${reviewItems.length} 份`;
   const items = $('reviewCaseListItems');
   if (!items) return;
+  const activeItem = reviewCurrent();
   items.innerHTML = reviewItems.map(it => {
     const done = !!it.resolved && !it.needsRecheck;
-    const cls = ['review-case-chip', it.no === activeNo ? 'active' : '', done ? 'done' : ''].filter(Boolean).join(' ');
-    const tip = it.hardOpinion ? 'AI 已给辅助意见' : (it.hard ? 'AI 判不了' : '有新批改意见');
-    return `<button class="${cls}" data-case-no="${esc(it.no)}" title="${tip}">${esc(simShortNo(it.no))}${done ? ' ✓' : ''}</button>`;
+    const active = weeklyReviewModeNow()
+      ? !!(activeItem && reviewItemKey(it) === reviewItemKey(activeItem))
+      : it.no === activeNo;
+    const cls = ['review-case-chip', active ? 'active' : '', done ? 'done' : ''].filter(Boolean).join(' ');
+    const qtag = weeklyReviewModeNow() ? `第${esc(it.weeklyQuestionNo)}题 · ` : '';
+    const kinds = weeklyReviewModeNow() ? (it.reviewQueues || []).map(k => ({ hard: '难卷', recheck: '二评', audit: '抽检', tail: '尾卷' }[k] || k)).join('/') : '';
+    const tip = weeklyReviewModeNow() ? (kinds || '周测待办') : (it.hardOpinion ? 'AI 已给辅助意见' : (it.hard ? 'AI 判不了' : '有新批改意见'));
+    return `<button class="${cls}" data-case-no="${esc(it.no)}" data-case-key="${esc(reviewItemKey(it))}" title="${tip}">${qtag}${esc(simShortNo(it.no))}${kinds ? ' · ' + esc(kinds) : ''}${done ? ' ✓' : ''}</button>`;
   }).join('');
 }
 
@@ -4274,13 +4432,16 @@ function renderHardOpinionBox(rec, hard) {
   if (!show) return;
   const text = $('reviewAiOpinionText');
   if (text) {
+    const weekly = weeklyReviewModeNow();
     text.textContent = opinion
       ? `${opinion}${rec.hardOpinionPossibleScore != null ? `\n倾向分数：${rec.hardOpinionPossibleScore} 分（仅供参考，分数由你定）` : ''}`
-      : `${String(rec.offlineDoubt || rec.reason || rec.recheckDoubt || 'AI 未能唯一确定给分')}\n可以点「生成意见」让 AI 再看一遍原卷，给你一份辅助判卷意见；它不会改分。`;
+      : `${String(rec.offlineDoubt || rec.reason || rec.recheckDoubt || 'AI 未能唯一确定给分')}\n${weekly
+        ? '请对照本题评分标准、官方答案和原卷逐点评分；分数只由老师确定。'
+        : '可以点「生成意见」让 AI 再看一遍原卷，给你一份辅助判卷意见；它不会改分。'}`;
   }
   const btn = $('btnGenHardOpinion');
   if (btn) {
-    btn.hidden = reviewReadOnly;
+    btn.hidden = reviewReadOnly || weeklyReviewModeNow();
     btn.textContent = opinion ? '重生成意见' : '生成意见';
   }
 }
@@ -4288,8 +4449,8 @@ function renderHardOpinionBox(rec, hard) {
 function renderReviewItem() {
   const item = reviewCurrent();
   if (!item) return;
-  const rec = ((currentSession && currentSession.records) || []).find(r => r.no === item.no) || {};
-  viewedItems.add(item.no);
+  const rec = weeklyReviewRecord(item);
+  viewedItems.add(reviewItemKey(item));
   // 尾卷是一卷一阅：列表里只放「已经判好、等老师放行」的那几份，所以一判好就只有 1 份，
   // 顶栏写成 1 / 1 老师会以为尾卷只剩一份（2026-12-03 08:51 截图问的就是这个）。
   // F193（老师 2026-12-09 12:32「数量没和尾卷对应上」）：直判模式下分母不能用写死的 12——
@@ -4325,9 +4486,13 @@ function renderReviewItem() {
     const siteDone = Number((currentView && currentView.siteDone) || 0);
     const localDone = Number((currentView && currentView.localDone) || 0);
     const gap = Math.max(0, siteDone - localDone);
-    $('reviewScope').textContent = `本次记录 ${localDone} · 网站已阅 ${siteDone}/${Number((currentView && currentView.total) || 0)}${gap ? `（差 ${gap} 份，网站已阅含外部或历史占位记录）` : ''}${item.needsRecheck ? ' · 需按新意见复核' : ''}`;
+    $('reviewScope').textContent = weeklyReviewModeNow()
+      ? `全部题目共 ${reviewItems.length} 份待办 · 当前第${item.weeklyQuestionNo}题 · 不切换子会话`
+      : `本次记录 ${localDone} · 网站已阅 ${siteDone}/${Number((currentView && currentView.total) || 0)}${gap ? `（差 ${gap} 份，网站已阅含外部或历史占位记录）` : ''}${item.needsRecheck ? ' · 需按新意见复核' : ''}`;
   }
-  $('reviewNo').textContent = String(item.no);
+  $('reviewNo').textContent = weeklyReviewModeNow()
+    ? `第${item.weeklyQuestionNo}题 · ${item.no} · ${(item.reviewQueues || []).map(k => ({ hard: '难卷', recheck: '二评', audit: '抽检', tail: '尾卷' }[k] || k)).join('/')}`
+    : String(item.no);
   $('reviewAi').textContent = item.aiScore == null ? '—（难卷）' : String(item.aiScore);
   // 归档只读：打分框被隐藏，教师分要在右侧明确显示，不能让老师看不到最终结果
   if ($('archiveScoreLine')) {
@@ -4338,7 +4503,7 @@ function renderReviewItem() {
   // 理由已由 F158 要求逐点写「学生写了什么→得/不得分原因」，不需要再列 got/max。
   $('reviewReason').textContent = String(item.reason || rec.reason || '').trim() || 'AI 判断';
   $('reviewImg').src = item.image || rec.image || '';
-  if (!item.image && !rec.image) fillImageElement($('reviewImg'), rec);
+  if (!item.image && !rec.image) fillImageElement($('reviewImg'), rec, item.weeklyOwnerId || undefined);
   draftAnnotations = Array.isArray(rec.annotations) ? rec.annotations.map(a => ({ ...a })) : [];
   renderAnnotations(draftAnnotations);
   // 已提交的意见不再回填输入框（避免误以为没提交），记录统一显示在下方
@@ -4376,8 +4541,9 @@ function renderReviewItem() {
   // 打分框一律是**整卷总分**：网站回评只认整卷分，
   // 只有「同类卷」列表上的分数才是这一空的得分（老师 14:4x 纠正：只改列表，不动这里）。
   const scoreInput = $('reviewScore');
-  scoreInput.removeAttribute('max');
-  scoreInput.step = '0.5';
+  if (weeklyReviewModeNow() && Number(item.weeklyFullScore) > 0) scoreInput.max = String(item.weeklyFullScore);
+  else scoreInput.removeAttribute('max');
+  scoreInput.step = weeklyReviewModeNow() && Number(item.weeklyScoreStep) > 0 ? String(item.weeklyScoreStep) : '0.5';
   if (item.placeholder) {
     scoreInput.value = '';
     scoreInput.placeholder = PLACEHOLDER_MARK;
@@ -4387,13 +4553,18 @@ function renderReviewItem() {
     scoreInput.placeholder = '';
     scoreInput.title = '';
   }
-  if ($('reviewScoreLabel')) $('reviewScoreLabel').textContent = '教师打分';
+  if ($('reviewScoreLabel')) $('reviewScoreLabel').textContent = weeklyReviewModeNow()
+    ? `教师打分（满分 ${item.weeklyFullScore || '—'} 分）` : '教师打分';
   if ($('reviewScoreOk')) $('reviewScoreOk').textContent = '按此分通过';
   if ($('reviewTip')) {
     $('reviewTip').textContent = reviewReadOnly
       ? '本任务已归档（只读）：左边是原卷与得分点红框，右边是 AI 分、判断理由和教师意见。可以上一份/下一份查看，改分、回评、标注、找同类卷等操作已关闭。'
-      : '没问题的卷不用改，点「没问题」确认；有问题或要改分数，填教师分走网站回评。提交后意见进下面的记录，填错了点「撤回判例」会把分数、意见、得分点一起收回并同步到网站。同一条意见涉及多份卷时，点「找同类卷」把这些卷一次找出来批量改分。选完自动切下一份，随时可回看重改。';
+      : (weeklyReviewModeNow()
+        ? '这里汇总周测全部题目的待办。难卷填本题教师分后点「按此分通过」，会记回对应子任务并按原流程写回网站；二评核对后点「没问题」或改分提交。提交后自动留在此清单并切到下一份，不会跳去子会话。'
+        : '没问题的卷不用改，点「没问题」确认；有问题或要改分数，填教师分走网站回评。提交后意见进下面的记录，填错了点「撤回判例」会把分数、意见、得分点一起收回并同步到网站。同一条意见涉及多份卷时，点「找同类卷」把这些卷一次找出来批量改分。选完自动切下一份，随时可回看重改。');
   }
+  const simBtn = $('btnFindSimilar');
+  if (simBtn) simBtn.hidden = weeklyReviewModeNow();
   const hard = !!(item.hard || item.aiScore == null || rec.offlineState === 'undecided');
   // 老师 2026-12-04 14:19：尾卷点「没问题」或提交分数后，确认按钮不能再按——
   // 不能再按出下一份卷的进度态（判卷中/正在标注得分点）。已确认就锁住两个确认按钮，
@@ -4451,6 +4622,25 @@ function bindBusy(id, fn, busyText) {
   };
 }
 
+async function weeklyReviewDecide(act, item, override, comment) {
+  const owner = reviewOwnerPayload(item);
+  const key = reviewItemKey(item);
+  const ok = await applyDecision(item.no, act, override, comment, draftAnnotations, false, null, owner);
+  if (!ok) return;
+  if ($('teacherComment')) $('teacherComment').value = '';
+  if (!weeklyReviewModeNow()) return;
+  if (!reviewItems.length) {
+    toast('周测跨题待办已全部处理完；已保存的成绩由软件自动写回，不需要再切子会话', false, 8000);
+    await refreshStats(true);
+    closeReview();
+    updateStartButton();
+    return;
+  }
+  renderReviewItem();
+  const left = weeklyReviewUi && weeklyReviewUi.counts ? Number(weeklyReviewUi.counts.total || reviewItems.length) : reviewItems.length;
+  toast(`已保存，仍留在周测统一待办；还剩 ${left} 份，已自动跳到下一份`, false, 5000);
+}
+
 async function reviewDecide(act) {
   if (reviewReadOnly) { toast('本任务已归档，不能改分或回评', true); return; }
   const item = reviewCurrent();
@@ -4462,6 +4652,7 @@ async function reviewDecide(act) {
     override = Number(raw);
   }
   const comment = ($('teacherComment') && $('teacherComment').value || '').trim();
+  if (weeklyReviewModeNow()) return weeklyReviewDecide(act, item, override, comment);
   // F178：老师直判尾卷——走专用提交（直接交网站，不依赖主控/AI/回评路径）
   if (item.tailDirect && act === 'correct') {
     if (TailLease.recovering) { toast('正在重新抓取尾卷，请稍候…'); return; }
@@ -4584,6 +4775,7 @@ function reviewGo(delta) {
   if (next < 0 || next >= reviewItems.length) return;
   reviewIndex = next;
   renderReviewItem();
+  focusWeeklyRubricForCurrent();
 }
 
 // 核对页快速跳转：卷号 / 密号 / 第几份；只切换显示，不提交、不改分
@@ -4621,6 +4813,7 @@ function reviewJump() {
   if (idx < 0) { toast('没有找到这份答卷', true); return; }
   reviewIndex = idx;
   renderReviewItem();
+  focusWeeklyRubricForCurrent();
   if (input) input.value = '';
   toast(`已跳到第 ${idx + 1} 份`);
 }
@@ -7824,7 +8017,11 @@ function paintWeeklyParentChrome() {
   const overall = plan.overall || {};
   const sumTotal = lanes.reduce((a, l) => a + (Number(l.totalPapers) || 0), 0);
   const scored = Math.max(0, Number(overall.scored) || 0);
-  const hard = Math.max(0, Number(overall.undecided) || 0);
+  const reviewCounts = plan.review && plan.review.counts ? plan.review.counts : null;
+  const hard = reviewCounts ? Math.max(0, Number(reviewCounts.hard) || 0) : Math.max(0, Number(overall.undecided) || 0);
+  const reviewTodoTotal = reviewCounts
+    ? ['hard', 'recheck', 'audit', 'tail'].reduce((a, k) => a + Math.max(0, Number(reviewCounts[k]) || 0), 0)
+    : hard;
   const pendingWrite = Math.max(0, Number(overall.pending) || 0);
   const written = Math.max(0, Number(overall.written) || 0);
   const writeTotal = written + pendingWrite;
@@ -7864,8 +8061,8 @@ function paintWeeklyParentChrome() {
   const none = $('todoNone');
   if (none) {
     none.hidden = false;
-    none.textContent = hard > 0
-      ? `有 ${hard} 份难卷待你定分；请到对应题目的会话里处理，点右边主按钮可重新复制周测口令`
+    none.textContent = reviewTodoTotal > 0
+      ? `有 ${reviewTodoTotal} 份周测待办（难卷、二评、抽检、尾卷）待你处理；点右边主按钮在这张统一核对页逐份看，不用切子会话`
       : '没有要你动手的，点右边主按钮继续批改就行';
   }
   const offline = $('todoOffline');
@@ -8465,6 +8662,7 @@ function mainButtonText(act) {
     case 'weekly-writeback': return `写回 ${act.n || 0} 份成绩到智学网`;
     case 'weekly-reconcile': return `对账 ${act.n || 0} 份回写未确认成绩`;
     case 'weekly-hard': return `处理 ${act.n || 0} 份难卷（去对应题目子会话）`;
+    case 'weekly-review': return `处理 ${act.n || 0} 份周测待办（全部题目）`;
     // F148：API 模式全程没有 WB 主控任务，不显示「复制指令开新会话续批」
     default: return apiModeNow()
       ? 'API 批改中（核对页确认即可，无需 WorkBuddy）'
@@ -8524,6 +8722,14 @@ function mainButtonTip(act) {
     case 'weekly-writeback': return `AI 已判出 ${act.n} 份待写回成绩。点这里先只读对账未确认回执，再经智学网回评通道逐份写回并回读确认；写回成功后会自动更新各题子任务的已写回记录，没确认的不会算已写回`;
     case 'weekly-reconcile': return `有 ${act.n} 份此前回写回执未确认。点这里只读回读智学网阅卷记录表：确认已到账才记账，确认没有该行才重新排队；不会重复提交未知结果`;
     case 'weekly-hard': return `周测还有 ${act.n} 份 AI 判不了的难卷，只有老师能定分，不会发给网站。请到对应题目的子会话里逐份定分；已写回的成绩会自动同步回子任务记录`;
+    case 'weekly-review': {
+      const bits = [];
+      if (act.hard) bits.push(`难卷 ${act.hard}`);
+      if (act.recheck) bits.push(`二评 ${act.recheck}`);
+      if (act.audit) bits.push(`抽检 ${act.audit}`);
+      if (act.tail) bits.push(`尾卷 ${act.tail}`);
+      return `周测全部题目共有 ${act.n} 份待老师处理（${bits.join('、') || '统一待办'}）。点这里在同一张核对页逐份看原卷、定分或核对，点卷号可跨题跳转；提交后留在清单自动切下一份，不再跳去对应子会话`;
+    }
     // F148：API 模式不提示复制主控指令
     default: return apiModeNow()
       ? 'API 内置 AI 批改中，无需复制指令或重开 WorkBuddy；用工作台的暂停/结束按钮控制'
@@ -8805,6 +9011,10 @@ async function mainAction() {
   }
   if (act.kind === 'weekly-hard') {
     if (typeof openWeeklyHardReview === 'function') openWeeklyHardReview();
+    return;
+  }
+  if (act.kind === 'weekly-review') {
+    if (typeof openWeeklyReviewUnified === 'function') await openWeeklyReviewUnified();
     return;
   }
   // 核对/难卷只是打开本地已收到的卷，绝不能顺手 wakeWorkbuddy：
@@ -9327,14 +9537,21 @@ function renderTodoBar() {
   // 周测父任务：难卷保存在对应题目的子会话里。父页仍复用原版「难卷 N 份」待办胶囊，
   // 但数字取周测计划各题合计，点击后按题打开子会话的定分页（不是让老师自己去历史记录里找）。
   const weeklyParentTodo = (typeof weeklyParentNow === 'function' && !!weeklyParentNow());
-  const weeklyHardN = weeklyParentTodo && weeklyParentPlan && weeklyParentPlan.ok === true
-    ? Math.max(0, Number(weeklyParentPlan.overall && weeklyParentPlan.overall.undecided) || 0) : 0;
+  const weeklyReviewCounts = weeklyParentTodo && weeklyParentPlan && weeklyParentPlan.ok === true && weeklyParentPlan.review
+    ? weeklyParentPlan.review.counts : null;
+  const weeklyCount = (k) => Math.max(0, Number(weeklyReviewCounts && weeklyReviewCounts[k]) || 0);
+  const weeklyHardN = weeklyReviewCounts
+    ? weeklyCount('hard')
+    : (weeklyParentTodo && weeklyParentPlan && weeklyParentPlan.ok === true
+      ? Math.max(0, Number(weeklyParentPlan.overall && weeklyParentPlan.overall.undecided) || 0) : 0);
+  const weeklyReviewN = weeklyReviewCounts
+    ? ['hard', 'recheck', 'audit', 'tail'].reduce((a, k) => a + weeklyCount(k), 0) : 0;
   const items = v ? [
-    { kind: 'review', el: 'todoReview', n: reviewTodoN },
+    { kind: 'review', el: 'todoReview', n: weeklyParentTodo && weeklyReviewCounts ? weeklyReviewN : reviewTodoN, weeklyAll: !!(weeklyParentTodo && weeklyReviewCounts) },
     // 「未给分归类」是分类入口，不是催办：老师想看就看，不看不影响批改
-    { kind: 'classify', el: 'todoClassify', n: Number(v.classifyGroups || 0), entry: true },
-    { kind: 'judge', el: 'todoJudge', n: weeklyParentTodo ? weeklyHardN : Number(v.pendingJudgement || 0), weeklyParent: weeklyParentTodo },
-    { kind: 'tail', el: 'todoTail', n: tailTodoN }
+    { kind: 'classify', el: 'todoClassify', n: weeklyParentTodo ? 0 : Number(v.classifyGroups || 0), entry: true },
+    { kind: 'judge', el: 'todoJudge', n: weeklyParentTodo ? 0 : Number(v.pendingJudgement || 0), weeklyParent: weeklyParentTodo },
+    { kind: 'tail', el: 'todoTail', n: weeklyParentTodo ? 0 : tailTodoN }
     // 2026-12-05：去掉「复核 N 份」pill——日常同类卷复核是后台活，不占催办入口（老师 12-03 口径）。
     // 复核入口保留在核对页/日志里可看。
     // 老师 2026-12-03 20:35 去掉「同步」pill；21:00 去掉「看改分」pill——
@@ -9343,6 +9560,11 @@ function renderTodoBar() {
   let any = false;
   items.forEach(it => {
     const pill = bar.querySelector(`[data-todo="${it.kind}"]`);
+    if (pill && it.kind === 'review') {
+      pill.innerHTML = it.weeklyAll
+        ? `周测待办 <b id="todoReview">${it.n}</b> 份`
+        : '抽检 <b id="todoReview">0</b> 份';
+    }
     const num = $(it.el);
     if (num) num.textContent = String(it.n);
     if (pill) pill.hidden = !it.n;
@@ -9354,8 +9576,16 @@ function renderTodoBar() {
       progTotal = Number(cv.classifyTotal || 0);
       progTip = `同类卷：已归类覆盖 ${progDone}/${progTotal} 份已判待归类卷（分子分母同一集合；不含教师已定分卷，也不拿已过卷或已批改总数当分母）；数字是组数，点进去看每个得分点下的写法`;
     } else if (it.kind === 'review') {
-      progDone = Number(v.auditResolved || 0); progTotal = Number(v.auditTotal || 0);
-      progTip = `核对：你已核对 ${progDone}/${progTotal} 份`;
+      if (it.weeklyAll) {
+        progDone = null; progTotal = 0;
+        const parts = [['hard', '难卷'], ['recheck', '二评'], ['audit', '抽检'], ['tail', '尾卷']]
+          .filter(([k]) => weeklyCount(k) > 0).map(([k, name]) => `${name} ${weeklyCount(k)} 份`);
+        progTip = `周测全部题目共 ${it.n} 份待办：${parts.join('、') || '无'}；点这里在同一张核对页逐份处理，不再跳去子会话`;
+        if (pill) { pill.style.removeProperty('--cl-progress'); pill.title = progTip; }
+      } else {
+        progDone = Number(v.auditResolved || 0); progTotal = Number(v.auditTotal || 0);
+        progTip = `核对：你已核对 ${progDone}/${progTotal} 份`;
+      }
     } else if (it.kind === 'judge') {
       if (it.weeklyParent) {
         progDone = null; progTotal = 0;
@@ -9872,6 +10102,7 @@ function buildHardOpinionPrompt(rec) {
 
 async function generateHardOpinion(no) {
   if (reviewReadOnly) { toast('归档任务只读，不能生成新意见', true); return; }
+  if (weeklyReviewModeNow()) { toast('周测统一待办请对照评分标准和官方答案定分；不在这里生成额外 AI 意见', true); return; }
   const rec = ((currentSession && currentSession.records) || []).find(r => String(r.no) === String(no));
   if (!rec) { toast('未找到这份答卷', true); return; }
   const localImage = rec.image || await recordImage(rec);
@@ -15646,10 +15877,13 @@ function bindAll() {
     const pill = e.target.closest('[data-todo]');
     if (!pill) return;
     const kind = pill.dataset.todo;
-    if (kind === 'review') openAuditOnly();
+    if (kind === 'review') {
+      if (typeof weeklyParentNow === 'function' && weeklyParentNow()) openWeeklyReviewUnified();
+      else openAuditOnly();
+    }
     else if (kind === 'classify') openClassifyView();
     else if (kind === 'judge') {
-      if (typeof weeklyParentNow === 'function' && weeklyParentNow()) openWeeklyHardReview();
+      if (typeof weeklyParentNow === 'function' && weeklyParentNow()) openWeeklyReviewUnified();
       else openUndecidedReview();
     }
     else if (kind === 'tail') {
@@ -15724,10 +15958,13 @@ function bindAll() {
   if ($('reviewCaseListItems')) $('reviewCaseListItems').addEventListener('click', e => {
     const chip = e.target.closest('[data-case-no]');
     if (!chip) return;
-    const idx = reviewItems.findIndex(it => String(it.no) === String(chip.dataset.caseNo));
+    const idx = reviewItems.findIndex(it => weeklyReviewModeNow() && chip.dataset.caseKey
+      ? reviewItemKey(it) === String(chip.dataset.caseKey)
+      : String(it.no) === String(chip.dataset.caseNo));
     if (idx < 0) return;
     reviewIndex = idx;
     renderReviewItem();
+    focusWeeklyRubricForCurrent();
   });
   if ($('btnGenHardOpinion')) $('btnGenHardOpinion').onclick = () => {
     const it = reviewCurrent();
@@ -15743,6 +15980,7 @@ function bindAll() {
   if ($('reviewCommentLog')) {
     $('reviewCommentLog').onclick = e => {
       if (reviewReadOnly) { toast('本任务已归档，不能撤销或修改意见', true); return; }
+      if (weeklyReviewModeNow()) { toast('周测统一页暂不支持修改意见或撤销；请到对应题目子会话的“历史记录”处理'); return; }
       const b = e.target && e.target.closest ? e.target.closest('[data-undo]') : null;
       if (b) { undoReviewDecision(b.dataset.undo, b); return; }
       const fb = e.target && e.target.closest ? e.target.closest('[data-fbundo]') : null;

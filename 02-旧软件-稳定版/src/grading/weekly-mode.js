@@ -165,8 +165,14 @@
     const collected = new Set();
     let read = 0;
     for (const r of list) {
-      if (r.siteSubmitState === 'submitted') collected.add(String(r.no || ''));
-      if (Number.isFinite(Number(r.collectCount))) read = Math.max(read, Number(r.collectCount));
+      // 已过卷是历史事实，不能拿网站当前提交状态反推：老师定分后记录会从 submitted 变成
+      // unknown/graded，等待自动写回。若此时不算已收，父任务会倒退回“过卷中”，甚至卡住。
+      // 实站过卷留下 collectCount 对象（preparedAt/readCount/confirmedAt）；老记录可能是数字 collectCount。
+      const progress = r.collectCount && typeof r.collectCount === 'object' ? r.collectCount : null;
+      const collectNo = Number(progress ? progress.readCount : r.collectCount);
+      const confirmed = !!(progress && progress.confirmedAt);
+      if (r.siteSubmitState === 'submitted' || r.siteSubmitted === true || confirmed || (Number.isFinite(collectNo) && collectNo > 0)) collected.add(String(r.no || ''));
+      if (Number.isFinite(collectNo)) read = Math.max(read, collectNo);
     }
     const total = Math.max(0, Number(question.totalPapers) || 0);
     const keepTail = Math.min(total, Math.max(0, Number(question.keepTail) || 0));

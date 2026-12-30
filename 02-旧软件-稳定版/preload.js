@@ -33,7 +33,7 @@ contextBridge.exposeInMainWorld('api', {
   saveProfile: (p) => ipcRenderer.invoke('save-profile', p),
   saveRubric: (name, text) => ipcRenderer.invoke('save-rubric', name, text),
   getRubric: (name) => ipcRenderer.invoke('get-rubric', name),
-  offlineRubricRead: () => ipcRenderer.invoke('offline-rubric-read'), // F172：优先读已按题号裁剪的评分细则
+  offlineRubricRead: (payload) => ipcRenderer.invoke('offline-rubric-read', payload), // F172：优先读已按题号裁剪的评分细则；周测父页按归属子会话读取
 
   pickImage: () => ipcRenderer.invoke('pick-image'),
   pickMaterials: () => ipcRenderer.invoke('pick-materials'),
@@ -97,6 +97,7 @@ contextBridge.exposeInMainWorld('api', {
   sessionCurrent: () => ipcRenderer.invoke('session-current'),
   sessionSummary: () => ipcRenderer.invoke('session-summary'),
   weeklyPlan: (payload) => ipcRenderer.invoke('weekly-plan', payload),
+  weeklyReviewSnapshot: (payload) => ipcRenderer.invoke('weekly-review-snapshot', payload),
   weeklyLedger: (payload) => ipcRenderer.invoke('weekly-ledger', payload),
   weeklyLedgerSync: (payload) => ipcRenderer.invoke('weekly-ledger-sync', payload),
   weeklyLedgerWriteback: (payload) => ipcRenderer.invoke('weekly-ledger-writeback', payload),

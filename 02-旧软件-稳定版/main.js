@@ -31,6 +31,7 @@ const WeeklyResultSync = require('./src/grading/weekly-result-sync.js');
 const WeeklyLedgerTicker = require('./src/grading/weekly-ledger-ticker.js');
 const WeeklyWbproxyManifest = require('./src/grading/weekly-wbproxy-manifest.js');
 const WeeklyDispatch = require('./src/grading/weekly-dispatch.js');
+const WeeklyReviewQueue = require('./src/grading/weekly-review-queue.js');
 const OfflinePaths = require('./src/grading/offline-paths.js');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const SiteOperationQueue = require('./src/site-operation-queue.js');
@@ -299,6 +300,24 @@ function scopedRequestSession() {
   if (typeof _requestSessionScope === 'undefined') return null;
   const scoped = _requestSessionScope.getStore();
   return scoped && scoped.session && typeof scoped.session === 'object' ? scoped.session : null;
+}
+// 周测父页统一核对不切换当前会话。写操作携带子会话 ownerId 时，只在这次 IPC 的作用域里用子会话；
+// 父→子的归属必须由磁盘上的 weeklyParent 证明，不能按渲染层传来的题号猜测。
+function withWeeklyOwnerScope(payload, fn) {
+  const ownerId = String((payload && payload.weeklyOwnerId) || '').trim();
+  if (!ownerId) return fn();
+  const parent = currentSession();
+  const parentId = String((payload && payload.weeklyParentId) || '').trim();
+  if (!parent || !(parent.config && parent.config.weekly && parent.config.weekly.enabled === true)
+      || WeeklyMode.weeklyParentOf(parent) || !parentId || parentId !== String(parent.id)) {
+    return { ok: false, code: 'weekly-parent-required', error: '这张周测清单只接受当前周测父任务发起的操作' };
+  }
+  const child = readJson(sessionPath(ownerId), null);
+  const link = child && WeeklyMode.weeklyParentOf(child);
+  if (!child || !link || String(link.parentId) !== String(parent.id) || child.archived === true) {
+    return { ok: false, code: 'weekly-owner-invalid', error: '这份答卷已不属于当前周测任务' };
+  }
+  return withSessionScope(child, fn);
 }
 let _offlinePathsCache = { key: '', paths: null };
 function offlinePathsForSession(session) {
@@ -4347,7 +4366,7 @@ ipcMain.handle('get-rubric', (e, name) => {
 // F172（2026-12-08 23:45，老师「答案优先由评分细则里面截取」）：
 // offline/rubric.json 里是 ensureOfflineRubric() 已按当前题号裁剪好的评分细则
 // （unfocused=false 时就是本题这一段）。核对页要优先显示它，而不是上传的转抄图片全文。
-ipcMain.handle('offline-rubric-read', () => {
+ipcMain.handle('offline-rubric-read', (e, p) => withWeeklyOwnerScope(p, () => {
   try {
     const s = currentSession();
     const cfg = (s && s.config) || readConfig();
@@ -4384,7 +4403,7 @@ ipcMain.handle('offline-rubric-read', () => {
       fullScore: Number(d0.maxScore) || 0
     };
   } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
-});
+}));
 
 ipcMain.handle('pick-image', async () => {
   const r = await dialog.showOpenDialog(mainWindow, {
@@ -12002,9 +12021,12 @@ ipcMain.handle('weekly-plan', (e, payload) => {
   const ledger = (s && s.config && s.config.weekly && s.config.weekly.enabled)
     ? readWeeklyLedger(s)
     : { ok: true, enabled: false };
+  // 老师待办跨题汇总成一张清单（难卷/二评/抽检/尾卷）；只透出计数，完整记录按需走只读快照。
+  const review = WeeklyReviewQueue.buildSnapshot({ parentId: s.id, children: sessions });
   return {
     ok: true, enabled: true, ready: false, reason: 'weekly-runtime-not-wired',
     ledger,
+    review: { counts: review.counts, byQuestion: review.byQuestion },
     overall: { ...plan.overall, allCollected: plan.allCollected },
     lanes: plan.lanes.map(x => {
       const children = Array.isArray(x.children) ? x.children : [];
@@ -12026,6 +12048,32 @@ ipcMain.handle('weekly-plan', (e, payload) => {
       };
     })
   };
+});
+// 周测统一核对页的只读快照：只挑待老师处理的记录，并标记归属子会话。
+// 父任务始终是当前会话；真实写回仍落各子会话自己的记录/账本，不汇总改写到父任务。
+ipcMain.handle('weekly-review-snapshot', (e, payload) => {
+  try {
+    const want = String((payload && payload.parentId) || '').trim();
+    let parent = null;
+    if (want) parent = readJson(sessionPath(want), null);
+    else parent = currentSession();
+    if (!parent || !(parent.config && parent.config.weekly && parent.config.weekly.enabled === true)
+        || WeeklyMode.weeklyParentOf(parent) || parent.archived === true) {
+      return { ok: false, code: 'weekly-parent-required', error: '当前不是可用的周测父任务' };
+    }
+    const sessions = [];
+    if (fs.existsSync(SESSIONS_DIR)) {
+      for (const fn of fs.readdirSync(SESSIONS_DIR)) {
+        if (!fn.endsWith('.json')) continue;
+        const child = readJson(path.join(SESSIONS_DIR, fn), null);
+        if (child) { backfillWeeklyIdentity(child); sessions.push(child); }
+      }
+    }
+    const snap = WeeklyReviewQueue.buildSnapshot({ parentId: parent.id, children: sessions });
+    return { ...snap, sessionId: parent.id, sessionUpdatedAt: parent.updatedAt || '' };
+  } catch (err) {
+    return { ok: false, code: 'weekly-review-snapshot-failed', error: String((err && err.message) || err) };
+  }
 });
 // ===== 周测 WB proxy 外部主控目录约定 =====
 // 外部 WorkBuddy 主控不知道周测子会话的随机 id，只能读父任务固定位置的清单：
@@ -14238,7 +14286,7 @@ function snapshotForUndo(rec) {
   };
 }
 
-ipcMain.handle('session-confirm', (e, p) => {
+ipcMain.handle('session-confirm', (e, p) => withWeeklyOwnerScope(p, () => {
   const s = currentSession();
   if (!s) return { ok: false, error: '没有进行中的会话' };
   const no = String((p && p.no) || '');
@@ -14267,8 +14315,8 @@ ipcMain.handle('session-confirm', (e, p) => {
     comment: rec.teacherComment || '', annotations: rec.annotations, siteSynced: false
   });
   saveSession(s);
-  return { ok: true, view: buildView(s), feedbackCount };
-});
+  return { ok: true, view: buildView(s), feedbackCount, weeklyOwnerId: String((p && p.weeklyOwnerId) || '') };
+}));
 
 ipcMain.handle('session-correct', (e, p) => {
   const s = currentSession();
@@ -14314,7 +14362,7 @@ ipcMain.handle('session-correct', (e, p) => {
 });
 
 // 老师回评难卷：改掉暂0分，写回真实分数并清掉待回评标记
-ipcMain.handle('session-review-score', (e, p) => {
+ipcMain.handle('session-review-score', (e, p) => withWeeklyOwnerScope(p, () => {
   const s = currentSession();
   if (!s) return { ok: false, error: '没有进行中的会话' };
   const no = String((p && p.no) || '');
@@ -14406,8 +14454,8 @@ ipcMain.handle('session-review-score', (e, p) => {
   });
   writeOfflineClassifyTasks(s);   // 老师意见变了，子代理下一轮按新判例重新分组
   saveSession(s);
-  return { ok: true, record: rec, view: buildView(s), feedbackCount, redrawQueued };
-});
+  return { ok: true, record: rec, view: buildView(s), feedbackCount, redrawQueued, weeklyOwnerId: String((p && p.weeklyOwnerId) || '') };
+}));
 
 // 撤销最近一次核对提交：分数、意见、标注、闸门「已核对」一起回退
 // 网站那边由前端先调 siteReviewRescore 把分数改回 fromScore，再调这里落本地
@@ -14449,14 +14497,14 @@ function undoLastReview(s, no) {
   return { ok: true, record: rec, prevScore: log.fromScore, siteSynced: !!log.siteSynced };
 }
 
-ipcMain.handle('session-review-undo', (e, p) => {
+ipcMain.handle('session-review-undo', (e, p) => withWeeklyOwnerScope(p, () => {
   const s = currentSession();
   if (!s) return { ok: false, error: '没有进行中的会话' };
   const res = undoLastReview(s, String((p && p.no) || ''));
   if (!res.ok) return res;
   saveSession(s);
-  return { ...res, view: buildView(s) };
-});
+  return { ...res, view: buildView(s), weeklyOwnerId: String((p && p.weeklyOwnerId) || '') };
+}));
 
 // 网站是否收到这份分数：以前只有一个布尔 `siteSubmitted`，实测会「标了 true 其实没交上」。
 // 现在补一个三态 `siteSubmitState`（unknown / submitted / failed），布尔值只为兼容旧代码同步维护。
@@ -16962,9 +17010,11 @@ async function zhixueManualReviewGrade(payload) {
 }
 
 ipcMain.handle('site-zhixue-review', async (e, payload) => withSiteOperationLock('zhixue-review', async () => {
-  const session = currentSession();
-  const result = await zhixueReviewRescore(payload);
-  return recordZhixueRescoreOutcome(session, payload, result);
+  return await withWeeklyOwnerScope(payload, async () => {
+    const session = currentSession();
+    const result = await zhixueReviewRescore(payload);
+    return recordZhixueRescoreOutcome(session, payload, result);
+  });
 }));
 ipcMain.handle('site-review-evidence', async (e, payload) => withSiteOperationLock('review-evidence', () => zhixueManualReviewEvidence(payload)));
 ipcMain.handle('site-review-manual-grade', async (e, payload) => withSiteOperationLock('review-manual-grade', () => zhixueManualReviewGrade(payload)));

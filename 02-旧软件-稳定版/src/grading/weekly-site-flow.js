@@ -23,6 +23,10 @@
     const ledger = p.ledger && typeof p.ledger === 'object' ? p.ledger : {};
     const snap = ledger.snapshot && typeof ledger.snapshot === 'object' ? ledger.snapshot : null;
     const ledgerLanes = snap ? arr(snap.lanes) : [];
+    // 父任务只有一张老师核对清单：难卷、二评、抽检、尾卷都由主进程的只读汇总给出，
+    // 不再用各题 offlineState 的旧累计值（它会把已定分的卷也算成“难卷”）。
+    const review = p.review && typeof p.review === 'object' && p.review.counts && typeof p.review.counts === 'object'
+      ? p.review.counts : {};
     let ledgerPending = 0, ledgerWriting = 0, ledgerUnknown = 0, ledgerWritten = 0;
     for (const lane of ledgerLanes) {
       if (!lane || typeof lane !== 'object') continue;
@@ -40,7 +44,9 @@
       collected: num(o.collected),
       target: num(o.target),
       ledgerReady: !!(snap && snap.ok !== false),
-      ledgerPending, ledgerWriting, ledgerUnknown, ledgerWritten
+      ledgerPending, ledgerWriting, ledgerUnknown, ledgerWritten,
+      reviewTotal: num(review.total), reviewHard: num(review.hard), reviewRecheck: num(review.recheck),
+      reviewAudit: num(review.audit), reviewTail: num(review.tail)
     };
   }
 
@@ -65,6 +71,12 @@
       }
       return { kind: 'weekly-writeback', ...counts };
     }
+    // 待老师在原卷上处理的卷进入父任务同一张核对页；不再让老师逐题跳子会话。
+    if (s.reviewTotal > 0) {
+      return { kind: 'weekly-review', n: s.reviewTotal, hard: s.reviewHard, recheck: s.reviewRecheck,
+        audit: s.reviewAudit, tail: s.reviewTail };
+    }
+    // 兼容旧结算数据：没有 review 汇总时才退回旧计数。
     if (s.hard > 0) return { kind: 'weekly-hard', n: s.hard, hard: s.hard };
     return { kind: 'weekly-dispatch', n: lanes.length };
   }
