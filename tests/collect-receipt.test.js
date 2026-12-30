@@ -219,3 +219,30 @@ test('main refuses stale blocked receipts while preserving the one allowed prepa
   assert.match(h, /rec\.collectReceipt\.phase === 'prepared' \? Number\(rec\.collectReceipt\.beforeReadCount\)/);
   assert.match(source, /collectByCount: p\.collectByCount === true \? true : undefined/);
 });
+
+test('collect-count rebinding requires a confirmed +1 receipt and never reopens writeback-settled rows', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/main.js'), 'utf8');
+  const start = source.indexOf('function confirmedCollectCountBinding(');
+  const end = source.indexOf("ipcMain.handle('session-collect-receipt'", start);
+  const h = source.slice(start, end);
+  assert.match(h, /const source = \(p && p\.source === 'collect-count'\) \? 'collect-count' : 'submit-diff'/);
+  assert.match(h, /if \(source === 'collect-count' && !confirmedCollectCountBinding\(rec\)\)/);
+  assert.match(h, /Number\(c\.readCount\) === Number\(c\.baseline\) \+ 1 && rec\.collectByCount === true && rec\.siteSubmitted === true/);
+  assert.match(h, /old\.id === identity\.id && old\.userCode === identity\.userCode/);
+  assert.match(h, /code: 'identity-conflict'/);
+  assert.match(h, /rec\.offlineProof\.kind === 'writeback' \|\| rec\.offlineProof\.kind === 'weekly-site-writeback'/);
+  assert.match(h, /collectZeroSettled = rec\.offlineState === OFFLINE_RESCORED && rec\.offlineProof && rec\.offlineProof\.kind === 'collect-zero'/);
+  assert.match(h, /!\(source === 'collect-count' && collectZeroSettled\)/);
+  assert.match(h, /rec\.siteIdentity = \{ id: identity\.id, userCode: identity\.userCode, boundAt: new Date\(\)\.toISOString\(\), source \}/);
+  assert.match(h, /requeueWeeklyPendingAfterBinding\(s, rec\)/);
+  // 修复后单条补绑失败不再丢弃整批：重盘名单后只补尚未绑定的行，已成功项保留。
+  const app = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/src/app.js'), 'utf8');
+  const bindStart = app.indexOf('async function bindCollectedIdentitiesOnce()');
+  const bindEnd = app.indexOf('\nasync function offlineCollectOnlyStep(', bindStart);
+  const bind = app.slice(bindStart, bindEnd);
+  assert.match(bind, /for \(let round = 0; round < 3; round\+\+\)/);
+  assert.match(bind, /source: 'collect-count'/);
+  assert.match(bind, /if \(round \+ 1 < 3\) \{ await sleep\(500\); continue; \}/);
+  assert.match(bind, /await refreshSession\(\);\s*if \(round \+ 1 < 3\) await sleep\(500\);/);
+  assert.doesNotMatch(bind, /identity: \{ id: 'row-/, '不能在生产补绑函数里硬编码或猜网站身份');
+});

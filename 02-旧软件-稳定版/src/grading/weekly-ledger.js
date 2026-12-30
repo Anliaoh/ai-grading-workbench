@@ -259,6 +259,25 @@
       return { ok: true, questionKey: own.question.key, no: entry.no, status: 'pending', attempt: entry.attempt };
     }
 
+    // 老师核对并修复了提交前的阻塞原因（例如补回缺失的网站身份）后，只允许把仍为 pending 的条目
+    // 重新排队，清掉之前因该阻塞累计的尝试次数。unknown/written 不在此列：前者须回读对账，后者不可重置。
+    function requeuePending(key, no, reason) {
+      const { own, entry } = entryOf(key, no);
+      if (!own) return { ok: false, code: 'unknown-question' };
+      if (!entry) return { ok: false, code: 'result-not-found' };
+      if (entry.status !== 'pending') return { ok: false, code: 'not-pending', status: entry.status };
+      const before = Number(entry.attempt) || 0;
+      if (before === 0) return { ok: true, changed: false, questionKey: own.question.key, no: entry.no, status: 'pending', attempt: 0 };
+      entry.attempt = 0;
+      entry.token = '';
+      delete entry.owner;
+      entry.updatedAt = stamp();
+      entry.reason = String(reason || 'manual-requeue').trim() || 'manual-requeue';
+      entry.proof = null;
+      save();
+      return { ok: true, changed: true, questionKey: own.question.key, no: entry.no, status: 'pending', attempt: 0, previousAttempt: before };
+    }
+
     // 只对 unknown 的结果接受回读证据：现场确实有分→written；确认没有→才回到 pending 安全重排。
     function reconcile(key, no, evidence) {
       const { own, entry } = entryOf(key, no);
@@ -327,7 +346,7 @@
     return {
       ok: true, enabled: true, file,
       recovered: recovered.map(r => ({ ...r })),
-      register, applyResult, beginWriteback, confirmWriteback, markUnknown, cancelWriteback, reconcile,
+      register, applyResult, beginWriteback, confirmWriteback, markUnknown, cancelWriteback, requeuePending, reconcile,
       pending, nextPending, status, snapshot
     };
   }

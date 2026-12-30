@@ -146,6 +146,42 @@ test('同一主进程重开账本：writing 保持写回锁并可确认，换进
   }
 });
 
+test('阻塞原因修复后只重排 pending 并清零尝试次数，unknown 不清零', () => {
+  const { dir, file, led } = seeded({ newToken: (() => { let i = 0; return () => 'rerun-' + (++i); })() });
+  try {
+    // 第一份结果先进入 unknown：它不属于“修复后可重排”的范围，必须仍留在 unknown。
+    const first = led.beginWriteback('17', '17-01');
+    assert.equal(led.markUnknown('17', '17-01', first.token, 'timeout').ok, true);
+    assert.equal(led.requeuePending('17', '17-01', 'identity-repaired').code, 'not-pending');
+    assert.equal(led.status('17', '17-01').entry.status, 'unknown');
+
+    // 另一题的结果在提交前阻塞回 pending，已经消耗过一次尝试；补回身份后允许重新从第 1 次开始。
+    assert.equal(led.applyResult('18', '18-01', { no: '18-01', score: 8 }).ok, true);
+    const second = led.beginWriteback('18', '18-01');
+    assert.equal(second.attempt, 1);
+    assert.equal(led.cancelWriteback('18', '18-01', second.token, 'identity-unbound').status, 'pending');
+    assert.equal(led.status('18', '18-01').entry.attempt, 1);
+    const reset = led.requeuePending('18', '18-01', 'identity-repaired');
+    assert.equal(reset.ok, true);
+    assert.equal(reset.changed, true);
+    assert.equal(reset.previousAttempt, 1);
+    assert.equal(reset.attempt, 0);
+    const st = led.status('18', '18-01').entry;
+    assert.equal(st.status, 'pending');
+    assert.equal(st.attempt, 0);
+    assert.equal(st.reason, 'identity-repaired');
+    assert.equal(st.proof, null);
+    assert.equal(led.requeuePending('18', '18-01', 'again').changed, false);
+    assert.equal(led.beginWriteback('18', '18-01').attempt, 1);
+    const disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const saved18 = disk.questions.find(q => q.key === '18').results.find(e => e.no === '18-01');
+    const saved17 = disk.questions.find(q => q.key === '17').results.find(e => e.no === '17-01');
+    assert.equal(saved18.status, 'writing');
+    assert.equal(saved18.attempt, 1);
+    assert.equal(saved17.status, 'unknown');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('unknown 只能凭回读对账：现场有分→written；确认没有→pending 才允许再次写回', () => {
   const { dir, file, led } = seeded({ newToken: (() => { let i = 0; return () => 'tok-' + (++i); })() });
   try {

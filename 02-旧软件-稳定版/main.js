@@ -16675,11 +16675,30 @@ async function zhixueReviewRescore(payload) {
         return { handled: true, ok: true, reviewed: true, skipped: true, verifiedScore: Number(settled.row.score), row: settled.rowNo, verifiedBy: 'bound-identity-pending-settled' };
       }
       row = settled.rowNo;
+      // 新鲜盘点会翻遍所有页并收起回评表；不能沿用盘点前的选中行直接提交。
+      // 必须按同一绑定身份重新定位、等界面稳定后再进入提交，否则网站高亮行已不是目标考生。
+      const reselected = await siteAdapterEval('reviewSelect', { row, identity: bound, expectedQuestionNo: expectedQuestionNoOf(currentSession()) }, 60000);
+      if (!reselected) return { handled: true, ok: false, error: '智学网回评重新定位超时' };
+      if (!reselected.ok) return { handled: true, ok: false, code: reselected.code || 'review-reselect-failed', error: reselected.error || '盘点后重新定位智学网回评记录失败' };
+      if (reselected.scoreStable !== true) {
+        return { handled: true, ok: false, error: '智学网回评盘点后重新定位未确认稳定，已取消提交（未写任何分数）', row, currentScore: reselected.currentScore };
+      }
+      if (reselected.currentScore != null && Math.abs(Number(reselected.currentScore) - score) < 0.001) {
+        await siteAdapterEval('reviewClose', {}, 20000);
+        return { handled: true, ok: true, reviewed: true, skipped: true, verifiedScore: Number(reselected.currentScore), row, verifiedBy: 'bound-identity-pending-reselected' };
+      }
+      row = Number(reselected.row) > 0 ? Number(reselected.row) : row;
     }
     rec.writebackPending = { at: new Date().toISOString(), score, generation: GradingMachine.generation(rec) };
     saveSession(session);
     const submitted = await submitScoreToSite({ score, review: true, identity: bound });
     if (!submitted || !submitted.ok) {
+      // 适配器能在提交前证明没有发生提交（例如选中行已变）时，本次未落库；
+      // 清掉本次在途标记，下一次重试才能重新定位后再提交，不能把后续重试都卡在陈旧标记上。
+      if (submitted && submitted.effect === 'none' && rec.writebackPending) {
+        delete rec.writebackPending;
+        saveSession(session);
+      }
       // 不锁任务：下一次重试会先按绑定身份读网站当前分数。已落库则直接结账，未落库才可重试提交。
       return { handled: true, ok: false, code: 'review-submit-unconfirmed', error: '智学网回评提交没有确认成功：' + ((submitted && submitted.error) || '未知错误'), row,
         effect: (submitted && submitted.effect) || 'unknown', submitted: !!(submitted && submitted.effect !== 'none') };
@@ -16956,6 +16975,34 @@ ipcMain.handle('site-review-inventory', async () => withSiteOperationLock('revie
 }));
 // 正常交卷前后由渲染层做差异，只把唯一新增的网站行绑定给该本地记录。
 // 已绑定后禁止改为另一个学生；之后的回写、重试和重启都以这里的 id + userCode 为准。
+// “按名单收齐”留下的记录已经有完整收卷回执；补绑只核对保存下来的回执并从网站盘点拿身份。
+// 这不是凭本地序号猜学生：最终写回仍要用 inventory 的 id/userCode 对准行。
+function confirmedCollectCountBinding(rec) {
+  const c = rec && rec.collectCount;
+  return !!(c && c.confirmedAt && Number.isInteger(Number(c.baseline)) && Number(c.baseline) >= 0
+    && Number(c.readCount) === Number(c.baseline) + 1 && rec.collectByCount === true && rec.siteSubmitted === true);
+}
+// 身份补齐后清掉此前“缺少身份”导致的 pending 尝试次数，下一次显式写回才能重新提交。
+// 只动当前记录所属题目的 pending；unknown/written 不收治，也绝不猜测网站行。
+function requeueWeeklyPendingAfterBinding(child, rec) {
+  try {
+    const link = WeeklyMode.weeklyParentOf(child);
+    const parentId = link && String(link.parentId || '').trim();
+    const parent = parentId ? readJson(sessionPath(parentId), null) : null;
+    if (!parent || !(parent.config && parent.config.weekly && parent.config.weekly.enabled === true)) return null;
+    if (WeeklyMode.weeklyParentOf(parent)) return null;
+    const file = offlinePaths(parent).weeklyLedgerFile;
+    if (!file) return null;
+    const led = WeeklyLedger.createWeeklyLedger({ raw: parent.config.weekly, file, parentId: parent.id, owner: (typeof WEEKLY_LEDGER_OWNER !== 'undefined' ? WEEKLY_LEDGER_OWNER : '') });
+    if (!led.ok || !led.enabled) return null;
+    const key = WeeklyMode.questionKey(rec.weeklyQuestionNo || (link && (link.questionKey || link.questionNo)) || '');
+    const st = led.status(key, rec.no);
+    if (!st.ok || !st.entry || st.entry.status !== 'pending' || !(Number(st.entry.attempt) > 0)) return { ok: true, changed: false };
+    return led.requeuePending(key, rec.no, 'identity-repaired');
+  } catch (err) {
+    return { ok: false, code: 'ledger-requeue-failed', error: String((err && err.message) || err) };
+  }
+}
 ipcMain.handle('session-bind-site-review-row', (e, p) => {
   const s = currentSession();
   if (!s) return { ok: false, error: '没有进行中的会话' };
@@ -16963,19 +17010,37 @@ ipcMain.handle('session-bind-site-review-row', (e, p) => {
   if (!rec) return { ok: false, error: '未找到要绑定身份的答卷' };
   const identity = SiteReviewIdentity.identityOf(p && p.identity);
   if (!identity) return { ok: false, code: 'identity-invalid', error: '交卷后新增行缺少有效网站身份，未绑定' };
+  const source = (p && p.source === 'collect-count') ? 'collect-count' : 'submit-diff';
+  if (source === 'collect-count' && !confirmedCollectCountBinding(rec)) {
+    return { ok: false, code: 'count-receipt-missing', error: '这份记录缺少已确认的按名单收卷回执，不能按收卷补绑' };
+  }
   const old = SiteReviewIdentity.identityOf(rec.siteIdentity);
   if (old) {
-    if (old.id === identity.id && old.userCode === identity.userCode) return { ok: true, already: true, identity };
+    if (old.id === identity.id && old.userCode === identity.userCode) {
+      let relabeled = false;
+      if (source === 'collect-count' && rec.siteIdentity && rec.siteIdentity.source !== 'collect-count' && confirmedCollectCountBinding(rec)) {
+        rec.siteIdentity.source = 'collect-count';
+        saveSession(s);
+        relabeled = true;
+      }
+      const ledgerRequeue = source === 'collect-count' ? requeueWeeklyPendingAfterBinding(s, rec) : null;
+      return { ok: true, already: true, identity, source, relabeled, ledgerRequeue };
+    }
     return { ok: false, code: 'identity-conflict', error: '该记录已经绑定了另一名学生的网站行，拒绝覆盖' };
   }
   // 在线普通卷/尾卷确认同样由软件实际交到网站，也需要在交卷回执确认后绑定。
-  // 已写入终态的旧记录不再允许补绑，避免把历史记录拿来猜行。
-  if (rec.offlineState === OFFLINE_RESCORED || rec.tailDirect || (rec.offlineProof && rec.offlineProof.kind === 'writeback')) {
+  // 已写入终态的旧记录不再允许补绑，避免把历史记录拿来猜行；按名单收齐时
+  // 本地 0 分被记为 collect-zero 的记录仍是“收齐但从未写回”，有收卷回执时允许补回身份。
+  const writebackSettled = !!(rec.offlineProof && (rec.offlineProof.kind === 'writeback' || rec.offlineProof.kind === 'weekly-site-writeback'));
+  const collectZeroSettled = rec.offlineState === OFFLINE_RESCORED && rec.offlineProof && rec.offlineProof.kind === 'collect-zero';
+  if (rec.tailDirect || writebackSettled || (rec.offlineState === OFFLINE_RESCORED && !(source === 'collect-count' && collectZeroSettled))) {
     return { ok: false, code: 'already-settled', error: '已经结案的记录不能再补绑网站行' };
   }
-  rec.siteIdentity = { id: identity.id, userCode: identity.userCode, boundAt: new Date().toISOString(), source: 'submit-diff' };
+  rec.siteIdentity = { id: identity.id, userCode: identity.userCode, boundAt: new Date().toISOString(), source };
+  delete rec.siteIdentityError;
   saveSession(s);
-  return { ok: true, identity };
+  const ledgerRequeue = source === 'collect-count' ? requeueWeeklyPendingAfterBinding(s, rec) : null;
+  return { ok: true, identity, source, ledgerRequeue };
 });
 // 智学网过卷专用收据。先落盘交卷前名单，提交后只认主进程重新盘点的“恰好一条新增”。
 // identity 与 submitted 一次写入；不会再有“已交卷但没学生身份”的中间态。

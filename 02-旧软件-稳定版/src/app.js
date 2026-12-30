@@ -11322,26 +11322,45 @@ async function readCollectInventory() {
   return { ok: false, error: (last && last.error) || '网站没有返回完整阅卷名单' };
 }
 async function bindCollectedIdentitiesOnce() {
-  const records = (currentSession && currentSession.records) || [];
-  const unbound = records.filter(r => r && !(window.SiteReviewIdentity && window.SiteReviewIdentity.identityOf(r.siteIdentity)));
-  if (!unbound.length) return true;
-  const inv = await readCollectInventory();
-  if (!inv.ok) { toast('原卷已收齐，但暂时读不到完整名单：' + inv.error + '。没有猜绑任何学生，请稍后点继续核对。', true, 18000); return false; }
-  const plan = window.CollectCount.planBatchBind(records, inv.rows);
-  if (!plan.ok) { toast('收齐后的名单核对未通过：' + plan.error + '。没有自动绑定，请打开成绩核对检查。', true, 20000); return false; }
-  for (const item of plan.assignments) {
-    let bound;
-    try { bound = await window.api.sessionBindSiteReviewRow({ no: item.no, identity: item.identity }); }
-    catch (e) { bound = { ok: false, error: (e && e.message) || String(e) }; }
-    if (!bound || !bound.ok) {
-      toast('名单已核对，但保存原卷 ' + item.no + ' 的学生身份失败：' + ((bound && bound.error) || '未知错误') + '。没有继续猜绑，请点继续重试。', true, 18000);
-      await refreshSession();
+  // 一次名单盘点+逐份保存不是事务：若只成功了一部分，已保存的 siteIdentity 必须保留，
+  // 下一轮重新盘点时 planBatchBind 会跳过这些已绑定行，只补剩余行（纯函数已覆盖幂等）。
+  // 这里最多连续补绑三轮，不能把一次瞬时失败留成“收齐了但部分原卷永远没有学生身份”。
+  let lastFailure = '';
+  for (let round = 0; round < 3; round++) {
+    const records = (currentSession && currentSession.records) || [];
+    const unbound = records.filter(r => r && !(window.SiteReviewIdentity && window.SiteReviewIdentity.identityOf(r.siteIdentity)));
+    if (!unbound.length) return true;
+    const inv = await readCollectInventory();
+    if (!inv.ok) {
+      lastFailure = '暂时读不到完整名单：' + inv.error;
+      if (round + 1 < 3) { await sleep(500); continue; }
+      toast('原卷已收齐，但' + lastFailure + '。没有猜绑任何学生，请稍后点继续核对。', true, 18000);
       return false;
     }
+    const plan = window.CollectCount.planBatchBind(records, inv.rows);
+    if (!plan.ok) {
+      toast('收齐后的名单核对未通过：' + plan.error + '。没有自动绑定，请打开成绩核对检查。', true, 20000);
+      return false;
+    }
+    let failed = null;
+    for (const item of plan.assignments) {
+      let bound;
+      try { bound = await window.api.sessionBindSiteReviewRow({ no: item.no, identity: item.identity, source: 'collect-count' }); }
+      catch (e) { bound = { ok: false, error: (e && e.message) || String(e) }; }
+      if (!bound || !bound.ok) { failed = { item, error: (bound && bound.error) || '未知错误' }; break; }
+    }
+    if (!failed) {
+      await refreshSession();
+      toast(`全部 ${records.length} 份原卷已收齐并核对网站名单，${plan.assignments.length} 份新原卷已一次绑定学生，可以开始判分。`, false, 15000);
+      return true;
+    }
+    lastFailure = '保存原卷 ' + failed.item.no + ' 的学生身份失败：' + failed.error;
+    // 刷新拿到已成功保存的身份，下一轮只补尚未绑定的记录，不覆盖、不重排已成功项。
+    await refreshSession();
+    if (round + 1 < 3) await sleep(500);
   }
-  await refreshSession();
-  toast(`全部 ${records.length} 份原卷已收齐并核对网站名单，${plan.assignments.length} 份新原卷已一次绑定学生，可以开始判分。`, false, 15000);
-  return true;
+  toast('名单已核对，但' + lastFailure + '。已成功的绑定已保留，没有继续猜绑；请点继续核对剩余原卷。', true, 18000);
+  return false;
 }
 async function offlineCollectOnlyStep(paper) {
   const records = (currentSession && currentSession.records) || [];

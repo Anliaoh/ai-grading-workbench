@@ -57,6 +57,27 @@ test('rescore submits once, confirms by bound identity, and ordinary failures st
   assert.match(fn, /delete rec\.writebackPending;[\s\S]{0,120}saveSession\(session\);\s*return \{ handled: true, ok: true, reviewed: true, verifiedScore: Number\(confirm\.score\)/);
 });
 
+test('pending reconciliation reselects the bound row before submit and clears proved no-effect pending', () => {
+  const start = main.indexOf('async function zhixueReviewRescore(');
+  const end = main.indexOf('// 智学网「无主旧记录', start);
+  const fn = main.slice(start, end);
+  const pendingStart = fn.indexOf('if (rec.writebackPending) {');
+  const pendingEnd = fn.indexOf('rec.writebackPending = { at: new Date().toISOString(), score, generation:', pendingStart);
+  assert.ok(pendingStart > 0 && pendingEnd > pendingStart);
+  const pendingBlock = fn.slice(pendingStart, pendingEnd);
+  const freshCheck = pendingBlock.indexOf('verifyBoundRow(fresh.rows, bound)');
+  const row = pendingBlock.indexOf('row = settled.rowNo;', freshCheck);
+  const reselect = pendingBlock.indexOf("siteAdapterEval('reviewSelect'", row);
+  const stable = pendingBlock.indexOf('reselected.scoreStable !== true', reselect);
+  const identity = pendingBlock.indexOf('identity: bound', reselect);
+  assert.ok(freshCheck > 0 && row > freshCheck && reselect > row && identity > row && stable > reselect,
+    '新鲜盘点结束后必须重新按绑定身份定位并等稳定，不能直接提交');
+  assert.match(pendingBlock, /verifiedBy: 'bound-identity-pending-reselected'/);
+  const submitFailure = fn.slice(fn.indexOf('if (!submitted || !submitted.ok) {'), fn.indexOf('// 只做一次必要确认'));
+  assert.match(submitFailure, /submitted\.effect === 'none' && rec\.writebackPending/);
+  assert.match(submitFailure, /delete rec\.writebackPending;[\s\S]{0,60}saveSession\(session\)/);
+});
+
 test('renderer quarantines timeout and main quarantined result without ordinary failNote', () => {
   const q = app.indexOf('if (r && !r.ok && (r.quarantined || r.localUncertain))');
   const fail = app.indexOf('} else {\n      st.fail++;');
