@@ -15944,11 +15944,13 @@ const SITE_ASSIGNMENT_CODE = `(() => {
   };
 })()`;
 
-ipcMain.handle('site-read-assignment', async () => {
+ipcMain.handle('site-read-assignment', async (e, p) => {
   if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
   try {
     if (gradingSiteAdapter()) {
-      const r = await siteAdapterEval('assignment', null, 20000);
+      // 「读取题目」遇到多题页时显式逐题盘点满分；后台轮询仍走单题 assignment，不切题。
+      const allQuestions = !!(p && p.allQuestions);
+      const r = await siteAdapterEval(allQuestions ? 'allQuestionAssignments' : 'assignment', null, allQuestions ? 60000 : 20000);
       if (!r) return { ok: false, error: '站点适配器未返回结果' };
       let st = null;
       try { st = await siteAdapterEval('status', null, 10000); } catch (e) {}

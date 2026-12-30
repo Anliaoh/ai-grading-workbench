@@ -1024,6 +1024,26 @@ async function readSiteAssignment(reuseOpenWindow = false) {
     toast('请确认网站已登录并显示阅卷任务页（操作时网站会显示在工作台内）', true);
     return;
   }
+  // 智学网多题任务：题号切换列表（#topicList）里已有全部题号，但当前阅卷页只显示
+  // 当前题的满分。只有老师主动点「读取题目」时才逐题读取满分，读完适配器会切回原题；
+  // 后台自动状态轮询仍走单题 assignment，不会抢老师正在看的题。
+  const originalSiteItems = (found.items || []).slice();
+  const originalSiteQuestionNo = TaskSelection.cleanNo(((originalSiteItems.find(x => TaskSelection.cleanNo(x && x.no) && TaskSelection.cleanNo(x.no) !== '总分')) || {}).no);
+  let scannedMultiItems = [];
+  const topicNumbers = (Array.isArray(found.questions) ? found.questions : []).map(q => TaskSelection.cleanNo(q && q.no)).filter(n => n && n !== '总分');
+  if (!found.taskList && currentSiteAdapter()?.id === 'zhixue' && topicNumbers.length > 1) {
+    if ($('siteReadState')) $('siteReadState').textContent = `识别到 ${topicNumbers.length} 道题，正在逐题读取满分…`;
+    let all = null;
+    try { all = await window.api.siteReadAssignment({ allQuestions: true }); } catch (e) { all = null; }
+    const got = (all && Array.isArray(all.items)) ? all.items : [];
+    const validGot = got.length === topicNumbers.length && got.every(it => it && TaskSelection.cleanNo(it.no) && it.fullScore != null && Number.isFinite(Number(it.fullScore)) && Number(it.fullScore) > 0);
+    if (all && all.ok && validGot) {
+      scannedMultiItems = got.map(it => ({ no: TaskSelection.cleanNo(it.no), title: '', fullScore: Number(it.fullScore) }));
+      found.items = scannedMultiItems.slice();
+    } else {
+      toast('识别到多道题，但未能读全每题满分' + (all && all.error ? `：${all.error}` : '') + '；请稍后重试读取', true, 10000);
+    }
+  }
   // F168（2026-12-08 22:55，老师真站复现「和真实情况完全不符」）：
   // 原来 siteTotalHint（旧 task-info/config 缓存=100）优先于本次真站读到的 found.totalPapers（=487），
   // 导致真站识别被旧值顶掉。改为**本次真站读到的值优先**，旧 hint 只作兜底。
@@ -1036,10 +1056,10 @@ async function readSiteAssignment(reuseOpenWindow = false) {
   const isTaskListRead = !!found.taskList;
   const freshTotal = Number(found.totalPapers) || 0;
   const chosenQuestionNo = TaskSelection.canonicalSelectedTaskNo(cfg);
-  const siteQuestionNo = TaskSelection.cleanNo(((found.items || []).find(x => TaskSelection.cleanNo(x && x.no) && TaskSelection.cleanNo(x.no) !== '总分') || {}).no);
+  const siteQuestionNo = originalSiteQuestionNo;
   // 自动登录/窗口恢复会读回网站默认打开的第一题。单题任务已有老师明确选择时，
   // 该默认页既不能覆盖题号/满分，也不能把它的进度/分发量算到另一道题头上。
-  const awaitingChosenQuestion = !isTaskListRead && TaskSelection.shouldPreserveChosenQuestion(cfg, found.items);
+  const awaitingChosenQuestion = !isTaskListRead && TaskSelection.shouldPreserveChosenQuestion(cfg, originalSiteItems);
   // 只有智学网的单题阅卷页给出本题任务量。上进阅卷页的 totalPapers=0，
   // “计划量”只存在 planned，不可进入总份数；上进总份数只认任务表分发量。
   const perQuestionTotal = currentSiteAdapter()?.id === 'zhixue' && !isTaskListRead && !awaitingChosenQuestion && freshTotal > 0;
@@ -1066,7 +1086,7 @@ async function readSiteAssignment(reuseOpenWindow = false) {
   else if (siteSubjectHint && $('wsSubject')) $('wsSubject').value = siteSubjectHint;
   if (freshTeacher && $('wsTeacher')) { $('wsTeacher').value = freshTeacher; siteTeacherHint = freshTeacher; }
   else if (siteTeacherHint && $('wsTeacher')) $('wsTeacher').value = siteTeacherHint;
-  const fs = (found.items || []).find(x => x.fullScore != null);
+  const fs = originalSiteItems.find(x => x.fullScore != null);
   if (fs && !awaitingChosenQuestion) $('maxScore').value = fs.fullScore;
   // F259：先读任务列表所有题目，让老师选题（不默认用当前打开的那道）
   // F292（老师真站截图「题目：未识别到」+「点对应题目的开始阅卷就是选了题」）：
@@ -1075,7 +1095,7 @@ async function readSiteAssignment(reuseOpenWindow = false) {
   // 修：当前已在答题卡页且读到了题号 → 认定老师已选题，直接用当前页题号，不回列表、不清空。
   siteTasks = []; selectedTaskIdx = -1;
   let onPaperSelected = false;
-  const curNo = ((found.items || []).find(x => String(x.no || '').trim() && x.no !== '总分') || {}).no || '';
+  const curNo = siteQuestionNo || ((originalSiteItems || []).find(x => String(x.no || '').trim() && x.no !== '总分') || {}).no || '';
   try {
     const cur = await window.api.siteEval('(()=>location.pathname)()').catch(() => null);
     const onTaskList = !!(cur && cur.ok && /\/mark\/?$/i.test(String(cur.value || '')));
@@ -1092,7 +1112,7 @@ async function readSiteAssignment(reuseOpenWindow = false) {
   renderSiteTaskPicker();
   // collectConfig 会从旧表格回读题目，必须在它之后再写入新读到的题目
   cfg = collectConfig();
-  if (onPaperSelected && awaitingChosenQuestion) {
+  if (onPaperSelected && awaitingChosenQuestion && scannedMultiItems.length <= 1) {
     // 老师在向导里明确改过题号（如周测第19题），网站自动登录却落在默认第17题。
     // 保留老师的选择；开始过卷时 siteClickTaskForCurrent() 会按该题号切题。
     assignment = (cfg.assignment || []).filter(a => TaskSelection.cleanNo(a && a.no)).map(a => ({
@@ -1102,15 +1122,31 @@ async function readSiteAssignment(reuseOpenWindow = false) {
     cfg.selectedTaskNo = chosenQuestionNo;
     if ($('siteReadState')) $('siteReadState').textContent = `任务已选「${chosenQuestionNo}」，网站当前停在第「${siteQuestionNo}」题；开始过卷时会先切到所选题目`;
   } else if (onPaperSelected) {
-    // 老师点了某题的开始阅卷 = 已选这道题，用当前页读到的题号建 assignment
-    const it = (found.items || []).find(x => String(x.no || '').trim() && x.no !== '总分');
-    const fs0 = (found.items || []).find(x => x.fullScore != null);
-    assignment = [{ no: it ? it.no : curNo, title: '', fullScore: fs0 ? fs0.fullScore : (Number($('maxScore').value) || null) }];
-    if ($('siteReadState')) $('siteReadState').textContent = `已读取你正在阅卷的题目「${assignment[0].no}」`;
+    // 多题页已逐题读到满分：第二步直接给出整张题目表，老师只需核对。
+    // 普通单题模式仍只批当前题；周测勾选后会使用整张表自动配置各题。
+    const it = (originalSiteItems || []).find(x => String(x.no || '').trim() && x.no !== '总分');
+    const fs0 = (originalSiteItems || []).find(x => x.fullScore != null);
+    if (scannedMultiItems.length > 1) assignment = scannedMultiItems.map(x => ({ ...x }));
+    else assignment = [{ no: it ? it.no : curNo, title: '', fullScore: fs0 ? fs0.fullScore : (Number($('maxScore').value) || null) }];
     cfg.assignment = JSON.parse(JSON.stringify(assignment));
     // F293：老师点的题号钉到 selectedTaskNo——第三步确认后网站退回任务列表，
     // 软件开始过卷时 siteClickTaskForCurrent() 靠它点回同一道题（不点错成第一道）。
-    cfg.selectedTaskNo = assignment[0].no || '';
+    const keepChosenNo = awaitingChosenQuestion ? chosenQuestionNo : '';
+    const activeNo = TaskSelection.cleanNo(keepChosenNo) || curNo || (assignment[0] && assignment[0].no) || '';
+    const selectedRow = assignment.find(x => TaskSelection.cleanNo(x.no) === activeNo) || assignment[0];
+    if (selectedRow && selectedRow.fullScore != null) {
+      $('maxScore').value = selectedRow.fullScore;
+      cfg.maxScore = Number(selectedRow.fullScore);
+    }
+    cfg.selectedTaskNo = activeNo;
+    if ($('siteReadState')) {
+      if (scannedMultiItems.length > 1) {
+        const scoreList = assignment.map(x => `第${x.no}题 ${x.fullScore}分`).join('、');
+        $('siteReadState').textContent = `已识别 ${assignment.length} 道题：${scoreList}；普通批改仍用当前所选题，周测会自动用全部题`;
+      } else {
+        $('siteReadState').textContent = `已读取你正在阅卷的题目「${assignment[0].no}」`;
+      }
+    }
     await window.api.writeConfig(cfg);
     renderAssignment();
   } else if (siteTasks.length > 1) {
@@ -1137,6 +1173,9 @@ async function readSiteAssignment(reuseOpenWindow = false) {
   await window.api.writeConfig(cfg);
   $('assignmentConfirm').checked = false;
   renderAssignment();
+  // 新版“开始改卷”第2步使用独立的可编辑表格；读完题必须同步刷新它，否则旧表拿到了真满分，
+  // 老师眼前的新表却仍停留在上次的空白/旧值（例如读完仍显示满分空或0）。
+  renderWsAssignment();
   toast('已读取网站题目' + (autoTotal > 0 ? `和总份数 ${autoTotal}` : '') + '，请核对');
 }
 
@@ -14775,6 +14814,15 @@ async function workspaceStart() {
     return;
   }
   cfg = collectConfig();
+  // 第二步现在会展示智学网多题页识别出的整张题目表（供周测自动配置）。
+  // 不勾周测时沿用普通单题流程：只批所选题/当前题，绝不把整张表误当成一道题。
+  if (Array.isArray(cfg.assignment) && cfg.assignment.length > 1) {
+    const wantNo = TaskSelection.cleanNo(cfg.selectedTaskNo) || TaskSelection.cleanNo(cfg.assignment[0] && cfg.assignment[0].no);
+    const only = cfg.assignment.find(a => TaskSelection.cleanNo(a && a.no) === wantNo) || cfg.assignment[0];
+    assignment = [{ no: TaskSelection.cleanNo(only.no), title: only.title || '', fullScore: only.fullScore == null ? null : only.fullScore }];
+    cfg.assignment = JSON.parse(JSON.stringify(assignment));
+    if (only.fullScore != null) cfg.maxScore = Number(only.fullScore);
+  }
   cfg.totalPapers = lastTaskListAuthoritativeTotal;
   cfg.totalPinned = false;
   if ($('totalPapers')) $('totalPapers').value = cfg.totalPapers;

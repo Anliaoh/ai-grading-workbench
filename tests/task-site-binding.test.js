@@ -44,7 +44,8 @@ test('history switching rebinds the controlled window and site sync accepts adap
   const history = app.slice(app.indexOf('async function openHistorySession'), app.indexOf('async function restartSecondReview'));
   assert.match(history, /await workspaceOpenSite\('continue'\)/);
   assert.match(app, /TaskSelection\.adapterStatusIsAuthoritative\(r\)/);
-  assert.match(app, /TaskSelection\.shouldPreserveChosenQuestion\(cfg, found\.items\)/);
+  // 多题读取前先保存当前页原始 items；保留老师已选题的判断必须用这份快照。
+  assert.match(app, /TaskSelection\.shouldPreserveChosenQuestion\(cfg, (?:found\.items|originalSiteItems)\)/);
   assert.match(main, /siteAdapterEval\('ensureQuestion', \{ expectedQuestionNo: wantedNo \}/);
   assert.match(main, /return \{ \.\.\.r, ok: true, source: 'adapter' \}/);
 });

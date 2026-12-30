@@ -183,7 +183,7 @@ contextBridge.exposeInMainWorld('api', {
   // F259：点开始阅卷时带老师选中的题号，按题号进对应题
   siteClickTask: (targetNo) => ipcRenderer.invoke('site-click-task', { targetNo }),
   siteGotoPaper: (no) => ipcRenderer.invoke('site-goto-paper', no),
-  siteReadAssignment: () => ipcRenderer.invoke('site-read-assignment'),
+  siteReadAssignment: (opts) => ipcRenderer.invoke('site-read-assignment', opts || {}),
   // F259：读任务列表所有题目（让老师选题，不只读当前打开的那道）
   siteListTasks: () => ipcRenderer.invoke('site-list-tasks'),
   siteImage: () => ipcRenderer.invoke('site-image'),

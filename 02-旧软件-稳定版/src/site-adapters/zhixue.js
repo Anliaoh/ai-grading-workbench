@@ -66,7 +66,22 @@
     };
     const questionInput = () => {
       const no = currentQuestionNo();
-      return (no && q('#txt_marking_' + no)) || qa('input.scores[type="text"]').find(visible) || q('input.scores[type="text"]');
+      const own = (no && q('#txt_marking_' + no)) || qa('input.scores[type="text"]').find(el => visible(el) && new RegExp('^txt_marking_' + no + '$').test(String(el.id || '')));
+      if (own) return own;
+      // 批完一题后页面还会留着“满分/零分/总分”等 scores 输入框（如 txt_marking_all）。
+      // 它们不是本题给分框，绝不能兜底成 txt_marking_all，否则会把总分当满分。
+      return qa('input[id^="txt_marking_"]').find(el => visible(el) && /^txt_marking_\d+$/.test(String(el.id || ''))) || null;
+    };
+    // 智学网“已全部阅完”的页面不再渲染分题给分框，但阅卷框架仍保留当前题的题库元数据。
+    // paperTopics[].standardScore 是真站本题满分；只作为 DOM 读不到时的只读兜底，并严格按题号匹配。
+    const paperTopicFullScore = no => {
+      try {
+        const pm = (W && W.PersonalMarkingSingleton) || (window && window.PersonalMarkingSingleton);
+        const list = pm && Array.isArray(pm.paperTopics) ? pm.paperTopics : [];
+        const row = list.find(x => x && (clean(x.topicSort) === String(no) || clean(x.dispTopic) === String(no) || clean(x.topicNum) === String(no)));
+        const v = Number(row && row.standardScore);
+        return Number.isFinite(v) && v > 0 ? v : null;
+      } catch (e) { return null; }
     };
     const markingPaperId = () => {
       const u = String((W && W.location && W.location.href) || location.href || '');
@@ -137,8 +152,10 @@
         const inp = questionInput();
         const ph = inp ? String(inp.getAttribute('placeholder') || '') : '';
         const phm = ph.match(/(\d+(?:\.\d+)?)/);
-        const sc = inp ? Number(inp.getAttribute('score')) : NaN;
-        const fullScore = phm ? Number(phm[1]) : (Number.isFinite(sc) ? sc : null);
+        const rawScore = inp ? inp.getAttribute('score') : null;
+        const sc = rawScore != null && String(rawScore).trim() !== '' ? Number(rawScore) : NaN;
+        const domScore = phm ? Number(phm[1]) : (Number.isFinite(sc) ? sc : null);
+        const fullScore = domScore != null && Number.isFinite(domScore) && domScore > 0 ? domScore : paperTopicFullScore(no);
         const card = readCard();
         return {
           ok: true,
@@ -415,6 +432,48 @@
       };
     }
     if (op === 'assignment') return assignment();
+    // 多题任务：智学网一次只在页面里渲染当前题的满分框。仅「读取题目」时逐个打开
+    // 题号列表里的题，读出每道题的真实满分，读完回到老师原来所在的那道题。
+    // 注意不能用 assignment 直接扫描：后台自动读状态也会调用它，不能为了读数抢老师的题。
+    if (op === 'allQuestionAssignments') {
+      refresh();
+      if (!isMarking()) return assignment();
+      const originalQuestionNo = currentQuestionNo();
+      const topics = questionTasks();
+      if (topics.length <= 1) return assignment();
+      const items = [];
+      let failed = null;
+      for (const topic of topics) {
+        if (currentQuestionNo() !== topic.no) {
+          const switched = await selectQuestion(topic.no);
+          if (!switched.ok) { failed = switched; break; }
+        }
+        refresh();
+        const one = assignment();
+        const row = (one.items || []).find(it => clean(it.no) === topic.no);
+        if (!one.ok || !row || row.fullScore == null || !Number.isFinite(Number(row.fullScore)) || Number(row.fullScore) <= 0) {
+          failed = { ok: false, code: 'question-score-unreadable', error: '智学网第' + topic.no + '题未读到满分', questionNo: topic.no };
+          break;
+        }
+        items.push({
+          no: topic.no,
+          title: '',
+          fullScore: Number(row.fullScore),
+          total: Number(one.totalPapers) || 0,
+          readCount: Number(one.readCount) || 0
+        });
+      }
+      let restored = true;
+      if (originalQuestionNo && currentQuestionNo() !== originalQuestionNo) {
+        const back = await selectQuestion(originalQuestionNo);
+        restored = !!back.ok;
+        if (!restored) failed = failed || { ok: false, code: 'question-restore-failed', error: '智学网读题后未能回到第' + originalQuestionNo + '题：' + (back.error || '') };
+      }
+      if (failed) return { ok: false, code: failed.code || 'question-scan-failed', error: failed.error || '智学网逐题读取未完成', items, originalQuestionNo, restored };
+      if (items.length !== topics.length) return { ok: false, code: 'question-scan-incomplete', error: '智学网逐题读取不完整', items, originalQuestionNo, restored };
+      const base = assignment();
+      return { ...base, ok: true, items, questions: items.map((it, i) => ({ ...it, fullScore: it.fullScore, distributed: 0, rowIdx: i })), originalQuestionNo, restored };
+    }
     if (op === 'ensureQuestion') {
       return await ensureQuestion(arg && typeof arg === 'object' ? arg.expectedQuestionNo : arg);
     }
