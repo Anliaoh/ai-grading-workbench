@@ -38,7 +38,8 @@ test('回写不是只拦错题：盘点前经适配器主动稳定切到任务�
   assert.match(helper, /question-switch-timeout/);
   assert.match(helper, /阅卷记录浮层/);
   assert.match(helper, /#RemarkBack/);
-  const read = main.indexOf('async function readZhixueReviewInventory()');
+  const read = main.indexOf('async function readZhixueReviewInventory(');
+  assert.ok(read >= 0, '找不到智学网回评盘点入口');
   const readBlock = main.slice(read, main.indexOf('async function bindZhixueReviewAfterSubmit', read));
   const ensureCall = readBlock.indexOf("siteAdapterEval('ensureQuestion'");
   const inventoryCall = readBlock.indexOf("siteAdapterEval('reviewInventory'");

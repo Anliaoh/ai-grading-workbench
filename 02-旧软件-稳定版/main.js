@@ -12010,10 +12010,14 @@ ipcMain.handle('weekly-plan', (e, payload) => {
       const children = Array.isArray(x.children) ? x.children : [];
       const child = children.length === 1 ? sessions.find(z => String(z.id || '') === String(children[0])) : null;
       const rubric = weeklyLaneRubricStatus(child);
+      // 父页只能看到汇总后的 plan（不携带完整 records）；把本题待老师定分的难卷数一并透出，
+      // 父页的“难卷 N 份”入口才知道该打开哪一道题的子会话，不用把全部答卷复制到父任务。
+      const undecided = child && Array.isArray(child.records)
+        ? child.records.filter(r => r && r.offlineState === 'undecided').length : 0;
       return {
         lane: x.lane, key: x.key, no: x.no, title: x.title, fullScore: x.fullScore,
         totalPapers: x.total, keepTail: x.keepTail, target: x.target, collected: x.collected,
-        read: x.read, ready: x.ready, scored: x.scored, pending: x.pending, written: x.written, tailReserved: x.tailReserved,
+        read: x.read, ready: x.ready, scored: x.scored, pending: x.pending, written: x.written, undecided, tailReserved: x.tailReserved,
         children,
         ...rubric,
         ...(Array.isArray(x.staleChildren) && x.staleChildren.length ? { staleChildren: x.staleChildren } : {}),
@@ -12421,6 +12425,16 @@ async function weeklyLedgerWritebackForCurrentSession(payload) {
     }
     const children = collectWeeklyChildSessionsForWriteback(s.id, s.config.weekly);
     let activeChild = null;
+    // 逐份回写期间已实时投影进子会话的结果也要汇总进最终 recordSync，界面汇总提示才能报出整轮实际同步份数。
+    const liveSync = { ok: true, changed: 0, changedChildren: [], saved: [], failures: [] };
+    const mergeLiveRecordSync = (step) => {
+      if (!step || typeof step !== 'object') { liveSync.ok = false; return; }
+      if (step.ok !== true) liveSync.ok = false;
+      liveSync.changed += Number(step.changed) || 0;
+      liveSync.changedChildren.push(...(step.changedChildren || []));
+      liveSync.saved.push(...(step.saved || []));
+      liveSync.failures.push(...(step.failures || []));
+    };
     const out = await WeeklySiteBridge.runWeeklySiteWriteback({
       ledger: led, children,
       openChild: async (childId) => {
@@ -12434,12 +12448,23 @@ async function weeklyLedgerWritebackForCurrentSession(payload) {
         if (!activeChild) return { ok: false, code: 'session-scope-missing', error: '写回缺少子会话上下文，未提交分数' };
         return await withSessionScope(activeChild, () => zhixueReviewRescore({ no: String(item.no), score: item.score }));
       },
+      // 每份回执确认后立即把账本里的已写回证明投影进对应子会话记录；界面 1.5 秒轮询读到的就是最新进度。
+      // 只写各子会话自己的文件，不走 saveSession，不切 CURRENT_FILE/CONFIG_FILE；若此处偶发失败，本轮结束还会再同步一次。
+      onProgress: async () => { mergeLiveRecordSync(syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led)); },
       questionKeys: payload && Array.isArray(payload.questionKeys) ? payload.questionKeys : undefined,
       maxAttempts: payload && payload.maxAttempts
     });
     let snapshot = null;
     try { snapshot = led.snapshot(); } catch (err) {}
-    const recordSync = syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);
+    const finalRecordSync = syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);
+    const recordSync = {
+      ...finalRecordSync,
+      ok: finalRecordSync.ok === true && liveSync.ok === true,
+      changed: (Number(finalRecordSync.changed) || 0) + liveSync.changed,
+      changedChildren: Array.from(new Set([...(finalRecordSync.changedChildren || []).map(String), ...liveSync.changedChildren.map(String)])),
+      saved: [...liveSync.saved, ...(finalRecordSync.saved || [])],
+      failures: [...liveSync.failures, ...(finalRecordSync.failures || [])]
+    };
     return { ...out, snapshot, file, recordSync };
   } catch (err) {
     return { ok: false, code: 'weekly-ledger-writeback-failed', error: String((err && err.message) || err) };
@@ -12469,8 +12494,12 @@ async function weeklyLedgerReconcileForCurrentSession(payload) {
     }
     const children = collectWeeklyChildSessionsForWriteback(s.id, s.config.weekly);
     let activeChild = null;
+    // 同一道题的 unknown 共享一次只读盘点：回评表在整个对账期间不会变化，逐条重新加载既慢
+    // 又可能在切题/切页间隙读到半加载状态。失败也缓存，单题卡住不拖累其余题。
+    const inventoryCache = new Map();
     const out = await WeeklySiteBridge.reconcileWeeklySiteUnknown({
       ledger: led, children,
+      timeoutMs: 45000,
       openChild: async (childId) => {
         const child = readJson(sessionPath(childId), null);
         if (!child || String(child.id) !== String(childId)) throw new Error('周测子会话不存在或已损坏');
@@ -12486,7 +12515,13 @@ async function weeklyLedgerReconcileForCurrentSession(payload) {
         if (!rec) return { ok: false, code: 'record-not-found', error: '子会话里找不到该答卷记录，未完成回读' };
         const bound = SiteReviewIdentity.identityOf(rec.siteIdentity);
         if (!bound) return { ok: false, code: 'site-review-identity-unbound', error: '这份答卷没有绑定网站阅卷行身份，无法只读核对' };
-        const inv = await withSessionScope(activeChild, () => readZhixueReviewInventory());
+        const cacheKey = String(item.questionKey || '');
+        let inv = inventoryCache.get(cacheKey);
+        if (!inv) {
+          inv = await withSessionScope(activeChild, () => readZhixueReviewInventory({ ensureMs: 10000, inventoryMs: 20000 }));
+          inventoryCache.set(cacheKey, inv || { ok: false, code: 'review-inventory-failed', error: '智学网阅卷记录盘点超时' });
+          inv = inventoryCache.get(cacheKey);
+        }
         if (!inv || !inv.ok) return { ok: false, code: (inv && inv.code) || 'review-inventory-failed', error: (inv && inv.error) || '智学网阅卷记录盘点失败' };
         const proof = SiteReviewIdentity.verifyBoundRow(inv.rows, bound);
         if (!proof || !proof.ok) return { ok: false, code: (proof && proof.code) || 'identity-invalid-row', error: (proof && proof.error) || '绑定身份核对失败' };
@@ -16356,22 +16391,36 @@ function expectedQuestionNoOf(session) {
   const m = raw.match(/(\d+)/);
   return m ? m[1] : '';
 }
-async function readZhixueReviewInventory() {
+async function readZhixueReviewInventory(limits) {
   if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
   const adapter = gradingSiteAdapter();
   if (!adapter || (adapter.id !== 'zhixue' && adapter.id !== 'sipd')) return { ok: false, error: '当前站点没有回评行身份盘点能力' };
+  const ensureMs = Math.max(1000, Number(limits && limits.ensureMs) || 45000);
+  const inventoryMs = Math.max(1000, Number(limits && limits.inventoryMs) || 90000);
   let got = null;
   const expectedQuestionNo = expectedQuestionNoOf(currentSession());
   // 智学网的阅卷页会被首页恢复/多个任务页切回旧题，写回链先切题再盘点。
   // 上进只有当前分配的一题；只允许逐题校验，不在别的站套用智学的切题动作。
   if (adapter.id === 'zhixue') {
+    // 登录后通常先落在考试列表。列表页没有题号和回评表，不能直接调用 ensureQuestion：
+    // 那样每条 unknown 都要白等到 question-switch-not-marking。先按列表上的「阅卷」进入
+    // 目标题，再走原有的切题/稳定校验；只读回读和逐份写回共用这个入口。
+    let st = null;
+    try { st = await siteAdapterEval('status', null, Math.min(ensureMs, 8000)); } catch (e) {}
+    if (st && st.taskList === true) {
+      let opened = null;
+      try { opened = await siteAdapterEval('clickTask', { targetNo: expectedQuestionNo }, Math.min(ensureMs, 30000)); }
+      catch (err) { return { ok: false, code: 'question-switch-failed', error: '从智学网任务列表进入阅卷页异常：' + ((err && err.message) || String(err)) }; }
+      if (!opened) return { ok: false, code: 'question-switch-timeout', error: '从智学网任务列表进入阅卷页超时，未读写任何回评分数' };
+      if (!opened.ok) return opened;
+    }
     let ensured = null;
-    try { ensured = await siteAdapterEval('ensureQuestion', { expectedQuestionNo }, 45000); }
+    try { ensured = await siteAdapterEval('ensureQuestion', { expectedQuestionNo }, ensureMs); }
     catch (err) { return { ok: false, code: 'question-switch-failed', error: '切换智学网任务题号异常：' + ((err && err.message) || String(err)) }; }
     if (!ensured) return { ok: false, code: 'question-switch-timeout', error: '切换智学网第' + expectedQuestionNo + '题超时，未读写任何回评分数' };
     if (!ensured.ok) return ensured;
   }
-  try { got = await siteAdapterEval('reviewInventory', { expectedQuestionNo }, 90000); }
+  try { got = await siteAdapterEval('reviewInventory', { expectedQuestionNo }, inventoryMs); }
   catch (err) { return { ok: false, error: (err && err.message) || String(err) }; }
   if (!got) return { ok: false, error: '盘点智学网阅卷记录超时，未改动任何分数' };
   if (!got.ok) return got;

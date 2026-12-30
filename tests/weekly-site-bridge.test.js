@@ -497,3 +497,30 @@ test('reconcileWeeklySiteUnknown：参数/站点校验与 questionKeys 限定', 
   assert.equal(bad.ok, false);
   assert.equal(bad.errors[0].code, 'unknown-question');
 });
+
+test('reconcileWeeklySiteUnknown：只读对账有总时限，超时后保留未读 unknown，不阻塞后续安全写回', async (t) => {
+  const children = childrenFixture();
+  const seed = seededLedger(t, children);
+  markUnknown(seed.led, '17', '17-01');
+  markUnknown(seed.led, '17', '17-02');
+  const readbacks = [];
+  const out = await Bridge.reconcileWeeklySiteUnknown({
+    ledger: seed.led, children, timeoutMs: 20,
+    openChild: async () => {},
+    readback: async (item) => {
+      readbacks.push(item.no);
+      await new Promise(resolve => setTimeout(resolve, 60));
+      return { ok: true, present: true, score: item.score };
+    }
+  });
+  assert.equal(out.ok, false);
+  assert.equal(out.code, 'reconcile-timeout');
+  assert.match(out.error, /保持 unknown/);
+  assert.deepEqual(readbacks, ['17-01']);
+  assert.equal(out.written.length, 1);
+  assert.equal(seed.led.status('17', '17-01').entry.status, 'written');
+  assert.equal(out.held.length, 1);
+  assert.equal(out.held[0].no, '17-02');
+  assert.equal(out.held[0].code, 'reconcile-timeout');
+  assert.equal(seed.led.status('17', '17-02').entry.status, 'unknown');
+});

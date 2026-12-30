@@ -66,7 +66,7 @@ test('app.js：周测父任务「总份数」显示各题卷数之和，六格�
   assert.ok(app.includes("const sumTotal = lanes.reduce((a, l) => a + (Number(l.totalPapers) || 0), 0);"));
   for (const line of [
     "setT('mTotalLabel', '总份数');", "setT('mTotal', sumTotal);",
-    "setT('mDoneLabel', '已批改');", "setT('mDone', scored);",
+    "setT('mDoneLabel', '已批改');", "setT('mDone', entered);",
     "setT('mTodoLabel', '待批改');", "setT('mTodo', todo);",
     "setT('mAvgLabel', '批改均分');", "setT('mAvg', avgText);",
     "setT('mCheckLabel', '抽检');", "setT('mCheck', checkedNow);",

@@ -168,6 +168,11 @@
     const allKeys = snap.lanes.map(l => String(l.key));
     const keys = Array.isArray(o.questionKeys) ? o.questionKeys.map(String) : allKeys;
     const out = { ok: true, written: [], retried: [], held: [], errors: [] };
+    // 对账是只读辅助步骤，不能无限占住整个写回周期。到点后尚未读到的 unknown 原样保留，
+    // 让后续只处理 pending 的安全写回照常进行；unknown 绝不当成失败重发。
+    const timeoutMs = Number(o.timeoutMs) > 0 ? Number(o.timeoutMs) : 60000;
+    const deadline = Date.now() + timeoutMs;
+    let timedOut = false;
     for (const key of keys) {
       if (!allKeys.includes(key)) { out.errors.push({ questionKey: key, code: 'unknown-question' }); continue; }
       const pend = ledger.pending(key);
@@ -176,6 +181,11 @@
       for (const u of unknowns) {
         const no = String(u.no);
         const item = { questionKey: key, no, score: u.score };
+        if (Date.now() >= deadline) {
+          timedOut = true;
+          out.held.push({ questionKey: key, no, score: u.score, attempt: u.attempt, code: 'reconcile-timeout', error: '只读对账超时，保留 unknown，未重复提交' });
+          continue;
+        }
         const target = pickWeeklyChildForItem(children, item);
         if (!target.ok) {
           out.held.push({ questionKey: key, no, score: u.score, attempt: u.attempt, code: target.code, error: target.error });
@@ -222,7 +232,11 @@
       }
     }
     out.ok = out.errors.length === 0;
-    if (!out.ok) out.code = 'reconcile-driver-errors';
+    if (timedOut) {
+      out.ok = false;
+      out.code = 'reconcile-timeout';
+      out.error = '只读对账超时（' + timeoutMs + 'ms），未确认的条目保持 unknown，未重复提交';
+    } else if (!out.ok) out.code = 'reconcile-driver-errors';
     return out;
   }
 
@@ -240,7 +254,8 @@
     }
     const writer = createWeeklySiteWriter(o);
     return await WeeklyWriteback.runWeeklyWriteback({
-      ledger: o.ledger, write: writer.write, questionKeys: o.questionKeys, maxAttempts: o.maxAttempts
+      ledger: o.ledger, write: writer.write, questionKeys: o.questionKeys, maxAttempts: o.maxAttempts,
+      onProgress: typeof o.onProgress === 'function' ? o.onProgress : undefined
     });
   }
 

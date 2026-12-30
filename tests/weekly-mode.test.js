@@ -77,6 +77,9 @@ test('周测看板按题独立统计已收、已判、待写回、已写回和�
   assert.equal(out.overall.collected, 3);
   // 原版工作台六格所需：批改均分只算已判出 offlineScore 的卷，未定分难卷单列 undecided（不改动 lane 既有字段）。
   assert.equal(out.overall.avgScore, 2);
+  assert.equal(out.overall.writtenAvgScore, 2);
+  assert.equal(out.overall.entered, 1);
+  assert.equal(out.overall.enteredAvgScore, 2);
   assert.equal(out.overall.undecided, 0);
   assert.equal(out.allCollected, true);
 });
@@ -95,10 +98,36 @@ test('周测看板：批改均分只取 graded/rescored 的有效 offlineScore�
   assert.equal(out.overall.scored, 3);
   assert.equal(out.overall.undecided, 2);
   assert.equal(out.overall.avgScore, 3.3);
+  // 录入均分只认真正写回成功（proof.kind=writeback）的卷；collect-zero 的 rescored 不算录入。
+  assert.equal(out.overall.written, 0);
+  assert.equal(out.overall.writtenAvgScore, null);
+  // 已批改按网站已确认录入：collect-zero 的零分卷已在网站，计入已录入，不能算待录入。
+  assert.equal(out.overall.entered, 1);
+  assert.equal(out.overall.enteredAvgScore, 0);
   assert.equal(out.overall.pending, 2);
   assert.equal(out.lanes[0].scored, 3);
   assert.equal(out.lanes[0].pending, 2);
   assert.equal('undecided' in out.lanes[0], false);
+});
+
+test('周测看板：父页录入均分只取写回成功回执的卷，不拿未录入的 AI 分充数', () => {
+  const raw = { enabled: true, questions: [{ no: '19', totalPapers: 5, keepTail: 1 }, { no: '20', totalPapers: 5, keepTail: 1 }] };
+  const recs = [
+    { no: 'A1', paperKey: '19', offlineState: 'rescored', offlineScore: 8, offlineProof: { kind: 'writeback' } },
+    { no: 'A2', paperKey: '19', offlineState: 'rescored', offlineScore: 10, offlineProof: { kind: 'writeback' } },
+    { no: 'A3', paperKey: '19', offlineState: 'graded', offlineScore: 12 },
+    { no: 'B1', paperKey: '20', offlineState: 'rescored', offlineScore: 0, offlineProof: { kind: 'collect-zero' } },
+    { no: 'B2', paperKey: '20', offlineState: 'undecided', hard: true, offlineScore: 99 }
+  ];
+  const out = W.summarizeWeekly(raw, recs);
+  assert.equal(out.overall.scored, 4);
+  assert.equal(out.overall.written, 2);
+  assert.equal(out.overall.pending, 1);
+  assert.equal(out.overall.undecided, 1);
+  assert.equal(out.overall.avgScore, 7.5); // AI 已判口径：8+10+12+0 / 4
+  assert.equal(out.overall.writtenAvgScore, 9);
+  assert.equal(out.overall.entered, 3); // 两次真实写回 + 网站已确认的零分卷
+  assert.equal(out.overall.enteredAvgScore, 6); // (8+10+0)/3
 });
 
 test('周测看板拒绝无题目标识的记录，不把未知卷算到任何题', () => {

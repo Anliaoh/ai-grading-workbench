@@ -28,6 +28,9 @@
     if (typeof o.write !== 'function') return { ok: false, code: 'write-required', error: '周测写回需要注入 write 适配器' };
     const maxAttempts = Math.max(1, Math.floor(Number(o.maxAttempts) || 3));
     const out = { ok: true, written: [], unknown: [], retryable: [], blocked: [], errors: [] };
+    // 每份回执确认后立即通知调用方（主进程借此回填对应子会话记录），不再等整轮 197 份跑完才刷新界面。
+    // 回调只做本地账本→记录的投影，失败隔离在 progressErrors 里，不影响已确认的网站回执或后续写回。
+    const onProgress = typeof o.onProgress === 'function' ? o.onProgress : null;
     const snapshot = ledger.snapshot();
     const allKeys = (snapshot && Array.isArray(snapshot.lanes) ? snapshot.lanes : []).map(l => l.key);
     const keys = Array.isArray(o.questionKeys) ? o.questionKeys.map(String) : allKeys;
@@ -54,8 +57,17 @@
         if (res && res.ok === true && res.confirmed !== false) {
           const proof = res.proof && typeof res.proof === 'object' ? { ...res.proof } : { kind: 'writeback' };
           const done = ledger.confirmWriteback(key, no, begun.token, proof);
-          if (done && done.ok) out.written.push({ questionKey: key, no, score: begun.score, attempt: begun.attempt });
-          else out.errors.push({ questionKey: key, no, code: (done && done.code) || 'confirm-failed' });
+          if (done && done.ok) {
+            const item = { questionKey: key, no, score: begun.score, attempt: begun.attempt };
+            out.written.push(item);
+            if (onProgress) {
+              try { await onProgress({ type: 'written', ...item }); }
+              catch (err) {
+                if (!Array.isArray(out.progressErrors)) out.progressErrors = [];
+                out.progressErrors.push({ questionKey: key, no, error: String((err && err.message) || err) });
+              }
+            }
+          } else out.errors.push({ questionKey: key, no, code: (done && done.code) || 'confirm-failed' });
           continue;
         }
         if (res && res.notSent === true) {

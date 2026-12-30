@@ -50,6 +50,7 @@ test('渲染器：新阶段只在周测父任务运行；主按钮分支调用�
   assert.ok(takeover.includes('await window.api.loadCredential(cfg.siteUrl)'));
   assert.ok(takeover.includes('await window.api.siteAutofillLogin()'));
   assert.ok(takeover.includes('await weeklyRevealSiteForFlow('));
+  assert.ok(takeover.includes('await weeklyAdvanceSiteToTaskList(st, flow)'), '登录后落到教师首页时应自动进入考试阅卷任务列表');
   assert.ok(takeover.includes("flow.phase = 'connecting'"));
   assert.ok(takeover.includes("flow.phase = 'writing'; flow.error = ''; flow.note = ''; flow.lastResult = null; flow.lastAutoKey = '';"));
   assert.ok(takeover.includes('wsLoggedIn = true;'));
@@ -60,6 +61,7 @@ test('渲染器：新阶段只在周测父任务运行；主按钮分支调用�
   assert.ok(tick.includes('const summary = WeeklySiteFlow.summarize(weeklyParentPlan);'));
   assert.ok(tick.includes('if (!summary.ready || summary.pending <= 0) return;'));
   assert.ok(tick.includes('await siteStatusLite();'));
+  assert.ok(tick.includes('await weeklyAdvanceSiteToTaskList(st, flow)'), '后台登录探测也要从教师首页自动进入任务列表');
   assert.ok(tick.includes('await weeklyRunSiteWriteback({ auto: true });'));
   assert.ok(tick.includes('if (flow.lastAutoKey === sig) return;'));
   assert.ok(app.includes("name: 'weeklyParentSiteWriteback',"));
@@ -85,15 +87,40 @@ test('主进程：写回和对账成功路径回填子会话记录，带账本/�
   assert.ok(syncFn.includes('writeJson(sessionPath(child.id), sessionForDisk(child));'));
   assert.ok(!/saveSession\s*\(|CURRENT_FILE|CONFIG_FILE/.test(syncFn), '回填只能写各自子会话文件，不能切当前会话/配置');
   const wb = section(main, 'async function weeklyLedgerWritebackForCurrentSession(payload) {', "ipcMain.handle('weekly-ledger-writeback'");
-  assert.ok(wb.includes('const recordSync = syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);'));
+  assert.ok(wb.includes('const finalRecordSync = syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);'));
   assert.ok(wb.includes('return { ...out, snapshot, file, recordSync };'));
   assert.ok(wb.includes("return await withSessionScope(activeChild, () => zhixueReviewRescore({ no: String(item.no), score: item.score }));"), '写回回评必须在该子会话的请求作用域内运行');
+  assert.ok(wb.includes('onProgress: async () => { mergeLiveRecordSync(syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led)); }'), '每份确认后立即回填子记录');
+  assert.ok(wb.includes('changed: (Number(finalRecordSync.changed) || 0) + liveSync.changed,'), '最终汇总应包含逐份实时同步的份数');
   assert.ok(wb.includes("code: 'session-scope-missing'"), '缺少子会话作用域时不得提交');
   assert.ok(!wb.includes('function restore()') && !/writeJson\(\s*(CURRENT_FILE|CONFIG_FILE)/.test(wb), '写回不得切全局当前会话/配置');
   const rc = section(main, 'async function weeklyLedgerReconcileForCurrentSession(payload) {', "ipcMain.handle('weekly-ledger-reconcile'");
   assert.ok(rc.includes('const recordSync = syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);'));
   assert.ok(rc.includes('return { ...out, snapshot, file, recordSync };'));
-  assert.ok(rc.includes('const inv = await withSessionScope(activeChild, () => readZhixueReviewInventory());'), '回读盘点必须在该子会话的请求作用域内运行');
+  assert.ok(rc.includes('inv = await withSessionScope(activeChild, () => readZhixueReviewInventory({ ensureMs: 10000, inventoryMs: 20000 }));'), '回读盘点必须在该子会话的请求作用域内运行，并带单次超时');
+  assert.ok(rc.includes('const inventoryCache = new Map();') && rc.includes('let inv = inventoryCache.get(cacheKey);'), '同一题的 unknown 应共用一次盘点，不能逐条重读');
+  assert.ok(rc.includes('timeoutMs: 45000,'), '只读对账必须有总时限，不能占住写回周期');
   assert.ok(rc.includes("code: 'session-scope-missing'"), '缺少子会话作用域时不得回读');
   assert.ok(!rc.includes('function restore()') && !/writeJson\(\s*(CURRENT_FILE|CONFIG_FILE)/.test(rc), '对账不得切全局当前会话/配置');
+});
+
+test('智学网盘点会先从任务列表进入阅卷页，不在列表页对每条记录空等切题', () => {
+  const inv = section(main, 'async function readZhixueReviewInventory(limits) {', '// 只读回评记录第1页');
+  assert.ok(inv.includes("siteAdapterEval('status', null, Math.min(ensureMs, 8000))"));
+  assert.ok(inv.includes("if (st && st.taskList === true) {"));
+  assert.ok(inv.includes("siteAdapterEval('clickTask', { targetNo: expectedQuestionNo }, Math.min(ensureMs, 30000))"));
+  assert.ok(inv.indexOf("siteAdapterEval('clickTask'") < inv.indexOf("siteAdapterEval('ensureQuestion'"), '先进入目标题再走稳定校验');
+  assert.ok(inv.includes('const ensureMs = Math.max(1000, Number(limits && limits.ensureMs) || 45000);'));
+  assert.ok(inv.includes('const inventoryMs = Math.max(1000, Number(limits && limits.inventoryMs) || 90000);'));
+});
+
+test('主进程与站点桥转发逐份进度回调；周测接管复用适配器 goTaskList，不写单题配置', () => {
+  const bridge = fs.readFileSync(path.join(ROOT, 'src', 'grading', 'weekly-site-bridge.js'), 'utf8');
+  assert.ok(bridge.includes("onProgress: typeof o.onProgress === 'function' ? o.onProgress : undefined"));
+  assert.ok(app.includes('async function weeklyAdvanceSiteToTaskList(st, flow) {'));
+  const helper = section(app, 'async function weeklyAdvanceSiteToTaskList(st, flow) {', 'async function weeklyRevealSiteForFlow(');
+  assert.ok(helper.includes("adapter.id !== 'zhixue'"));
+  assert.ok(helper.includes("window.api.siteEval(adapter.code('goTaskList'))"));
+  assert.ok(helper.includes('Date.now() - _weeklyLandingTryAt < 2500'));
+  assert.ok(!/writeConfig|finishWorkspaceLogin|workspaceOpenSite/.test(helper));
 });

@@ -52,6 +52,42 @@ test('成功确认：逐题带 token 调 write，确认后账本 written，再�
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('逐份确认后立即 onProgress 通知（此时账本已 written）；回调失败只记录 progressErrors，不阻断后续写回', async () => {
+  const { dir, led } = seeded();
+  const seen = [];
+  try {
+    const out = await runWeeklyWriteback({
+      ledger: led,
+      write: async (p) => ({ ok: true, confirmed: true, proof: { kind: 'weekly-site-writeback', verifiedScore: p.score } }),
+      onProgress: async (item) => {
+        const st = led.status(item.questionKey, item.no).entry;
+        seen.push({ type: item.type, q: item.questionKey, no: item.no, score: item.score, ledger: st.status, laneWritten: led.snapshot().lanes.find(l => l.key === item.questionKey).written });
+      }
+    });
+    assert.equal(out.ok, true);
+    assert.deepEqual(seen, [
+      { type: 'written', q: '17', no: '17-01', score: 18, ledger: 'written', laneWritten: 1 },
+      { type: 'written', q: '18', no: '18-01', score: 7, ledger: 'written', laneWritten: 1 }
+    ]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+
+  const second = seeded();
+  try {
+    let calls = 0;
+    const out = await runWeeklyWriteback({
+      ledger: second.led,
+      write: async () => ({ ok: true, confirmed: true, proof: { kind: 'weekly-site-writeback' } }),
+      onProgress: async () => { calls++; throw new Error('disk temporarily busy'); }
+    });
+    assert.equal(calls, 2);
+    assert.equal(out.ok, true);
+    assert.equal(out.written.length, 2);
+    assert.deepEqual(out.progressErrors.map(x => [x.questionKey, x.no, x.error]), [['17', '17-01', 'disk temporarily busy'], ['18', '18-01', 'disk temporarily busy']]);
+    assert.equal(second.led.status('17', '17-01').entry.status, 'written');
+    assert.equal(second.led.status('18', '18-01').entry.status, 'written');
+  } finally { fs.rmSync(second.dir, { recursive: true, force: true }); }
+});
+
 test('超时/抛异常→unknown：绝不自动重发，第二题的成功不受影响', async () => {
   const { dir, led } = seeded();
   try {

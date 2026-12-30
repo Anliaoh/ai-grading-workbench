@@ -201,6 +201,10 @@
     if (!plan.ok || !plan.enabled) return plan;
     const list = Array.isArray(records) ? records : [];
     let scoreSum = 0;
+    let writtenScoreSum = 0;
+    let writtenScoreCount = 0;
+    let enteredScoreSum = 0;
+    let enteredScoreCount = 0;
     let undecided = 0;
     const lanes = plan.lanes.map(({ lane, question, ...state }) => {
       const own = list.filter(r => r && questionKey(r.paperKey || '') === questionKey(question.key));
@@ -213,6 +217,18 @@
       for (const r of own) {
         if (r.offlineState === 'undecided') undecided += 1;
         if ((r.offlineState === 'graded' || r.offlineState === 'rescored') && Number.isFinite(Number(r.offlineScore))) scoreSum += Number(r.offlineScore);
+        // 老师口径：父页「已批改」只算真正录入网站（有 writeback 回执）的卷，均分也只取这些卷。
+        // 全量 AI 已判均分仍保留 avgScore，供判分侧/tooltip 使用，不混成录入口径。
+        if (r.offlineState === 'rescored' && r.offlineProof && r.offlineProof.kind === 'writeback' && Number.isFinite(Number(r.offlineScore))) {
+          writtenScoreSum += Number(r.offlineScore);
+          writtenScoreCount += 1;
+        }
+        // 已录入口径含采集时网站已确认的零分卷（collect-zero）；它们已经落网站，不需要再写回，
+        // 与 still-pending 的 graded 卷分开，避免父页把已完成卷算成“待录入”。
+        if (r.offlineState === 'rescored' && Number.isFinite(Number(r.offlineScore))) {
+          enteredScoreSum += Number(r.offlineScore);
+          enteredScoreCount += 1;
+        }
       }
       const laneOut = { lane, key: question.key, no: question.no, title: question.title, fullScore: question.fullScore, ...state, tailReserved, scored, pending, written };
       // 材料/标准版本号只在登记过时透出；老配置的 lane 形状保持原样。
@@ -226,6 +242,9 @@
     }), { target: 0, collected: 0, scored: 0, pending: 0, written: 0, tailReserved: 0 });
     overall.undecided = undecided;
     overall.avgScore = overall.scored > 0 ? Math.round(scoreSum / overall.scored * 10) / 10 : null;
+    overall.writtenAvgScore = writtenScoreCount > 0 ? Math.round(writtenScoreSum / writtenScoreCount * 10) / 10 : null;
+    overall.entered = enteredScoreCount;
+    overall.enteredAvgScore = enteredScoreCount > 0 ? Math.round(enteredScoreSum / enteredScoreCount * 10) / 10 : null;
     return { ok: true, enabled: true, lanes, overall, allCollected: lanes.every(x => x.ready) };
   }
 
