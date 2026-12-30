@@ -2370,7 +2370,7 @@ function normalizeConfig(raw) {
   cfg.offline = { ...DEFAULT_CONFIG.offline, ...((raw && raw.offline) || {}) };
   const weekly = WeeklyMode.normalizeWeeklyConfig(raw && raw.weekly);
   // 坏配置不能悄悄退回成普通单题去打分；保留开关为开并记录错误，启动前由界面/主进程拦截。
-  cfg.weekly = weekly.ok ? { enabled: !!weekly.enabled, questions: weekly.questions || [] }
+  cfg.weekly = weekly.ok ? { enabled: !!weekly.enabled, questions: weekly.questions || [], keepTail: weekly.keepTail == null ? null : weekly.keepTail }
     : { enabled: true, questions: [], error: weekly.error };
   return cfg;
 }
@@ -3659,7 +3659,15 @@ ipcMain.handle('write-config', (e, cfg) => {
       if (pinned) norm.totalPinned = true; else delete norm.totalPinned;
     }
   } catch (err) {}
-  writeJson(CONFIG_FILE, norm);
+  // 周测父页保存配置时，渲染层拿的是父会话快照（offline.keepTail 是父任务自己的旧值），
+  // 不能把这份快照顺手写进全局配置，否则普通模式的默认留尾数也会被周测设置带动。
+  // 全局只保留保存前的普通值；父会话自身的 offline 也在下面单独保持原值。
+  const weeklyWrite = !!(norm.weekly && norm.weekly.enabled);
+  const previousGlobalTail = weeklyWrite
+    ? normalizeConfig(readJson(CONFIG_FILE, null) || {}).offline.keepTail
+    : norm.offline.keepTail;
+  const globalNorm = weeklyWrite ? { ...norm, offline: { ...norm.offline, keepTail: previousGlobalTail } } : norm;
+  writeJson(CONFIG_FILE, globalNorm);
   // 每次改卷单独存：配置/材料变动同步写进当前会话，继续上次时读到的是本任务自己的数据
   try {
     const cur = readJson(CURRENT_FILE, null);
@@ -3672,12 +3680,49 @@ ipcMain.handle('write-config', (e, cfg) => {
         if ((s.records || []).length === 0 && Number(s.config && s.config.siteReadCount) === 0
           && Number(norm.siteReadCount) > 0) {
           norm.siteReadCount = 0;
-          try { writeJson(CONFIG_FILE, norm); } catch (e) {}
+          try { writeJson(CONFIG_FILE, globalNorm); } catch (e) {}
+        }
+        // 周测的内部留尾数只认 weekly.keepTail；父会话原来的 offline 是普通模式字段，
+        // 不从周测输入框回写，也不因周测保存被覆盖。
+        if (weeklyWrite && s.config && s.config.weekly && s.config.weekly.enabled) {
+          const oldTail = s.config.offline && s.config.offline.keepTail;
+          norm.offline.keepTail = oldTail !== undefined && Number.isFinite(Number(oldTail))
+            ? Math.floor(Number(oldTail)) : normalizeConfig(s.config).offline.keepTail;
         }
         s.config = norm; writeJson(sf, s);
       }
     }
   } catch (err) {}
+  const weeklyTailValue = norm.weekly && norm.weekly.enabled ? norm.weekly.keepTail : null;
+  const weeklyShared = weeklyTailValue !== null && weeklyTailValue !== undefined && weeklyTailValue !== '' ? Number(weeklyTailValue) : NaN;
+  // 周测的通用留尾数只在周测内生效：普通任务的 offline.keepTail 保持原值；
+  // 已经建立的同父未归档子会话同步这一个值，之后采集/留尾计划按它执行。
+  // 已收的卷与已判结果不回改，只影响后续取卷与尾卷目标。
+  if (Number.isFinite(weeklyShared)) {
+    try {
+      const cur = readJson(CURRENT_FILE, null);
+      const ps = cur && cur.id ? readJson(sessionPath(cur.id), null) : null;
+      if (ps && ps.archived !== true && ps.config && ps.config.weekly && ps.config.weekly.enabled === true) {
+        const updatedChildren = [];
+        for (const f of fs.readdirSync(SESSIONS_DIR)) {
+          if (!/\.json$/i.test(f)) continue;
+          const child = readJson(path.join(SESSIONS_DIR, f), null);
+          if (!child || child.archived === true || String(child.id) === String(ps.id)) continue;
+          const link = WeeklyMode.weeklyParentOf(child);
+          if (!link || String(link.parentId) !== String(ps.id)) continue;
+          if (!child.config || typeof child.config !== 'object') continue;
+          child.config.offline = child.config.offline && typeof child.config.offline === 'object' ? child.config.offline : {};
+          if (Number(child.config.offline.keepTail) === weeklyShared) continue;
+          child.config.offline.keepTail = weeklyShared;
+          backupSessionBeforeSave(child);
+          child.updatedAt = new Date().toISOString();
+          writeJson(sessionPath(child.id), sessionForDisk(child));
+          updatedChildren.push(child.id);
+        }
+        return { ok: true, weeklyKeepTail: { value: weeklyShared, updatedChildren } };
+      }
+    } catch (err) {}
+  }
   return { ok: true };
 });
 

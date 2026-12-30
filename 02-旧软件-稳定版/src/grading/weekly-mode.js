@@ -22,10 +22,22 @@
 
   // 周测不是把同一场的多题压进一套标准，而是同场多道彼此独立的题。
   // 这里只保存调度必需的结构；材料原文仍由调用方按题保存，不能共用一份评分标准。
-  function normalizeWeeklyConfig(raw) {
+  // 周测的「通用设置」只有一份末尾留尾数，所有题必须按同一个值收集。
+  // 新配置存 raw.keepTail；老配置没有该字段时，各题值相同的可无损迁移，
+  // 各题值不同的仍保留旧口径，等老师在界面保存一次后统一。
+  function normalizeWeeklyConfig(raw, commonKeepTail) {
     raw = raw && typeof raw === 'object' ? raw : {};
-    if (!raw.enabled) return { ok: true, enabled: false, questions: [] };
+    const tailInput = commonKeepTail !== undefined ? commonKeepTail : raw.keepTail;
+    const hasSharedTail = tailInput !== undefined && tailInput !== null && tailInput !== ''
+      && Number.isFinite(Number(tailInput));
+    const explicitTail = hasSharedTail ? Math.max(0, Math.floor(Number(tailInput))) : null;
+    if (!raw.enabled) return { ok: true, enabled: false, questions: [], keepTail: explicitTail };
     const source = Array.isArray(raw.questions) ? raw.questions : [];
+    let sharedTail = explicitTail;
+    if (sharedTail == null && source.length) {
+      const tails = source.map(q => Math.max(0, Math.floor(Number(q && q.keepTail) || 0)));
+      if (tails.every(n => n === tails[0])) sharedTail = tails[0];
+    }
     const questions = [];
     const seen = new Set();
     for (let i = 0; i < source.length; i++) {
@@ -36,7 +48,7 @@
       if (seen.has(key)) return { ok: false, error: `周测题号重复：${no}` };
       seen.add(key);
       const total = Math.max(0, Math.floor(Number(q.totalPapers) || 0));
-      const keepTail = Math.max(0, Math.floor(Number(q.keepTail) || 0));
+      const keepTail = sharedTail == null ? Math.max(0, Math.floor(Number(q.keepTail) || 0)) : sharedTail;
       questions.push({
         key, no,
         title: cleanText(q.title) || `第${no}题`,
@@ -57,7 +69,7 @@
     }
     if (questions.length < 2) return { ok: false, error: '周测至少需要两道题' };
     if (questions.length > 8) return { ok: false, error: '周测最多支持8道题' };
-    return { ok: true, enabled: true, questions };
+    return { ok: true, enabled: true, questions, keepTail: sharedTail };
   }
 
   function paperQuestionKey(record, questions) {
@@ -98,7 +110,13 @@
     // 份数缺失不能继承主任务的合计份数（那会把五题合计当成这一题的份数）。
     const total = q.totalPapers;
     if (!(total > 0)) return { ok: false, error: `周测第${q.no}题缺少全卷份数` };
-    const keepTail = Math.min(total, Math.max(0, Number(q.keepTail) || 0));
+    // 新周测把通用留尾数保存在父配置 weekly.keepTail；子会话沿用父的统一值。
+    // 兼容旧测试/旧配置：父没有 shared keepTail 时仍按本题值。
+    const parentTail = parent.weekly && typeof parent.weekly === 'object'
+      && parent.weekly.keepTail !== undefined && parent.weekly.keepTail !== null
+      && parent.weekly.keepTail !== '' && Number.isFinite(Number(parent.weekly.keepTail))
+      ? Number(parent.weekly.keepTail) : null;
+    const keepTail = Math.min(total, Math.max(0, parentTail == null ? (Number(q.keepTail) || 0) : parentTail));
     return {
       ok: true,
       config: {

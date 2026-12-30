@@ -271,3 +271,49 @@ test('周测收集遇断线未收满即停，不启动后面的题，也不报�
   assert.equal(out.lanes.length, 1);
   assert.equal(out.lanes[0].ready, false);
 });
+
+test('周测通用留尾数写一份就统一所有题，忽略各题旧的独立值', () => {
+  const raw = { enabled: true, keepTail: 5, questions: [
+    { no: '19', totalPapers: 79, keepTail: 3, fullScore: 12 },
+    { no: '20', totalPapers: 79, keepTail: 7, fullScore: 13 },
+    { no: '21', totalPapers: 79, keepTail: 0, fullScore: 12 }
+  ] };
+  const cfg = W.normalizeWeeklyConfig(raw);
+  assert.equal(cfg.ok, true);
+  assert.equal(cfg.keepTail, 5);
+  assert.deepEqual(cfg.questions.map(q => q.keepTail), [5, 5, 5]);
+  const plan = W.buildWeeklyPlan(raw, []);
+  assert.deepEqual(plan.lanes.map(x => x.target), [74, 74, 74]);
+  // 保存表单时的通用输入覆盖旧 JSON 的 per-question 值。
+  const saved = W.normalizeWeeklyConfig({ enabled: true, questions: raw.questions }, 4);
+  assert.equal(saved.keepTail, 4);
+  assert.deepEqual(saved.questions.map(q => q.keepTail), [4, 4, 4]);
+});
+
+test('已经建立的周测子会话跟随父的统一留尾数，普通模式 offline.keepTail 不改', () => {
+  const parent = {
+    teacher: '教师D', totalPapers: 400,
+    offline: { enabled: true, lanes: 8, batchSize: 30, keepTail: 12, collectFirst: true },
+    weekly: { enabled: true, keepTail: 6 }
+  };
+  const rawQuestion = { no: '19', totalPapers: 79, keepTail: 3, fullScore: 12, rubric: '19标准' };
+  const child = W.childConfigForQuestion(parent, rawQuestion, 'P1');
+  assert.equal(child.ok, true);
+  assert.equal(child.config.offline.keepTail, 6);
+  // 非周测配置不走 weekly.keepTail；普通任务继续使用自己的 offline.keepTail。
+  const ordinary = W.childConfigForQuestion({ ...parent, weekly: { enabled: false } }, rawQuestion, 'P1');
+  assert.equal(ordinary.config.offline.keepTail, 3);
+});
+
+test('旧周测配置保存后保留共享值；没有显式共享值的老数据仍可读取', () => {
+  const legacyUniform = { enabled: true, questions: [
+    { no: '19', totalPapers: 79, keepTail: 3 }, { no: '20', totalPapers: 79, keepTail: 3 }
+  ] };
+  const a = W.normalizeWeeklyConfig(legacyUniform);
+  assert.equal(a.keepTail, 3);
+  assert.deepEqual(a.questions.map(q => q.keepTail), [3, 3]);
+  const disabled = W.normalizeWeeklyConfig({ enabled: false, questions: [] }, 5);
+  assert.equal(disabled.ok, true);
+  assert.equal(disabled.enabled, false);
+  assert.equal(disabled.keepTail, 5);
+});

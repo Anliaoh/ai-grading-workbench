@@ -578,7 +578,7 @@ function fillConfigForm() {
   if ($('offlineOn')) $('offlineOn').checked = !!off.enabled;
   if ($('offlineLanes')) $('offlineLanes').value = off.lanes ?? 8;
   if ($('offlineBatch')) $('offlineBatch').value = off.batchSize ?? 30;
-  if ($('offlineKeepTail')) $('offlineKeepTail').value = off.keepTail ?? 12;
+  if ($('offlineKeepTail')) $('offlineKeepTail').value = weeklyKeepTailScope() ? weeklyKeepTail() : (off.keepTail ?? 12);
   if ($('recheckLanes')) $('recheckLanes').value = cfg.recheckLanes ?? 4;
   syncOfflineUI();
 
@@ -639,7 +639,10 @@ function collectConfig() {
       // 输入框已经去掉了（批量改成「判够一路一轮就录」），这里保留旧值不要每次保存都重置
       batchSize: Math.max(1, Math.min(200, Math.floor(num(($('offlineBatch') || {}).value, Number(cfg.offline && cfg.offline.batchSize) || 30)))),
       // 末尾留几份不提前交 0 分：全交完网站会判「批改完成」，回评窗口就关了，前面那些 0 分改不回来
-      keepTail: Math.max(0, Math.min(40, Math.floor(num(($('offlineKeepTail') || {}).value, 12)))),
+      // 周测的留尾数存 config.weekly.keepTail，只在周测内生效；编辑它不能顺手改掉普通模式的默认值。
+      keepTail: weeklyKeepTailScope()
+        ? offlineKeepTail()
+        : Math.max(0, Math.min(40, Math.floor(num(($('offlineKeepTail') || {}).value, 12)))),
       // F283：收集模式开关（界面暂无勾选框，手动在config.json里设；保存时不重置）。
       // 子阶段 offlinePhase 存在会话里（权威源），不放 config——sessionOpen 会用会话快照覆盖 config。
       collectFirst: !!(cfg && cfg.offline && cfg.offline.collectFirst)
@@ -5260,6 +5263,7 @@ async function openHistorySession(id, wantSimilar = false) {
   cfg = await window.api.readConfig();
   currentSession = r.session;
   currentView = r.view;
+  syncKeepTailFieldFromConfig();
   // 切换会话时，旧的二评完成标记和计时器不能跟着新会话走。
   resetSecondProgressState();
   await refreshSession();
@@ -5313,6 +5317,7 @@ async function restartSecondReview(id) {
   cfg = await window.api.readConfig();
   currentSession = r.session;
   currentView = r.view;
+  syncKeepTailFieldFromConfig();
   // 清掉本会话的二评进度残留（若之前有），让重建从0开始
   resetSecondProgressState();
   await refreshSession();
@@ -10482,6 +10487,29 @@ function offlineKeepTail() {
   const n = Number(cfg && cfg.offline && cfg.offline.keepTail);
   return Math.max(0, Math.min(40, Number.isFinite(n) ? Math.floor(n) : 12));
 }
+// 周测的通用留尾数只有一份，优先级高于各题JSON里的旧 keepTail；普通任务仍用 offline.keepTail。
+function weeklyKeepTailScope() {
+  return !!((cfg && cfg.weekly && cfg.weekly.enabled)
+    || ($('wsWeeklyOn') && $('wsWeeklyOn').checked)
+    || (currentSession && weeklyParentNow && weeklyParentNow()));
+}
+function weeklyKeepTail() {
+  const v = cfg && cfg.weekly && cfg.weekly.keepTail;
+  if (v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v))) {
+    return Math.max(0, Math.min(40, Math.floor(Number(v))));
+  }
+  return offlineKeepTail();
+}
+// 从历史记录打开另一个会话时，配置已换成该会话的快照；这一个输入框也必须跟着换，
+// 否则周测父页会显示上一个普通任务的留尾数（实际保存的仍是周测共享值）。
+function syncKeepTailFieldFromConfig() {
+  // 周测开关也属于会话快照。不先同步它，刚从周测父页切到普通子页时，
+  // 旧勾选会让这个框继续走周测分支并显示错误的值。
+  fillWeeklyEditor();
+  const tail = $('offlineKeepTail');
+  if (tail) tail.value = weeklyKeepTailScope() ? weeklyKeepTail() : (cfg && cfg.offline ? (cfg.offline.keepTail ?? 12) : 12);
+  syncOfflineUI();
+}
 // F283/F284（2026-12-10 一评重构）：收集模式三子阶段——
 //   'collect'    1期：只过卷下载+攒本地收集表，不派活不录入（collectFirstOn()=true）
 //   'dispatched' 2期已派活：卷已收齐，恢复录入/进度/派活补位，但不再过卷
@@ -10523,6 +10551,15 @@ function syncOfflineUI() {
   const on = !!($('offlineOn') && $('offlineOn').checked);
   if ($('offlineFields')) $('offlineFields').hidden = !on;
   if ($('btnOfflineAgents')) $('btnOfflineAgents').hidden = !on;
+  const tail = $('offlineKeepTail');
+  if (tail) {
+    const weekly = weeklyKeepTailScope();
+    tail.title = weekly
+      ? '周测通用设置：所有题共用同一留尾数，只影响周测；已收的卷不撤回，已完成的任务不追溯'
+      : '普通单题留尾：最后这几份不提前交0分，改成软件自己判（周测请在周测模式中设置统一的留尾数）';
+    const label = tail.closest('label');
+    if (label) label.title = tail.title;
+  }
 }
 
 // 多通道面板：复核和离线批改共用（同一套 lane 概念，只是指令不同）
@@ -13141,20 +13178,21 @@ function saveWeeklyEditor() {
     if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = 'JSON 格式错误：' + e.message;
     return;
   }
-  const checked = WeeklyMode.normalizeWeeklyConfig({ enabled: !!$('wsWeeklyOn').checked, questions });
+  const commonTail = Math.max(0, Math.min(40, Math.floor(num(($('offlineKeepTail') || {}).value, weeklyKeepTail()))));
+  const checked = WeeklyMode.normalizeWeeklyConfig({ enabled: !!$('wsWeeklyOn').checked, questions }, commonTail);
   if (!checked.ok) {
     if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = checked.error;
     return;
   }
   cfg.weekly = checked;
   window.api.writeConfig(cfg);
-  if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = checked.enabled ? `已保存 ${checked.questions.length} 道周测题` : '已关闭周测模式';
+  if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = checked.enabled ? `已保存 ${checked.questions.length} 道周测题（各题统一留尾 ${checked.keepTail} 份）` : '已关闭周测模式';
   renderWorkspace();
 }
 
 function weeklyWorkspaceState() {
   if (!window.WeeklyMode) return { on: false, ok: false, error: '周测模块未加载' };
-  const norm = WeeklyMode.normalizeWeeklyConfig(cfg.weekly || { enabled: false, questions: [] });
+  const norm = WeeklyMode.normalizeWeeklyConfig(cfg.weekly || { enabled: false, questions: [] }, weeklyKeepTail());
   if (!norm.ok) return { on: true, ok: false, error: norm.error, norm };
   const has = m => !!(m && ((m.text || '').trim() || (Array.isArray(m.files) && m.files.length)));
   const bad = norm.enabled ? norm.questions.find(q => !q.materials || !has(q.materials.rubric) || (!has(q.materials.original) && !has(q.materials.answer))) : null;
@@ -13609,11 +13647,11 @@ function renderWorkspace() {
   renderAuditLevel();
   const weekly = weeklyWorkspaceState();
   if ($('weeklyBox')) $('weeklyBox').open = weekly.on || !!($('weeklyBox').open);
-  if ($('wsWeeklyHint') && weekly.on) $('wsWeeklyHint').textContent = weekly.ok ? `周测已启用（${weekly.norm.questions.length} 题，独立留尾）` : weekly.error;
+  if ($('wsWeeklyHint') && weekly.on) $('wsWeeklyHint').textContent = weekly.ok ? `周测已启用（${weekly.norm.questions.length} 题，各题统一留尾 ${weekly.norm.keepTail} 份）` : weekly.error;
   const checks = weekly.on ? [
     [wsLoggedIn, '登录阅卷网站'],
     [wsInfoConfirmed, '确认信息（周测按各题份数独立收集）'],
-    [weekly.ok, weekly.error || '周测各题材料与留尾配置'],
+    [weekly.ok, weekly.error || '周测各题材料与通用留尾配置'],
     [cfg.aiMode === 'wbproxy', 'WorkBuddy 代理模式']
   ] : [
     [wsLoggedIn, '登录阅卷网站'],
@@ -13627,7 +13665,7 @@ function renderWorkspace() {
   }
   wsMarkStep($('wsCard4'), $('wsReadyState'), ready, ready ? '可以开始' : '待完成前面步骤');
   if ($('btnWsStart')) $('btnWsStart').disabled = !ready;
-  if ($('btnWsStart')) $('btnWsStart').textContent = weekly.on ? '开始周测过卷（逐题独立留尾）' : '开始过卷';
+  if ($('btnWsStart')) $('btnWsStart').textContent = weekly.on ? '开始周测过卷（各题统一留尾）' : '开始过卷';
   reportLiveProgress();
 }
 
@@ -15979,10 +16017,18 @@ function bindAll() {
   // 不能只写磁盘等人手动刷新：采集循环每轮都读 offlineKeepTail()。
   if ($('offlineKeepTail')) $('offlineKeepTail').onchange = async () => {
     const el = $('offlineKeepTail');
-    const prev = offlineKeepTail();
+    const weekly = weeklyKeepTailScope();
+    const prev = weekly ? weeklyKeepTail() : offlineKeepTail();
+    const prevWeekly = cfg.weekly ? JSON.parse(JSON.stringify(cfg.weekly)) : cfg.weekly;
     const next = Math.max(0, Math.min(40, Math.floor(num(el.value, prev))));
     el.value = next;
-    cfg = { ...cfg, offline: { ...(cfg.offline || {}), keepTail: next } };
+    if (weekly) {
+      // 只改周测共享值并镜像到各题配置；offline.keepTail 是普通模式的设置，保持原样。
+      cfg = { ...cfg, weekly: { ...(cfg.weekly || {}), enabled: true, keepTail: next,
+        questions: (Array.isArray(cfg.weekly && cfg.weekly.questions) ? cfg.weekly.questions : []).map(q => ({ ...q, keepTail: next })) } };
+    } else {
+      cfg = { ...cfg, offline: { ...(cfg.offline || {}), keepTail: next } };
+    }
     let saved = false;
     try {
       const r = await window.api.writeConfig(collectConfig());
@@ -15990,11 +16036,14 @@ function bindAll() {
     } catch (e) {}
     if (!saved) {
       el.value = prev;
-      cfg = { ...cfg, offline: { ...(cfg.offline || {}), keepTail: prev } };
-      toast(`留尾份数未保存，仍为 ${prev} 份`, true);
+      if (weekly) cfg = { ...cfg, weekly: prevWeekly };
+      else cfg = { ...cfg, offline: { ...(cfg.offline || {}), keepTail: prev } };
+      toast(`${weekly ? '周测留尾份数' : '留尾份数'}未保存，仍为 ${prev} 份`, true);
       return;
     }
-    toast(`留尾份数已保存为 ${next} 份；已收的卷不会撤回，后续取卷按新值执行`);
+    toast(weekly
+      ? `周测各题统一留尾已保存为 ${next} 份（只影响周测）；已收的卷不会撤回，已完成的任务不追溯`
+      : `留尾份数已保存为 ${next} 份；已收的卷不会撤回，后续取卷按新值执行`);
     try { await refreshStats(); } catch (e) {}
   };
   if ($('btnOfflineAgents')) $('btnOfflineAgents').onclick = startOfflineAgents;
