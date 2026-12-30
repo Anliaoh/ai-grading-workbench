@@ -111,13 +111,13 @@
         <div class="ws-card ws-step-card" id="wsCard4" hidden>
         <div class="ws-head"><span class="ws-no">4</span><div><b>开始过卷</b><p>点「开始过卷」后软件自动登录并取卷（只下载原卷，不判分）；一评和复核都使用老师选定的同一种模式：独立 AI，或 WorkBuddy 子代理。</p></div><span class="ws-status" id="wsReadyState">待完成前面步骤</span></div>
           <div class="ws-body">
-            <details class="ws-weekly" id="weeklyBox" style="margin:12px 0;padding:12px 14px;border:1px solid #b9d9d0;border-radius:12px;background:#f3fbf8">
-              <summary style="cursor:pointer;font-weight:600">周测模式（智学网多题）</summary>
-              <p class="ws-api-hint">启用后按题建立独立子会话：每题独立留尾、独立评分和写回。下面填写题目数组（JSON），每题包含题号、原卷份数、留尾份数、评分标准和材料。</p>
-              <label style="display:flex;gap:6px;align-items:center;margin:6px 0"><input type="checkbox" id="wsWeeklyOn"> 启用周测模式</label>
-              <textarea id="wsWeeklyJson" spellcheck="false" style="width:100%;min-height:120px;font:12px/1.5 Consolas,monospace" placeholder='[{"no":"17","title":"17题","totalPapers":235,"keepTail":3,"rubric":"评分标准…"}]'></textarea>
-              <div class="ws-actions"><button class="btn" id="btnWeeklySave" type="button">保存周测配置</button><span id="wsWeeklyHint" class="ws-api-hint"></span></div>
-            </details>
+            <div class="ws-weekly" id="weeklyBox" style="margin:12px 0;padding:12px 14px;border:1px solid #b9d9d0;border-radius:12px;background:#f3fbf8">
+              <label style="display:flex;gap:8px;align-items:center;font-weight:600;cursor:pointer"><input type="checkbox" id="wsWeeklyOn" style="width:18px;height:18px"> 周测模式（多题一起批）</label>
+              <div id="wsWeeklyTailRow" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0 4px"><label>末尾留 <input type="number" id="wsWeeklyKeepTail" min="0" max="40" step="1" value="3" style="width:72px"> 份用软件判</label><span class="ws-api-hint" id="wsWeeklyAutoInfo">勾选后自动使用第二步识别的题目、份数和第三步上传的材料</span></div>
+              <div id="wsWeeklyHint" class="ws-api-hint" aria-live="polite"></div>
+              <textarea id="wsWeeklyJson" spellcheck="false" hidden aria-hidden="true"></textarea>
+              <button id="btnWeeklySave" type="button" hidden>保存周测配置</button>
+            </div>
             <div class="ws-ready" id="wsReadyList"></div>
             <div class="ws-actions"><button class="btn" id="btnWsBack3">上一步</button><button class="btn" id="btnWsApi">使用 API 接入</button><button class="btn primary big" id="btnWsStart">开始过卷</button></div>
             <div class="ws-api-panel" id="wsApiPanel" hidden>

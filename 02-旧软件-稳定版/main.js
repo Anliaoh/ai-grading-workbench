@@ -11563,10 +11563,74 @@ function mergeAbandonedSameQuestionSessions(s) {
     const acceptedFor = qq => new Set(['第' + qq + '题', '第' + qq]);
     const currentFile = safeName(s.id) + '.json';
     const candidates = [];
+    // 启动时历史目录可能有几十份几十MB的会话，records 里的原卷图片占绝大多数。
+    // 先用很小的头部+尾部窗口读配置和归档标记，只有身份/题目可能匹配的才读全文件。
+    // 解析不了就返回 null 让下面回退 readJson，宁可多读也不能漏接。
+    const mergeWindow = (file, start, length) => {
+      let fd = -1;
+      try {
+        fd = fs.openSync(file, 'r');
+        const bytes = new Uint8Array(Math.max(0, length));
+        const n = fs.readSync(fd, bytes, 0, bytes.length, start);
+        if (typeof Buffer !== 'undefined') return Buffer.from(bytes.subarray(0, n)).toString('utf8');
+        let raw = '';
+        for (let i = 0; i < n; i += 8192) raw += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(n, i + 8192)));
+        try { return decodeURIComponent(escape(raw)); } catch (e) { return raw; }
+      } catch (e) { return ''; }
+      finally { if (fd >= 0) { try { fs.closeSync(fd); } catch (e) {} } }
+    };
+    const loadMergeMeta = file => {
+      try {
+        const size = fs.statSync(file).size;
+        const WIN = 256 * 1024;
+        if (size <= WIN) return null;
+        const head = mergeWindow(file, 0, WIN);
+        const keyRe = /"records"\s*:\s*\[/g;
+        let m, header = null, bracketAt = -1;
+        while ((m = keyRe.exec(head))) {
+          try {
+            const obj = JSON.parse(head.slice(0, m.index).replace(/,\s*$/, '') + '}');
+            if (obj && typeof obj === 'object' && !Array.isArray(obj)) { header = obj; bracketAt = keyRe.lastIndex; }
+          } catch (e) {}
+        }
+        if (!header || bracketAt < 0) return null;
+        const first = head.slice(bracketAt).trimStart();
+        // 空 records 直接当不符合；半截窗口看不到元素则回退完整读取。
+        if (!first || first.startsWith(']')) return null;
+        const tailStart = Math.max(0, size - WIN);
+        const tail = mergeWindow(file, tailStart, size - tailStart);
+        // 旧版 writeJson 用两空格缩进；records 之后追加的顶层字段固定是
+        // 行首恰好两个空格。只认这个形状，不把记录字符串里恰好出现
+        // "archived":true 之类的文字误当成顶层状态。
+        const boolTail = key => {
+          const matches = [...tail.matchAll(new RegExp('(?:^|\\r?\\n)  "' + key + '"\\s*:\\s*(true|false)', 'g'))];
+          const mm = matches[matches.length - 1];
+          return mm ? mm[1] === 'true' : undefined;
+        };
+        const stringTail = key => {
+          const matches = [...tail.matchAll(new RegExp('(?:^|\\r?\\n)  "' + key + '"\\s*:\\s*"([^"\\\\]*)"', 'g'))];
+          const mm = matches[matches.length - 1];
+          return mm ? mm[1] : undefined;
+        };
+        for (const key of ['archived', 'carryoverPending']) {
+          const v = boolTail(key);
+          if (v !== undefined) header[key] = v;
+        }
+        for (const key of ['phase', 'carryoverConsumedAt']) {
+          const v = stringTail(key);
+          if (v !== undefined) header[key] = v;
+        }
+        header.__mergeMetaOnly = true;
+        header.records = null;
+        return header;
+      } catch (e) { return null; }
+    };
     for (const fn of fs.readdirSync(SESSIONS_DIR)) {
       if (!/\.json$/i.test(fn) || fn === currentFile) continue;
-      const o = readJson(path.join(SESSIONS_DIR, fn), null);
-      if (!o || !Array.isArray(o.records) || !o.records.length) continue;
+      const file = path.join(SESSIONS_DIR, fn);
+      let o = loadMergeMeta(file) || readJson(file, null);
+      if (!o) continue;
+      if (!o.__mergeMetaOnly && (!Array.isArray(o.records) || !o.records.length)) continue;
       const oc = o.config || {};
       // 默认只接同场考试的遗留会话。上进真实过卷产生的零分占位，若明确标了
       // carryoverPending，可跨会话接进同站、同科、同题的新任务；该标记只能由
@@ -11609,6 +11673,11 @@ function mergeAbandonedSameQuestionSessions(s) {
       }
       // 旧会话的 selectedTaskNo 可能被全局配置后来改写过，不能单独信它；
       // 以各卷保存的题目标题判断它究竟属于哪一题（第18题不能补进第19题）。
+      if (o.__mergeMetaOnly) {
+        const full = readJson(file, null);
+        if (!full || !Array.isArray(full.records) || !full.records.length) continue;
+        o = full;
+      }
       const titles = new Set(o.records.map(r => String((r && r.paperTitle) || '').trim()).filter(Boolean));
       if (!titles.size || [...titles].some(t => !acceptedTitles.has(t))) continue;
       candidates.push({ o, fn, explicitCarry, carry, looseZhixue });

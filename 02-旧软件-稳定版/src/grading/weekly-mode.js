@@ -512,5 +512,75 @@
     };
   }
 
-  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, weeklyParentOf, isPendingTailRecord, weeklyVersionConflict, admitPaper, childConfigForQuestion, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, aggregateWeeklyProgress, existingWeeklyChildren, collectQuestionsInOrder, createWeeklyRouter };
+  // 老师在周测唯一勾选框只需选“是/否”和通用留尾数。其余配置从第二步的题目表、
+  // 第三步的材料和当前总份数生成；不要求老师拼 JSON。已经有的逐题周测配置优先保留，
+  // 避免老任务只改留尾数时把逐题题面/评分标准重建丢失。
+  function buildWeeklyFromWorkspace(input) {
+    const src = input && typeof input === 'object' ? input : {};
+    const tailNum = Number(src.keepTail);
+    const keepTail = Math.max(0, Math.min(40, Number.isFinite(tailNum) ? Math.floor(tailNum) : 12));
+    const existing = (Array.isArray(src.questions) ? src.questions : []).filter(q => q && questionKey(q.no) && Number(q.totalPapers) > 0);
+    const assignment = (Array.isArray(src.assignment) ? src.assignment : []).filter(a => a && String(a.no == null ? '' : a.no).trim());
+    let questions;
+    if (existing.length >= 2 && assignment.length < 2) {
+      questions = existing.map(q => ({ ...q, keepTail }));
+    } else {
+      if (assignment.length < 2) {
+        return { ok: false, error: '周测至少需要先在第二步识别到两道题；单题任务请不要勾选周测模式' };
+      }
+      if (assignment.length > 8) return { ok: false, error: '周测最多支持8道题，请检查第二步是否多了非试题行' };
+      const seen = new Set();
+      const baseMaterials = src.materials && typeof src.materials === 'object' ? src.materials : {};
+      const baseTotal = Math.max(0, Math.floor(Number(src.totalPapers) || 0));
+      const copyFiles = v => (Array.isArray(v) ? v.map(f => (f && typeof f === 'object' ? JSON.parse(JSON.stringify(f)) : f)) : []);
+      const section = kind => {
+        const m = baseMaterials[kind] && typeof baseMaterials[kind] === 'object' ? baseMaterials[kind] : {};
+        return { text: String(m.text || ''), files: copyFiles(m.files) };
+      };
+      const original = section('original');
+      const answer = section('answer');
+      const rubric = section('rubric');
+      const has = m => !!(m && ((String(m.text || '').trim()) || (Array.isArray(m.files) && m.files.length)));
+      if (!has(rubric)) return { ok: false, error: '周测模式需要先在第三步上传整卷的评分标准/答案' };
+      if (!has(original) && !has(answer)) return { ok: false, error: '周测模式需要先在第三步上传原题或答案材料' };
+      questions = [];
+      for (const a of assignment) {
+        const no = questionKey(a.no);
+        const key = no;
+        if (!no) return { ok: false, error: '周测题目题号有空项，请回第二步补全' };
+        if (seen.has(key)) return { ok: false, error: `周测题号重复：${no}` };
+        seen.add(key);
+        const total = Math.max(0, Math.floor(Number(a.totalPapers != null ? a.totalPapers : baseTotal) || 0));
+        if (!(total > 0)) return { ok: false, error: `第${no}题缺少总份数，请核对第二步显示的总份数` };
+        const old = existing.find(q => questionKey(q.no) === key) || {};
+        const fsNum = Number(a.fullScore != null && a.fullScore !== '' ? a.fullScore : old.fullScore);
+        questions.push({
+          key, no,
+          title: cleanText(a.title) || cleanText(old.title) || `第${no}题`,
+          totalPapers: total,
+          keepTail,
+          fullScore: Number.isFinite(fsNum) && fsNum > 0 ? fsNum : null,
+          original: original.text,
+          answer: answer.text,
+          rubric: rubric.text,
+          originalFiles: copyFiles(original.files),
+          answerFiles: copyFiles(answer.files),
+          rubricFiles: copyFiles(rubric.files),
+          materials: {
+            original: { text: original.text, files: copyFiles(original.files) },
+            answer: { text: answer.text, files: copyFiles(answer.files) },
+            rubric: { text: rubric.text, files: copyFiles(rubric.files) }
+          }
+        });
+      }
+    }
+    const normalized = normalizeWeeklyConfig({ enabled: true, questions }, keepTail);
+    if (!normalized.ok) return normalized;
+    const has = m => !!(m && ((String(m.text || '').trim()) || (Array.isArray(m.files) && m.files.length)));
+    const bad = normalized.questions.find(q => !has(q.materials && q.materials.rubric) || (!has(q.materials && q.materials.original) && !has(q.materials && q.materials.answer)));
+    if (bad) return { ok: false, error: `第${bad.no}题还缺原题/答案或评分标准` };
+    return normalized;
+  }
+
+  return { normalizeWeeklyConfig, buildWeeklyFromWorkspace, questionKey, paperQuestionKey, weeklyParentOf, isPendingTailRecord, weeklyVersionConflict, admitPaper, childConfigForQuestion, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, aggregateWeeklyProgress, existingWeeklyChildren, collectQuestionsInOrder, createWeeklyRouter };
 });

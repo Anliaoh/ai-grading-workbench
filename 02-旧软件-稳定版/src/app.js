@@ -13164,30 +13164,73 @@ function fillWorkspaceForm() {
   fillWeeklyEditor();
 }
 
+let weeklyUiNotice = '';
+
 function fillWeeklyEditor() {
   if (!$('wsWeeklyOn') || !$('wsWeeklyJson')) return;
   const raw = cfg.weekly || { enabled: false, questions: [] };
   $('wsWeeklyOn').checked = !!raw.enabled;
   $('wsWeeklyJson').value = JSON.stringify(Array.isArray(raw.questions) ? raw.questions : [], null, 2);
-  if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = raw.enabled ? '周测已启用' : '当前为普通单题模式';
+  if ($('wsWeeklyKeepTail')) {
+    const rawTail = Number(raw.keepTail);
+    const fallback = Number(cfg && cfg.offline && cfg.offline.keepTail);
+    const tail = Number.isFinite(rawTail) ? rawTail : (Number.isFinite(fallback) ? fallback : 3);
+    $('wsWeeklyKeepTail').value = Math.max(0, Math.min(40, Math.floor(tail)));
+  }
+  if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = raw.enabled ? '周测已启用' : '';
 }
 
-function saveWeeklyEditor() {
-  let questions;
-  try { questions = JSON.parse($('wsWeeklyJson').value || '[]'); } catch (e) {
-    if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = 'JSON 格式错误：' + e.message;
-    return;
+async function saveWeeklyEditor() {
+  if (!$('wsWeeklyOn')) return false;
+  weeklyUiNotice = '';
+  const wantOn = !!$('wsWeeklyOn').checked;
+  const tailEl = $('wsWeeklyKeepTail');
+  const prev = weeklyKeepTail();
+  const commonTail = Math.max(0, Math.min(40, Math.floor(num(tailEl && tailEl.value, prev))));
+  if (tailEl) tailEl.value = commonTail;
+  // 向导里的题目表/材料才是老师的输入。这里只保存给内部调度器用的结构化配置，
+  // 老师不需要接触 JSON；旧版已经配置好的逐题周测（如3题）可原样保留。
+  // collectConfig 会从另一张只作兼容的题目表重新读 assignment；先留存老师此刻
+  // 在第2步看到的行，随后自动配置和保存都明确用这份，不能又被旧表覆盖回去。
+  const weeklyRows = collectWsAssignment && $('wsAssignBox') && $('wsAssignBox').querySelector('.ws-assign-row') ? collectWsAssignment() : assignment.slice();
+  // collectConfig 还会用兼容输入框里的文字覆写 materials.*.text；自动配置必须
+  // 读取第3步此刻真实的文件/粘贴内容，不能只读那些旧输入框。
+  const weeklyMaterials = JSON.parse(JSON.stringify(materials));
+  assignment = weeklyRows;
+  cfg = collectConfig();
+  cfg.assignment = weeklyRows;
+  materials = weeklyMaterials;
+  cfg.materials = JSON.parse(JSON.stringify(weeklyMaterials));
+  if (!wantOn) {
+    cfg.weekly = { ...(cfg.weekly || { enabled: false, questions: [] }), enabled: false, keepTail: commonTail };
+    await window.api.writeConfig(cfg);
+    renderWorkspace();
+    if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = '';
+    return true;
   }
-  const commonTail = Math.max(0, Math.min(40, Math.floor(num(($('offlineKeepTail') || {}).value, weeklyKeepTail()))));
-  const checked = WeeklyMode.normalizeWeeklyConfig({ enabled: !!$('wsWeeklyOn').checked, questions }, commonTail);
-  if (!checked.ok) {
-    if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = checked.error;
-    return;
+  const built = WeeklyMode.buildWeeklyFromWorkspace({
+    assignment: weeklyRows,
+    materials: weeklyMaterials,
+    totalPapers: Math.max(0, Math.floor(num(($('wsTotal') || {}).value, cfg.totalPapers || 0))),
+    keepTail: commonTail,
+    questions: (cfg.weekly && Array.isArray(cfg.weekly.questions)) ? cfg.weekly.questions : []
+  });
+  if (!built.ok) {
+    $('wsWeeklyOn').checked = false;
+    cfg.weekly = { ...(cfg.weekly || {}), enabled: false, keepTail: commonTail };
+    await window.api.writeConfig(cfg);
+    renderWorkspace();
+    weeklyUiNotice = '未启用：' + built.error;
+    if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = weeklyUiNotice;
+    toast(built.error, true);
+    return false;
   }
-  cfg.weekly = checked;
-  window.api.writeConfig(cfg);
-  if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = checked.enabled ? `已保存 ${checked.questions.length} 道周测题（各题统一留尾 ${checked.keepTail} 份）` : '已关闭周测模式';
+  cfg.weekly = built;
+  await window.api.writeConfig(cfg);
+  fillWeeklyEditor();
   renderWorkspace();
+  if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = `已自动配置 ${built.questions.length} 道周测题（各题统一留尾 ${built.keepTail} 份）`;
+  return true;
 }
 
 function weeklyWorkspaceState() {
@@ -13647,7 +13690,20 @@ function renderWorkspace() {
   renderAuditLevel();
   const weekly = weeklyWorkspaceState();
   if ($('weeklyBox')) $('weeklyBox').open = weekly.on || !!($('weeklyBox').open);
-  if ($('wsWeeklyHint') && weekly.on) $('wsWeeklyHint').textContent = weekly.ok ? `周测已启用（${weekly.norm.questions.length} 题，各题统一留尾 ${weekly.norm.keepTail} 份）` : weekly.error;
+  if ($('wsWeeklyAutoInfo')) {
+    const rows = assignment.length;
+    const hasMat = ['original', 'answer', 'rubric'].filter(k => {
+      const m = materials && materials[k];
+      return m && (String(m.text || '').trim() || (Array.isArray(m.files) && m.files.length));
+    }).length;
+    $('wsWeeklyAutoInfo').textContent = rows >= 2
+      ? `将自动使用第二步的 ${rows} 道题、${total || '待识别'} 份，以及第三步已上传的 ${hasMat}/3 类材料`
+      : '请先在第二步识别至少两道题；勾选后自动使用题目、份数和第三步材料';
+  }
+  if ($('wsWeeklyHint')) {
+    if (weekly.on) $('wsWeeklyHint').textContent = weekly.ok ? `周测已启用（${weekly.norm.questions.length} 题，各题统一留尾 ${weekly.norm.keepTail} 份）` : weekly.error;
+    else $('wsWeeklyHint').textContent = weeklyUiNotice || '';
+  }
   const checks = weekly.on ? [
     [wsLoggedIn, '登录阅卷网站'],
     [wsInfoConfirmed, '确认信息（周测按各题份数独立收集）'],
@@ -14921,6 +14977,8 @@ function bindAll() {
   if ($('btnWsReread')) $('btnWsReread').onclick = workspaceRereadWithSite;
   if ($('btnWsStart')) $('btnWsStart').onclick = workspaceStart;
   if ($('btnWeeklySave')) $('btnWeeklySave').onclick = saveWeeklyEditor;
+  if ($('wsWeeklyOn')) $('wsWeeklyOn').onchange = saveWeeklyEditor;
+  if ($('wsWeeklyKeepTail')) $('wsWeeklyKeepTail').onchange = saveWeeklyEditor;
   // v405/F132：第4步「使用 API 接入」入口——展开面板、回填/输入 key、保存走 writeConfig
   function wsApiRefreshBase() {
     const port = Number((cfg && cfg.apiPort) || ($('wsApiPort') && $('wsApiPort').value) || 8901);
