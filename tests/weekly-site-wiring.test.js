@@ -75,7 +75,7 @@ test('渲染器：新阶段只在周测父任务运行；主按钮分支调用�
   assert.ok(!action.includes('wakeWb('), '周测接管/写回/难卷分支不得唤醒 WorkBuddy');
 });
 
-test('主进程：写回和对账成功路径回填子会话记录，带账本/站点证明，不走 saveSession、不改当前指针', () => {
+test('主进程：写回和对账成功路径回填子会话记录，带账本/站点证明；子会话走请求作用域，不走 saveSession、不切全局当前会话/配置', () => {
   assert.ok(main.includes("const WeeklyResultSync = require('./src/grading/weekly-result-sync.js');"));
   const syncFn = section(main, 'function syncVerifiedWeeklyChildRecords(parentId, rawWeekly, led, at) {', '// 周测账本的写回、回读对账、维护周期共用一把进程内单飞锁');
   assert.ok(syncFn.includes('WeeklyResultSync.syncWeeklyChildRecordsFromLedger({'));
@@ -87,9 +87,13 @@ test('主进程：写回和对账成功路径回填子会话记录，带账本/�
   const wb = section(main, 'async function weeklyLedgerWritebackForCurrentSession(payload) {', "ipcMain.handle('weekly-ledger-writeback'");
   assert.ok(wb.includes('const recordSync = syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);'));
   assert.ok(wb.includes('return { ...out, snapshot, file, recordSync };'));
-  assert.ok(wb.includes('try { restore(); } catch (err) {}'));
+  assert.ok(wb.includes("return await withSessionScope(activeChild, () => zhixueReviewRescore({ no: String(item.no), score: item.score }));"), '写回回评必须在该子会话的请求作用域内运行');
+  assert.ok(wb.includes("code: 'session-scope-missing'"), '缺少子会话作用域时不得提交');
+  assert.ok(!wb.includes('function restore()') && !/writeJson\(\s*(CURRENT_FILE|CONFIG_FILE)/.test(wb), '写回不得切全局当前会话/配置');
   const rc = section(main, 'async function weeklyLedgerReconcileForCurrentSession(payload) {', "ipcMain.handle('weekly-ledger-reconcile'");
   assert.ok(rc.includes('const recordSync = syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);'));
   assert.ok(rc.includes('return { ...out, snapshot, file, recordSync };'));
-  assert.ok(rc.includes('try { restore(); } catch (err) {}'));
+  assert.ok(rc.includes('const inv = await withSessionScope(activeChild, () => readZhixueReviewInventory());'), '回读盘点必须在该子会话的请求作用域内运行');
+  assert.ok(rc.includes("code: 'session-scope-missing'"), '缺少子会话作用域时不得回读');
+  assert.ok(!rc.includes('function restore()') && !/writeJson\(\s*(CURRENT_FILE|CONFIG_FILE)/.test(rc), '对账不得切全局当前会话/配置');
 });

@@ -287,6 +287,19 @@ const CURRENT_FILE = path.join(USER_DIR, 'current-session.json');
 // sessions/<id>/offline、wbproxy、wbproxy-recheck 下。offlinePaths() 每次调用时解析：
 // AsyncLocalStorage 显式作用域优先，否则跟随当前会话（current-session.json）。
 const _offlinePathScope = new AsyncLocalStorage();
+// 周测后台写回/对账/轮询在“子会话作用域”里运行：当前会话、配置、离线目录和保存目标都跟随该子会话，
+// 但绝不改写 renderer 正在使用的 CURRENT_FILE / CONFIG_FILE。这样定时任务表同步等并发 IPC 仍只会看到真实的当前父任务，
+// 不会把父任务配置写进周测子会话。普通 IPC 不在作用域里，行为完全不变。
+const _requestSessionScope = new AsyncLocalStorage();
+function withSessionScope(session, fn) {
+  if (!session || typeof session !== 'object' || session.id == null || session.id === '') return fn();
+  return _requestSessionScope.run({ session }, fn);
+}
+function scopedRequestSession() {
+  if (typeof _requestSessionScope === 'undefined') return null;
+  const scoped = _requestSessionScope.getStore();
+  return scoped && scoped.session && typeof scoped.session === 'object' ? scoped.session : null;
+}
 let _offlinePathsCache = { key: '', paths: null };
 function offlinePathsForSession(session) {
   return OfflinePaths.resolveOfflinePaths(session, { userDir: USER_DIR, sessionsDir: SESSIONS_DIR });
@@ -2344,6 +2357,8 @@ function normalizeConfig(raw) {
 }
 
 function readConfig() {
+  const scoped = (typeof scopedRequestSession === 'function') ? scopedRequestSession() : null;
+  if (scoped && scoped.config && typeof scoped.config === 'object') return normalizeConfig(scoped.config);
   return normalizeConfig(readJson(CONFIG_FILE, {}));
 }
 
@@ -10624,6 +10639,13 @@ function backfillWeeklyIdentity(s) {
   return n;
 }
 function currentSession() {
+  const scoped = (typeof scopedRequestSession === 'function') ? scopedRequestSession() : null;
+  if (scoped) {
+    if (scoped.id == null || scoped.id === '') return null;
+    const scopedSession = hydrateSessionImages(scoped);
+    if (scopedSession) backfillWeeklyIdentity(scopedSession);
+    return scopedSession;
+  }
   const cur = readJson(CURRENT_FILE, null);
   if (!cur || !cur.id) return null;
   const s = hydrateSessionImages(readJson(sessionPath(cur.id), null));
@@ -10692,6 +10714,10 @@ function backupSessionBeforeSave(s) {
 //   - 只写 sessions/<parentId>/weekly/ledger.json，不改父会话 records，不落回旧共享目录；
 //   - 按「已判结果签名」内存去重：同一子会话结果没变时不重复读写账本；出现分数冲突
 //     (out.ok===false) 时不记签名，下次保存仍会尝试并再次报告冲突，绝不覆盖账本已有结果。
+// 同一主进程启动周期内，所有周测账本实例共用的写回归属标识。账本重新读盘时，
+// 只有不是本进程发起的 writing 才意味着上次进程中断；否则保存子会话时触发的
+// 自动入账会把正在写回的条目误改成 unknown。进程每次启动都会重新生成。
+const WEEKLY_LEDGER_OWNER = 'main-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + '-' + Math.random().toString(36).slice(2);
 const WEEKLY_LEDGER_SYNC_MEMO = new Map();
 function autoSyncParentWeeklyLedger(s) {
   if (!s || s.archived === true) return false;
@@ -10712,7 +10738,7 @@ function autoSyncParentWeeklyLedger(s) {
   const file = offlinePaths(parent).weeklyLedgerFile;
   if (!file) return false;
   const owner = String(parent.id || parentId);
-  const led = WeeklyLedger.createWeeklyLedger({ raw: parent.config.weekly, file, parentId: owner });
+  const led = WeeklyLedger.createWeeklyLedger({ raw: parent.config.weekly, file, parentId: owner, owner: (typeof WEEKLY_LEDGER_OWNER !== 'undefined' ? WEEKLY_LEDGER_OWNER : '') });
   if (!led.ok || !led.enabled) return false;
   const out = WeeklyLedger.syncGradedResults(led, { raw: parent.config.weekly, parentId: owner, sessions: [s] });
   if (out && out.ok) WEEKLY_LEDGER_SYNC_MEMO.set(childId, sig);
@@ -10725,12 +10751,14 @@ function saveSession(s) {
 }
 function saveSessionScoped(s) {
   s.updatedAt = new Date().toISOString();
+  const scoped = (typeof scopedRequestSession === 'function') ? scopedRequestSession() : null;
+  const scopedTarget = !!(scoped && scoped.id != null && s && s.id != null && String(scoped.id) === String(s.id));
   backupSessionBeforeSave(s);
   storeSessionImages(s);
   writeJson(sessionPath(s.id), sessionForDisk(s));
-  writeJson(CURRENT_FILE, { id: s.id });
+  if (!scopedTarget) writeJson(CURRENT_FILE, { id: s.id });
   // 评分进度变化时立即刷新镜像，测试版无需打开网站也能看到正式版进度
-  try {
+  if (!scopedTarget) try {
     const v = buildView(s);
     if (v) writeProgress({
       view: 'dashboard', phase: v.phaseLabel,
@@ -11922,7 +11950,7 @@ function readWeeklyLedger(s) {
   }
   const file = offlinePaths(s).weeklyLedgerFile;
   if (!file) return { ok: false, code: 'ledger-path-missing', error: '周测父任务缺少账本路径' };
-  const led = WeeklyLedger.createWeeklyLedger({ raw: s.config.weekly, file, parentId: s.id });
+  const led = WeeklyLedger.createWeeklyLedger({ raw: s.config.weekly, file, parentId: s.id, owner: (typeof WEEKLY_LEDGER_OWNER !== 'undefined' ? WEEKLY_LEDGER_OWNER : '') });
   if (!led.ok) return led;
   if (!led.enabled) return { ok: true, enabled: false };
   return { ok: true, enabled: true, exists: fs.existsSync(file), file, snapshot: led.snapshot() };
@@ -12266,7 +12294,7 @@ ipcMain.handle('weekly-ledger-sync', (e, payload) => {
     }
     const file = offlinePaths(s).weeklyLedgerFile;
     if (!file) return { ok: false, code: 'ledger-path-missing', error: '周测父任务缺少账本路径' };
-    const led = WeeklyLedger.createWeeklyLedger({ raw: s.config.weekly, file, parentId: s.id });
+    const led = WeeklyLedger.createWeeklyLedger({ raw: s.config.weekly, file, parentId: s.id, owner: (typeof WEEKLY_LEDGER_OWNER !== 'undefined' ? WEEKLY_LEDGER_OWNER : '') });
     if (!led.ok) return led;
     if (!led.enabled) return { ok: true, enabled: false };
     const sessions = [];
@@ -12370,7 +12398,7 @@ async function weeklyLedgerExclusive(fn) {
 }
 async function weeklyLedgerWritebackForCurrentSession(payload) {
   // 把父任务账本里 pending 的结果逐题经现有单题回评通道写回网站；只处理智学网回评通道。
-  // 约束：只认当前周测父任务自己的账本和自己的子会话；写回前临时切到目标子会话，写完恢复父任务现场；
+  // 约束：只认当前周测父任务自己的账本和自己的子会话；写回在子会话作用域里运行，不改全局当前会话/配置；
   // 回执不明（提交后无确认/超时/回读分不符）转 unknown 不自动重发；提交前就能确定的拒绝回 pending。
   try {
     const s = currentSession();
@@ -12382,7 +12410,7 @@ async function weeklyLedgerWritebackForCurrentSession(payload) {
     }
     const file = offlinePaths(s).weeklyLedgerFile;
     if (!file) return { ok: false, code: 'ledger-path-missing', error: '周测父任务缺少账本路径' };
-    const led = WeeklyLedger.createWeeklyLedger({ raw: s.config.weekly, file, parentId: s.id });
+    const led = WeeklyLedger.createWeeklyLedger({ raw: s.config.weekly, file, parentId: s.id, owner: (typeof WEEKLY_LEDGER_OWNER !== 'undefined' ? WEEKLY_LEDGER_OWNER : '') });
     if (!led.ok) return led;
     if (!led.enabled) return { ok: true, enabled: false };
     if (!fs.existsSync(file)) return { ok: false, code: 'ledger-not-found', error: '还没有周测结果账本，没有可写回的结果' };
@@ -12392,11 +12420,7 @@ async function weeklyLedgerWritebackForCurrentSession(payload) {
       return { ok: false, code: 'weekly-site-unsupported', error: '当前站点不支持周测按题写回（仅智学网回评通道），未写回' };
     }
     const children = collectWeeklyChildSessionsForWriteback(s.id, s.config.weekly);
-    const parentConfig = s.config || {};
-    const restore = () => {
-      writeJson(CURRENT_FILE, { id: s.id });
-      writeJson(CONFIG_FILE, normalizeConfig(parentConfig || readConfig()));
-    };
+    let activeChild = null;
     const out = await WeeklySiteBridge.runWeeklySiteWriteback({
       ledger: led, children,
       openChild: async (childId) => {
@@ -12404,18 +12428,18 @@ async function weeklyLedgerWritebackForCurrentSession(payload) {
         if (!child || String(child.id) !== String(childId)) throw new Error('周测子会话不存在或已损坏');
         const link = WeeklyMode.weeklyParentOf(child);
         if (!link || String(link.parentId || '') !== String(s.id || '')) throw new Error('该子会话不属于当前周测父任务');
-        writeJson(CURRENT_FILE, { id: child.id });
-        writeJson(CONFIG_FILE, normalizeConfig(child.config || readConfig()));
+        activeChild = child;
       },
-      rescore: async (item) => zhixueReviewRescore({ no: String(item.no), score: item.score }),
-      restore,
+      rescore: async (item) => {
+        if (!activeChild) return { ok: false, code: 'session-scope-missing', error: '写回缺少子会话上下文，未提交分数' };
+        return await withSessionScope(activeChild, () => zhixueReviewRescore({ no: String(item.no), score: item.score }));
+      },
       questionKeys: payload && Array.isArray(payload.questionKeys) ? payload.questionKeys : undefined,
       maxAttempts: payload && payload.maxAttempts
     });
     let snapshot = null;
     try { snapshot = led.snapshot(); } catch (err) {}
     const recordSync = syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);
-    try { restore(); } catch (err) {}
     return { ...out, snapshot, file, recordSync };
   } catch (err) {
     return { ok: false, code: 'weekly-ledger-writeback-failed', error: String((err && err.message) || err) };
@@ -12434,7 +12458,7 @@ async function weeklyLedgerReconcileForCurrentSession(payload) {
     }
     const file = offlinePaths(s).weeklyLedgerFile;
     if (!file) return { ok: false, code: 'ledger-path-missing', error: '周测父任务缺少账本路径' };
-    const led = WeeklyLedger.createWeeklyLedger({ raw: s.config.weekly, file, parentId: s.id });
+    const led = WeeklyLedger.createWeeklyLedger({ raw: s.config.weekly, file, parentId: s.id, owner: (typeof WEEKLY_LEDGER_OWNER !== 'undefined' ? WEEKLY_LEDGER_OWNER : '') });
     if (!led.ok) return led;
     if (!led.enabled) return { ok: true, enabled: false };
     if (!fs.existsSync(file)) return { ok: false, code: 'ledger-not-found', error: '还没有周测结果账本，没有可对账的结果' };
@@ -12444,11 +12468,7 @@ async function weeklyLedgerReconcileForCurrentSession(payload) {
       return { ok: false, code: 'weekly-site-unsupported', error: '当前站点不支持周测按题回读对账（仅智学网阅卷记录表），未对账' };
     }
     const children = collectWeeklyChildSessionsForWriteback(s.id, s.config.weekly);
-    const parentConfig = s.config || {};
-    const restore = () => {
-      writeJson(CURRENT_FILE, { id: s.id });
-      writeJson(CONFIG_FILE, normalizeConfig(parentConfig || readConfig()));
-    };
+    let activeChild = null;
     const out = await WeeklySiteBridge.reconcileWeeklySiteUnknown({
       ledger: led, children,
       openChild: async (childId) => {
@@ -12456,17 +12476,17 @@ async function weeklyLedgerReconcileForCurrentSession(payload) {
         if (!child || String(child.id) !== String(childId)) throw new Error('周测子会话不存在或已损坏');
         const link = WeeklyMode.weeklyParentOf(child);
         if (!link || String(link.parentId || '') !== String(s.id || '')) throw new Error('该子会话不属于当前周测父任务');
-        writeJson(CURRENT_FILE, { id: child.id });
-        writeJson(CONFIG_FILE, normalizeConfig(child.config || readConfig()));
+        activeChild = child;
       },
       readback: async (item) => {
         // 只读：按子会话里这份记录的绑定身份核对网站阅卷记录表的当前分数，不选行提交、不改分数。
+        if (!activeChild) return { ok: false, code: 'session-scope-missing', error: '回读缺少子会话上下文，未完成回读' };
         const child = item && item.child;
         const rec = child && (Array.isArray(child.records) ? child.records : []).find(r => r && String(r.no || '') === String(item.no || ''));
         if (!rec) return { ok: false, code: 'record-not-found', error: '子会话里找不到该答卷记录，未完成回读' };
         const bound = SiteReviewIdentity.identityOf(rec.siteIdentity);
         if (!bound) return { ok: false, code: 'site-review-identity-unbound', error: '这份答卷没有绑定网站阅卷行身份，无法只读核对' };
-        const inv = await readZhixueReviewInventory();
+        const inv = await withSessionScope(activeChild, () => readZhixueReviewInventory());
         if (!inv || !inv.ok) return { ok: false, code: (inv && inv.code) || 'review-inventory-failed', error: (inv && inv.error) || '智学网阅卷记录盘点失败' };
         const proof = SiteReviewIdentity.verifyBoundRow(inv.rows, bound);
         if (!proof || !proof.ok) return { ok: false, code: (proof && proof.code) || 'identity-invalid-row', error: (proof && proof.error) || '绑定身份核对失败' };
@@ -12474,13 +12494,11 @@ async function weeklyLedgerReconcileForCurrentSession(payload) {
         if (!Number.isFinite(score)) return { ok: false, code: 'readback-score-unavailable', error: '回读到的阅卷记录没有有效分数' };
         return { ok: true, present: true, score, row: proof.rowNo, note: 'zhixue-review-inventory' };
       },
-      restore,
       questionKeys: payload && Array.isArray(payload.questionKeys) ? payload.questionKeys : undefined
     });
     let snapshot = null;
     try { snapshot = led.snapshot(); } catch (err) {}
     const recordSync = syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);
-    try { restore(); } catch (err) {}
     return { ...out, snapshot, file, recordSync };
   } catch (err) {
     return { ok: false, code: 'weekly-ledger-reconcile-failed', error: String((err && err.message) || err) };
@@ -12500,10 +12518,10 @@ async function weeklyLedgerCycleForCurrentSession(payload) {
   }
 }
 ipcMain.handle('weekly-ledger-cycle', (e, payload) => weeklyLedgerExclusive(() => weeklyLedgerCycleForCurrentSession(payload)));
-// 周测评分池轮询：父任务一次驱动自己名下全部未归档的周测子会话，逐个切到子会话的隔离目录
+// 周测评分池轮询：父任务一次驱动自己名下全部未归档的周测子会话，逐个在子会话作用域和隔离目录里
 // 执行既有离线轮询（把各自 wbproxy/offline 里新写入的判分结论落回各自会话 records；
-// saveSession 时自动把 graded 结果幂等汇入父账本）。同一时刻只切一个子会话，单次失败不阻断其余，
-// 结束后无论成败都恢复父任务现场；与写回/对账/周期共用同一把进程内单飞锁。
+// saveSession 时自动把 graded 结果幂等汇入父账本）。不改写全局当前会话/配置，单次失败不阻断其余；
+// 与写回/对账/周期共用同一把进程内单飞锁。
 async function weeklyLedgerPoolPollForCurrentSession(payload) {
   try {
     const s = currentSession();
@@ -12513,19 +12531,6 @@ async function weeklyLedgerPoolPollForCurrentSession(payload) {
     if (!(s.config && s.config.weekly && s.config.weekly.enabled === true) || WeeklyMode.weeklyParentOf(s)) {
       return { ok: false, code: 'not-weekly-parent', error: '当前会话不是周测父任务' };
     }
-    const parentConfig = s.config || {};
-    const restore = () => {
-      writeJson(CURRENT_FILE, { id: s.id });
-      writeJson(CONFIG_FILE, normalizeConfig(parentConfig || readConfig()));
-      try {
-        const v = buildView(s);
-        if (v) writeProgress({
-          view: 'dashboard', phase: v.phaseLabel,
-          subject: String((s.config && s.config.subject) || ''),
-          total: v.total, done: v.done, pending: v.pending, hard: v.hard, feedbackPending: v.feedbackPending
-        });
-      } catch (e) {}
-    };
     const wantKeys = payload && Array.isArray(payload.questionKeys)
       ? new Set(payload.questionKeys.map(k => WeeklyMode.questionKey(String(k || ''))))
       : null;
@@ -12541,38 +12546,32 @@ async function weeklyLedgerPoolPollForCurrentSession(payload) {
     });
     const results = [];
     const errors = [];
-    try {
-      for (const child of children) {
-        const link = WeeklyMode.weeklyParentOf(child) || {};
-        let out = null;
-        try {
-          writeJson(CURRENT_FILE, { id: child.id });
-          writeJson(CONFIG_FILE, normalizeConfig(child.config || readConfig()));
-          out = await withOfflinePaths(child, () => runOfflinePoll());
-        } catch (err) {
-          out = { ok: false, error: String((err && err.message) || err) };
-        }
-        const ok = !!(out && out.ok === true);
-        const row = {
-          childId: String(child.id), questionKey: String(link.questionKey || ''),
-          questionNo: link.questionNo == null ? null : link.questionNo, ok
-        };
-        if (ok) {
-          row.applied = Number(out.applied) || 0;
-          row.bindingRecovered = Number(out.bindingRecovered) || 0;
-          row.annotationApplied = Number(out.annotationApplied) || 0;
-          row.rescued = Number(out.rescued) || 0;
-          row.recovered = Number(out.recovered) || 0;
-          row.queuesFixed = Number(out.queuesFixed) || 0;
-          row.lanes = Array.isArray(out.lanes) ? out.lanes.slice() : [];
-        } else {
-          row.error = String((out && out.error) || '轮询失败');
-          errors.push({ childId: row.childId, questionNo: row.questionNo, error: row.error });
-        }
-        results.push(row);
+    for (const child of children) {
+      const link = WeeklyMode.weeklyParentOf(child) || {};
+      let out = null;
+      try {
+        out = await withSessionScope(child, () => withOfflinePaths(child, () => runOfflinePoll()));
+      } catch (err) {
+        out = { ok: false, error: String((err && err.message) || err) };
       }
-    } finally {
-      restore();
+      const ok = !!(out && out.ok === true);
+      const row = {
+        childId: String(child.id), questionKey: String(link.questionKey || ''),
+        questionNo: link.questionNo == null ? null : link.questionNo, ok
+      };
+      if (ok) {
+        row.applied = Number(out.applied) || 0;
+        row.bindingRecovered = Number(out.bindingRecovered) || 0;
+        row.annotationApplied = Number(out.annotationApplied) || 0;
+        row.rescued = Number(out.rescued) || 0;
+        row.recovered = Number(out.recovered) || 0;
+        row.queuesFixed = Number(out.queuesFixed) || 0;
+        row.lanes = Array.isArray(out.lanes) ? out.lanes.slice() : [];
+      } else {
+        row.error = String((out && out.error) || '轮询失败');
+        errors.push({ childId: row.childId, questionNo: row.questionNo, error: row.error });
+      }
+      results.push(row);
     }
     const totals = { applied: 0, bindingRecovered: 0, annotationApplied: 0, rescued: 0, recovered: 0, queuesFixed: 0 };
     for (const r of results) {

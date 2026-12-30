@@ -23,6 +23,11 @@
     const now = typeof o.now === 'function' ? o.now : () => Date.now();
     const stamp = () => new Date(Number(now()) || Date.now()).toISOString();
     const newToken = typeof o.newToken === 'function' ? o.newToken : () => cryptoMod.randomBytes(8).toString('hex');
+    // 同一次进程运行里的多个账本读-改-写实例（例如保存子会话时的自动入账，
+    // 以及正在逐份写回的驱动器）必须带同一个 owner。重新加载时只有「不是本进程
+    // 发起的」writing 才是真的进程中断；本进程其它实例看到 writing 应原样保留。
+    // 不传 owner 的调用按旧的保守语义处理：writing 仍视为上次运行遗留。
+    const owner = String(o.owner || '').trim();
     const parentId = String(o.parentId || '').trim();
 
     const router = WeeklyMode.createWeeklyRouter(o.raw);
@@ -135,14 +140,22 @@
             updatedAt: String(entry.updatedAt || ''), reason: String(entry.reason || ''),
             proof: entry.proof && typeof entry.proof === 'object' ? { ...entry.proof } : null
           };
+          const entryOwner = String(entry.owner || '').trim();
+          if (status === 'writing' && entryOwner) record.owner = entryOwner;
           // 写回发出后进程退出/重启：这次写回到底到没到账不知道，一律转 unknown，绝不自动重发。
           if (status === 'writing') {
-            record.status = 'unknown';
-            record.token = '';
-            record.reason = 'restart-during-writeback';
-            record.updatedAt = stamp();
-            recovered.push({ questionKey: own.question.key, no, attempt: record.attempt });
-            dirty = true;
+            if (owner && entryOwner === owner) {
+              // 本进程的另一个账本实例重新读盘：这不是进程重启，保留 writing 与 token，
+              // 让原来的写回持有者继续确认/标记，绝不能在写回途中把它改成 unknown。
+            } else {
+              record.status = 'unknown';
+              delete record.owner;
+              record.token = '';
+              record.reason = 'restart-during-writeback';
+              record.updatedAt = stamp();
+              recovered.push({ questionKey: own.question.key, no, attempt: record.attempt });
+              dirty = true;
+            }
           }
           own.results.set(no, record);
         }
@@ -188,6 +201,7 @@
       entry.status = 'writing';
       entry.attempt += 1;
       entry.token = String(newToken() || '');
+      if (owner) entry.owner = owner; else delete entry.owner;
       entry.startedAt = stamp();
       entry.updatedAt = entry.startedAt;
       entry.reason = '';
@@ -204,6 +218,7 @@
       if (!entry.token || String(token || '') !== entry.token) return { ok: false, code: 'token-mismatch' };
       entry.status = 'written';
       entry.token = '';
+      delete entry.owner;
       entry.updatedAt = stamp();
       entry.reason = '';
       entry.proof = proof && typeof proof === 'object' ? { ...proof } : { kind: 'writeback' };
@@ -219,6 +234,7 @@
       if (!entry.token || String(token || '') !== entry.token) return { ok: false, code: 'token-mismatch' };
       entry.status = 'unknown';
       entry.token = '';
+      delete entry.owner;
       entry.updatedAt = stamp();
       entry.reason = String(reason || '').trim() || 'writeback-unconfirmed';
       save();
@@ -235,6 +251,7 @@
       if (!entry.token || String(token || '') !== entry.token) return { ok: false, code: 'token-mismatch' };
       entry.status = 'pending';
       entry.token = '';
+      delete entry.owner;
       entry.updatedAt = stamp();
       entry.reason = String(reason || '').trim() || 'not-sent';
       entry.proof = null;
@@ -251,6 +268,7 @@
       const ev = evidence && typeof evidence === 'object' ? evidence : {};
       if (ev.present === true) {
         entry.status = 'written';
+        delete entry.owner;
         entry.updatedAt = stamp();
         entry.reason = '';
         entry.proof = { kind: 'readback', present: true, ...(ev.score != null ? { score: ev.score } : {}), ...(ev.note ? { note: String(ev.note) } : {}) };
@@ -259,6 +277,7 @@
       }
       if (ev.present === false) {
         entry.status = 'pending';
+        delete entry.owner;
         entry.updatedAt = stamp();
         entry.reason = 'readback-missing';
         entry.proof = { kind: 'readback-missing', present: false, ...(ev.note ? { note: String(ev.note) } : {}) };

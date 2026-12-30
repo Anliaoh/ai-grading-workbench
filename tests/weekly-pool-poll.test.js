@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const SRC = path.join(__dirname, '..', '02-旧软件-稳定版');
 const main = fs.readFileSync(path.join(SRC, 'main.js'), 'utf8');
 const preload = fs.readFileSync(path.join(SRC, 'preload.js'), 'utf8');
@@ -40,6 +41,7 @@ function harness() {
   const configFile = path.join(dir, 'config.json');
   const handlers = {};
   const state = { poll: () => ({ ok: true, applied: 0, lanes: [] }), scopes: [], polls: [], progress: [] };
+  const requestScope = new AsyncLocalStorage();
 
   const parent = { id: 'P1', config: { weekly: RAW, subject: '数学', siteUrl: 'https://www.zhixue.com/' }, records: [] };
   const cfg17 = WeeklyMode.childConfigForQuestion(parent.config, RAW.questions[0], 'P1');
@@ -77,14 +79,20 @@ function harness() {
     if (!cur || !cur.id) return null;
     return readJsonFile(path.join(sessionsDir, String(cur.id) + '.json'), null);
   };
+  const activeSession = () => {
+    const scoped = requestScope.getStore();
+    if (scoped && scoped.session) return scoped.session;
+    return sessionFromCurrent();
+  };
   setCurrent('P1');
 
   const ctx = {
     ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
     fs, path, console, WeeklyMode, WeeklyLedger, WeeklySiteBridge: Bridge, WeeklySiteCycle, SiteReviewIdentity,
     SESSIONS_DIR: sessionsDir, CURRENT_FILE: currentFile, CONFIG_FILE: configFile,
-    currentSession: sessionFromCurrent,
-    offlinePaths: (sess) => OfflinePaths.resolveOfflinePaths(sess || sessionFromCurrent(), { userDir: dir, sessionsDir }),
+    currentSession: activeSession,
+    withSessionScope: (sess, fn) => requestScope.run({ session: sess }, fn),
+    offlinePaths: (sess) => OfflinePaths.resolveOfflinePaths(sess || activeSession(), { userDir: dir, sessionsDir }),
     withOfflinePaths: (sess, fn) => { state.scopes.push(String(sess && sess.id)); return fn(); },
     readJson: readJsonFile,
     writeJson: (file, obj) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(obj), 'utf8'); },
@@ -99,9 +107,11 @@ function harness() {
     buildView: () => ({ phaseLabel: '父任务视图', total: 7, done: 2, pending: 3, hard: 0, feedbackPending: 1 }),
     writeProgress: (patch) => { state.progress.push(patch); },
     runOfflinePoll: () => {
-      const cur = sessionFromCurrent();
-      const cfg = readJsonFile(configFile, null);
-      state.polls.push({ id: cur && cur.id, cfg, scope: state.scopes[state.scopes.length - 1] });
+      const cur = activeSession();
+      const cfg = (cur && cur.config) || {};
+      const globalCur = readJsonFile(currentFile, null);
+      const globalCfg = readJsonFile(configFile, {});
+      state.polls.push({ id: cur && cur.id, cfg, scope: state.scopes[state.scopes.length - 1], globalCurrent: globalCur && globalCur.id, globalCfg });
       return state.poll(cur, cfg);
     }
   };
@@ -122,7 +132,7 @@ test('静态接线：main 注册 weekly-pool-poll 并走单飞锁，preload 暴�
   assert.match(block, /async function weeklyLedgerPoolPollForCurrentSession\(payload\) \{/);
   assert.match(block, /ipcMain\.handle\('weekly-pool-poll', \(e, payload\) => weeklyLedgerExclusive\(\(\) => weeklyLedgerPoolPollForCurrentSession\(payload\)\)\);/);
   const pool = block.slice(block.indexOf('async function weeklyLedgerPoolPollForCurrentSession'), block.indexOf("ipcMain.handle('weekly-pool-poll'"));
-  assert.match(pool, /out = await withOfflinePaths\(child, \(\) => runOfflinePoll\(\)\);/);
+  assert.match(pool, /out = await withSessionScope\(child, \(\) => withOfflinePaths\(child, \(\) => runOfflinePoll\(\)\)\);/);
   assert.match(pool, /collectWeeklyChildSessionsForWriteback\(s\.id, s\.config\.weekly\)/);
   assert.ok(!/zhixueReviewRescore|readZhixueReviewInventory|runOfflineDispatch|sessionOpen|zhixueReview/.test(pool), '评分池轮询只应用各自结果文件，不直接调用回评/盘点/派活');
   assert.match(preload, /weeklyPoolPoll: \(payload\) => ipcRenderer\.invoke\('weekly-pool-poll', payload\)/);
@@ -179,18 +189,22 @@ test('父任务一次轮询名下全部未归档子会话：按题号顺序、�
   assert.equal(h.state.polls[0].scope, 'c17', '离线轮询时解析路径的作用域必须是该子会话');
   assert.equal(h.state.polls[0].cfg.weeklyParent.parentId, 'P1');
   assert.equal(String(h.state.polls[0].cfg.weeklyParent.questionNo), '17');
+  assert.equal(h.state.polls[0].globalCurrent, 'P1', '轮询进行中全局当前会话不得被切到子会话');
+  assert.equal(h.state.polls[0].globalCfg.weekly && h.state.polls[0].globalCfg.weekly.enabled, true, '轮询进行中全局配置始终是父任务');
+  assert.equal(h.state.polls[0].globalCfg.weeklyParent, undefined);
   assert.equal(h.state.polls[1].id, 'c18');
   assert.equal(h.state.polls[1].scope, 'c18');
   assert.equal(String(h.state.polls[1].cfg.weeklyParent.questionNo), '18');
+  assert.equal(h.state.polls[1].globalCurrent, 'P1');
+  assert.equal(h.state.polls[1].globalCfg.weekly && h.state.polls[1].globalCfg.weekly.enabled, true);
+  assert.equal(h.state.polls[1].globalCfg.weeklyParent, undefined);
   // 归档的旧子会话与别的父任务的子会话都不参与
   assert.ok(!h.state.polls.some(p => p.id === 'c17-old' || p.id === 'x17'));
-  // 结束后恢复父任务现场：当前会话、当前配置、进度镜像
+  // 全程不切全局当前会话/配置，也不覆盖全局进度镜像
   assert.equal(h.currentId(), 'P1');
   assert.equal(h.configJson().weekly.enabled, true);
   assert.equal(String(h.configJson().subject), '数学');
-  assert.ok(h.state.progress.length >= 1);
-  const last = h.state.progress[h.state.progress.length - 1];
-  assert.equal(last.phase, '父任务视图'); assert.equal(last.total, 7); assert.equal(last.done, 2);
+  assert.equal(h.state.progress.length, 0);
 });
 
 test('questionKeys 只轮询指定题的子会话；空数组不筛选；指定了没有子会话的题时不轮询任何会话', async (t) => {
@@ -208,7 +222,7 @@ test('questionKeys 只轮询指定题的子会话；空数组不筛选；指定�
   r = await h.call('weekly-pool-poll', { questionKeys: ['99'] });
   assert.equal(r.ok, true); assert.equal(r.children, 0); assert.equal(h.state.polls.length, 0);
   assert.equal(h.currentId(), 'P1');
-  assert.equal(h.state.progress[h.state.progress.length - 1].phase, '父任务视图');
+  assert.equal(h.state.progress.length, 0);
 });
 
 test('单个子会话轮询失败不阻断其余：失败行带错误与题号、其余继续并聚合成功部分、最后仍恢复父任务现场；失败后锁已释放', async (t) => {
@@ -225,7 +239,7 @@ test('单个子会话轮询失败不阻断其余：失败行带错误与题号�
   assert.equal(h.state.polls.length, 2, '第一题失败后仍要轮询下一题');
   assert.equal(h.state.polls[1].id, 'c18');
   assert.equal(h.currentId(), 'P1'); assert.equal(h.configJson().weekly.enabled, true);
-  assert.equal(h.state.progress[h.state.progress.length - 1].phase, '父任务视图');
+  assert.equal(h.state.progress.length, 0);
   // 失败返回后单飞锁已释放，可以立刻再来一轮
   h.state.poll = () => ({ ok: true, applied: 0, lanes: [] });
   const again = await h.call('weekly-pool-poll', {});
@@ -257,7 +271,7 @@ test('父任务名下没有未归档子会话时：不轮询、返回空结果�
   assert.equal(h.state.polls.length, 0);
   assert.equal(h.currentId(), 'P1');
   assert.equal(JSON.stringify(h.configJson()), beforeConfig);
-  assert.equal(h.state.progress[h.state.progress.length - 1].phase, '父任务视图');
+  assert.equal(h.state.progress.length, 0);
 });
 
 test('单飞互斥：池轮询在子会话挂起时，再发轮询/周期/写回/对账都返回 weekly-ledger-busy 且不产生新轮询；放行后恢复现场并释放锁', async (t) => {
@@ -272,7 +286,8 @@ test('单飞互斥：池轮询在子会话挂起时，再发轮询/周期/写回
   const p1 = h.call('weekly-pool-poll', { parentId: 'P1' });
   await Promise.resolve(); await Promise.resolve();
   assert.equal(h.state.polls.length, 1, '第一轮已进入第一题并挂起');
-  assert.equal(h.currentId(), 'c17', '挂起期间当前会话停在第一题子会话');
+  assert.equal(h.state.polls[0].id, 'c17', '第一轮在子会话作用域里处理 c17');
+  assert.equal(h.currentId(), 'P1', '挂起期间全局当前会话仍保持父任务');
   for (const [name, payload] of [['weekly-pool-poll', {}], ['weekly-ledger-cycle', {}], ['weekly-ledger-writeback', {}], ['weekly-ledger-reconcile', {}]]) {
     const busy = await h.call(name, payload);
     assert.equal(busy.ok, false); assert.equal(busy.code, 'weekly-ledger-busy', name + ' 应被单飞锁挡住');

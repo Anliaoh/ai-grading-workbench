@@ -117,6 +117,35 @@ test('写回中重启：重开账本 writing→unknown，不自动重发，未�
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('同一主进程重开账本：writing 保持写回锁并可确认，换进程仍按中断转 unknown', () => {
+  const { dir, file, led } = seeded({ owner: 'main-A', newToken: () => 'tok-owner' });
+  const other = seeded({ owner: 'main-A', newToken: () => 'tok-owner' });
+  try {
+    assert.equal(led.beginWriteback('17', '17-01').ok, true);
+    const same = open(file, { owner: 'main-A' });
+    assert.equal(same.ok, true);
+    assert.deepEqual(same.recovered, []);
+    const st = same.status('17', '17-01').entry;
+    assert.equal(st.status, 'writing');
+    assert.equal(st.token, 'tok-owner');
+    assert.equal(st.owner, 'main-A');
+    assert.equal(same.markUnknown('17', '17-01', 'wrong', 'timeout').code, 'token-mismatch');
+    assert.equal(same.confirmWriteback('17', '17-01', 'tok-owner', { kind: 'test' }).ok, true);
+    assert.equal('owner' in same.status('17', '17-01').entry, false);
+
+    assert.equal(other.led.beginWriteback('17', '17-01').ok, true);
+    const restarted = open(other.file, { owner: 'main-B' });
+    assert.deepEqual(restarted.recovered, [{ questionKey: '17', no: '17-01', attempt: 1 }]);
+    const moved = restarted.status('17', '17-01').entry;
+    assert.equal(moved.status, 'unknown');
+    assert.equal(moved.reason, 'restart-during-writeback');
+    assert.equal('owner' in moved, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(other.dir, { recursive: true, force: true });
+  }
+});
+
 test('unknown 只能凭回读对账：现场有分→written；确认没有→pending 才允许再次写回', () => {
   const { dir, file, led } = seeded({ newToken: (() => { let i = 0; return () => 'tok-' + (++i); })() });
   try {

@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const SRC = path.join(__dirname, '..', '02-旧软件-稳定版');
 const main = fs.readFileSync(path.join(SRC, 'main.js'), 'utf8');
 const preload = fs.readFileSync(path.join(SRC, 'preload.js'), 'utf8');
@@ -44,6 +45,15 @@ function harness() {
     inventoryCalls: []
   };
   let cur = null;
+  const requestScope = new AsyncLocalStorage();
+  const activeSession = () => {
+    const scoped = requestScope.getStore();
+    return scoped && scoped.session ? scoped.session : cur;
+  };
+  const readConfigFor = (session) => {
+    if (session && session.config && typeof session.config === 'object') return JSON.parse(JSON.stringify(session.config));
+    try { return JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch (e) { return {}; }
+  };
 
   const parent = { id: 'P1', config: { weekly: RAW, siteUrl: 'https://www.zhixue.com/' }, records: [] };
   const cfg17 = WeeklyMode.childConfigForQuestion(parent.config, RAW.questions[0], 'P1');
@@ -75,11 +85,12 @@ function harness() {
     backupSessionBeforeSave: () => {},
     SESSIONS_DIR: sessionsDir,
     CURRENT_FILE: currentFile, CONFIG_FILE: configFile,
-    currentSession: () => cur,
+    currentSession: () => activeSession(),
+    withSessionScope: (session, fn) => requestScope.run({ session }, fn),
     offlinePaths: (s) => OfflinePaths.resolveOfflinePaths(s, { userDir: dir, sessionsDir }),
     readJson: (file, dflt) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return dflt; } },
     writeJson: (file, obj) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(obj), 'utf8'); },
-    readConfig: () => { try { return JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch (e) { return {}; } },
+    readConfig: () => readConfigFor(requestScope.getStore() && requestScope.getStore().session),
     normalizeConfig: (c) => ({ ...(c || {}) }),
     sessionPath: (id) => path.join(sessionsDir, String(id) + '.json'),
     backfillWeeklyIdentity: () => {},
@@ -88,11 +99,13 @@ function harness() {
     zhixueReviewRescore: async (payload) => await state.rescore(payload),
     SiteReviewIdentity,
     readZhixueReviewInventory: async () => {
-      let id = null;
-      try { id = JSON.parse(fs.readFileSync(currentFile, 'utf8')).id; } catch (e) {}
-      let config = null;
-      try { config = JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch (e) {}
-      state.inventoryCalls.push({ id, config });
+      const scopedSession = requestScope.getStore() && requestScope.getStore().session;
+      const active = scopedSession || cur;
+      let globalId = null;
+      try { globalId = JSON.parse(fs.readFileSync(currentFile, 'utf8')).id; } catch (e) {}
+      let globalConfig = null;
+      try { globalConfig = JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch (e) {}
+      state.inventoryCalls.push({ id: active && active.id, config: readConfigFor(active), globalId, globalConfig });
       return await state.inventory();
     }
   };
@@ -101,6 +114,8 @@ function harness() {
   return {
     dir, sessionsDir, currentFile, configFile, handlers, calls, state, parent, child17, child18, foreign,
     setCurrent: (s) => { cur = s; },
+    activeSession,
+    activeSessionId: () => { const active = activeSession(); return active && active.id; },
     saveSession: (s) => { fs.writeFileSync(path.join(sessionsDir, String(s.id) + '.json'), JSON.stringify(s), 'utf8'); },
     currentId: () => JSON.parse(fs.readFileSync(currentFile, 'utf8')).id,
     configFileJson: () => JSON.parse(fs.readFileSync(configFile, 'utf8')),
@@ -182,8 +197,15 @@ test('成功路径：只切到本父任务的真实子会话逐题写回、带�
   assert.equal(h.handlers['weekly-ledger-sync'](null, {}).ok, true);
   const seen = [];
   h.state.rescore = async (p) => {
-    const cfg = h.configFileJson();
-    seen.push({ no: p.no, score: p.score, current: h.currentId(), selectedTaskNo: cfg.selectedTaskNo, weeklyEnabled: !!(cfg.weekly && cfg.weekly.enabled) });
+    const active = h.activeSession();
+    const cfg = active.config || {};
+    const globalCfg = h.configFileJson();
+    seen.push({
+      no: p.no, score: p.score, current: h.activeSessionId(), selectedTaskNo: cfg.selectedTaskNo,
+      weeklyEnabled: !!(cfg.weekly && cfg.weekly.enabled),
+      globalCurrent: h.currentId(), globalSelectedTaskNo: globalCfg.selectedTaskNo,
+      globalWeeklyEnabled: !!(globalCfg.weekly && globalCfg.weekly.enabled)
+    });
     const row = p.no === '17-01' ? 11 : (p.no === '17-02' ? 12 : 13);
     return { handled: true, ok: true, reviewed: true, verifiedScore: p.score, row, verifiedBy: 'bound-identity-confirm-readback' };
   };
@@ -199,6 +221,8 @@ test('成功路径：只切到本父任务的真实子会话逐题写回、带�
   assert.deepEqual(seen.map(x => x.current), ['c17', 'c17', 'c18']);
   assert.deepEqual(seen.map(x => x.selectedTaskNo), ['17', '17', '18']);
   assert.ok(seen.every(x => x.weeklyEnabled === false));
+  // 写回全程不切全局当前会话/配置：并发读 CURRENT_FILE / CONFIG_FILE 的 IPC 始终只看到父任务。
+  assert.ok(seen.every(x => x.globalCurrent === 'P1' && x.globalSelectedTaskNo === undefined && x.globalWeeklyEnabled === true));
   // 网站回执入账后同步回子会话：原 graded 待写回→rescored 已写回，并标明来自账本回执。
   assert.equal(r.recordSync.ok, true);
   assert.equal(r.recordSync.changed, 3);
@@ -325,7 +349,7 @@ test('questionKeys 只处理指定题：另一题的 pending 不被切会话、�
   assert.equal(h.handlers['weekly-ledger-sync'](null, {}).ok, true);
   const seen = [];
   h.state.rescore = async (p) => {
-    seen.push({ no: p.no, current: h.currentId() });
+    seen.push({ no: p.no, current: h.activeSessionId(), globalCurrent: h.currentId() });
     return { handled: true, ok: true, verifiedScore: p.score, row: 13, verifiedBy: 'bound-identity-confirm-readback' };
   };
   const r = await h.handlers['weekly-ledger-writeback'](null, { questionKeys: ['18'] });
@@ -334,6 +358,7 @@ test('questionKeys 只处理指定题：另一题的 pending 不被切会话、�
   assert.equal(r.written[0].questionKey, '18');
   assert.deepEqual(seen.map(x => x.no), ['18-01']);
   assert.equal(seen[0].current, 'c18');
+  assert.equal(seen[0].globalCurrent, 'P1');
   assert.equal(r.snapshot.lanes[0].pending, 2);
   assert.equal(r.snapshot.lanes[1].written, 1);
   const led = h.readLedger();
@@ -376,7 +401,7 @@ test('只读对账 IPC：unknown 凭绑定身份回读同分→written；网站�
     assert.equal(led0.markUnknown(key, no, b.token, 'review-submit-unconfirmed').ok, true);
   }
   h.state.inventory = async () => {
-    const id = h.currentId();
+    const id = h.activeSessionId();
     if (id === 'c17') return { ok: true, totalCount: 1, rows: [{ id: 'row-17-01', userCode: 'S001', score: 18, rowNo: 4 }] };
     return { ok: true, totalCount: 2, rows: [{ id: 'row-17-01', userCode: 'S001', score: 18, rowNo: 4 }, { id: 'row-XX', userCode: 'S999', score: 10, rowNo: 9 }] };
   };
@@ -404,6 +429,7 @@ test('只读对账 IPC：unknown 凭绑定身份回读同分→written；网站�
   assert.deepEqual(h.state.inventoryCalls.map(x => x.id), ['c17', 'c18']);
   assert.equal(h.state.inventoryCalls[0].config.selectedTaskNo, '17');
   assert.equal(h.state.inventoryCalls[1].config.selectedTaskNo, '18');
+  assert.ok(h.state.inventoryCalls.every(x => x.globalId === 'P1' && x.globalConfig && x.globalConfig.weekly && x.globalConfig.weekly.enabled === true && x.globalConfig.selectedTaskNo === undefined), '回读全程全局当前会话/配置保持父任务不被切换');
   assert.equal(h.currentId(), 'P1');
   assert.equal(h.configFileJson().weekly.enabled, true);
   // 全程没有走会提交分数的回评通道
@@ -501,7 +527,7 @@ test('维护周期 IPC：先只读对账把 unknown 入账为 written，再只�
   assert.equal(led0.markUnknown('17', '17-01', b.token, 'review-submit-unconfirmed').ok, true);
   const timeline = [];
   h.state.inventory = async () => {
-    timeline.push('inventory:' + h.currentId());
+    timeline.push('inventory:' + h.activeSessionId());
     return { ok: true, totalCount: 1, rows: [{ id: 'row-17-01', userCode: 'S001', score: 18, rowNo: 4 }] };
   };
   const rescored = [];
@@ -559,8 +585,10 @@ test('单飞互斥：周期运行中再发周期/写回/对账 IPC 都返回 wee
   const gate = new Promise(res => { release = res; });
   const entered = new Promise(res => { enteredResolve = res; });
   let waits = 0;
+  let activeAtWait = null;
   h.state.rescore = async (p) => {
     waits++;
+    if (waits === 1) activeAtWait = h.activeSessionId();
     if (enteredResolve) { enteredResolve(); enteredResolve = null; }
     await gate;
     return { handled: true, ok: true, reviewed: true, verifiedScore: p.score, row: 11, verifiedBy: 'bound-identity-confirm-readback' };
@@ -581,7 +609,9 @@ test('单飞互斥：周期运行中再发周期/写回/对账 IPC 都返回 wee
   // 只读接口不占锁，照常可用
   const ro = h.handlers['weekly-ledger'](null, {});
   assert.equal(ro.ok, true);
-  assert.equal(h.currentId(), 'c17'); // 首轮周期正停在子会话 c17 的回评通道里
+  assert.equal(activeAtWait, 'c17'); // 首轮周期正停在子会话 c17 的回评通道里
+  assert.equal(h.activeSessionId(), 'P1'); // 主流程/其他 IPC 不在子会话作用域里
+  assert.equal(h.currentId(), 'P1'); // 但全局当前会话/配置文件始终未被切换
   release();
   const done = await first;
   assert.equal(done.ok, true, JSON.stringify(done));
