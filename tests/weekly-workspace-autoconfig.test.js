@@ -7,6 +7,8 @@ const W = require('../02-旧软件-稳定版/src/grading/weekly-mode.js');
 const ROOT = path.resolve(__dirname, '..', '02-旧软件-稳定版');
 const html = fs.readFileSync(path.join(ROOT, 'src', 'index.html'), 'utf8');
 const app = fs.readFileSync(path.join(ROOT, 'src', 'app.js'), 'utf8');
+const main = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
+const preload = fs.readFileSync(path.join(ROOT, 'preload.js'), 'utf8');
 
 const materials = {
   original: { text: '', files: [{ name: '整卷原题.pdf', url: 'data:one' }] },
@@ -73,7 +75,8 @@ test('周测入口：唯一勾选和留尾数在第四步即可见，JSON/旧保
   assert.match(box, /<button[^>]*id="btnWeeklySave"[^>]*hidden/);
   assert.ok(!/wsWeeklyJson.*placeholder/.test(html));
   assert.match(app, /wsWeeklyOn'\)\.onchange = saveWeeklyEditor/);
-  assert.match(app, /wsWeeklyKeepTail'\)\.onchange = saveWeeklyEditor/);
+  assert.match(app, /wsWeeklyKeepTail'\)\.oninput = \(\) => scheduleWeeklyTailSave\(\)/);
+  assert.match(app, /wsWeeklyKeepTail'\)\.onchange = \(\) => \{ clearTimeout\(weeklyTailTimer\); saveWeeklyEditor\(\); \}/);
   assert.match(app, /WeeklyMode\.buildWeeklyFromWorkspace\(\{/);
   // collectConfig 会再从兼容题目表读 assignment；必须先保留第2步的真实行并显式传入。
   assert.match(app, /const weeklyRows = collectWsAssignment/);
@@ -82,4 +85,20 @@ test('周测入口：唯一勾选和留尾数在第四步即可见，JSON/旧保
   assert.match(app, /materials: weeklyMaterials/);
   assert.ok(!/JSON\.parse\(\$\('wsWeeklyJson'\)\.value/.test(app));
   assert.match(app, /未启用：' \+ built\.error/);
+});
+
+test('周测留尾数热输入：只走专用小通道，不改整卷材料、不全量扫描历史', () => {
+  assert.match(main, /ipcMain\.handle\('weekly-set-keep-tail'/);
+  assert.match(preload, /weeklySetKeepTail:\s*\(value\) => ipcRenderer\.invoke\('weekly-set-keep-tail'/);
+  assert.match(app, /\$\('wsWeeklyKeepTail'\)\.oninput = \(\) => scheduleWeeklyTailSave\(\)/);
+  assert.match(app, /window\.api\.weeklySetKeepTail\(commonTail\)/);
+  // 快通道只碰全局配置、当前父会话和父任务之后创建的子会话，不能读全部历史卷。
+  const quick = main.slice(main.indexOf("ipcMain.handle('weekly-set-keep-tail'"), main.indexOf("ipcMain.handle('wake-workbuddy'"));
+  assert.match(quick, /if \(born > 0 && st\.mtimeMs < born - 60000\) continue/);
+  assert.match(quick, /writeJson\(sf, s\)/);
+  assert.doesNotMatch(quick, /write-config|backupSessionBeforeSave/);
+  // 已启用的只改尾数时，不能进入重新克隆整卷材料/重建五题配置的旧路径。
+  const quickUi = app.slice(app.indexOf('if (wantOn && cfg.weekly && cfg.weekly.enabled === true'), app.indexOf('const weeklyRows = collectWsAssignment'));
+  assert.ok(quickUi.length > 50 && quickUi.length < 1800);
+  assert.ok(!/collectConfig\(|buildWeeklyFromWorkspace|writeConfig/.test(quickUi));
 });

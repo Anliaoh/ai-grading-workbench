@@ -3726,6 +3726,54 @@ ipcMain.handle('write-config', (e, cfg) => {
   return { ok: true };
 });
 
+// 周测第4步改「末尾留几份」只改一个小数字，不能为它重读/重写全部历史会话。
+// 本通道只写全局 config、当前周测父会话，以及创建时间不早于父任务的少量关联子会话。
+ipcMain.handle('weekly-set-keep-tail', (e, value) => {
+  try {
+    const raw = Number(value);
+    if (!Number.isFinite(raw)) return { ok: false, error: '留尾数必须是数字' };
+    const n = Math.max(0, Math.min(40, Math.floor(raw)));
+    const globalCfg = readConfig();
+    if (!globalCfg.weekly || globalCfg.weekly.enabled !== true) return { ok: false, error: '周测尚未启用' };
+    const apply = w => {
+      w.keepTail = n;
+      if (Array.isArray(w.questions)) for (const q of w.questions) if (q && typeof q === 'object') q.keepTail = n;
+    };
+    apply(globalCfg.weekly);
+    writeJson(CONFIG_FILE, globalCfg);
+    const updatedChildren = [];
+    const cur = readJson(CURRENT_FILE, null);
+    const sf = cur && cur.id ? sessionPath(cur.id) : '';
+    const s = sf ? readJson(sf, null) : null;
+    if (s && s.config && s.config.weekly && s.config.weekly.enabled === true) {
+      apply(s.config.weekly);
+      writeJson(sf, s);
+      // 子会话只会在父任务创建后产生；按修改时间跳过旧历史，避免为一个小数字解析数百 MB 无关记录。
+      const born = Date.parse(s.createdAt || s.startedAt || '') || 0;
+      for (const f of fs.readdirSync(SESSIONS_DIR)) {
+        if (!/\.json$/i.test(f) || f === path.basename(sf)) continue;
+        const full = path.join(SESSIONS_DIR, f);
+        let st;
+        try { st = fs.statSync(full); } catch (err) { continue; }
+        if (born > 0 && st.mtimeMs < born - 60000) continue;
+        const child = readJson(full, null);
+        const link = child && WeeklyMode.weeklyParentOf(child);
+        if (!link || String(link.parentId) !== String(s.id)) continue;
+        child.config = child.config && typeof child.config === 'object' ? child.config : {};
+        child.config.offline = child.config.offline && typeof child.config.offline === 'object' ? child.config.offline : {};
+        if (Number(child.config.offline.keepTail) === n) continue;
+        child.config.offline.keepTail = n;
+        child.updatedAt = new Date().toISOString();
+        writeJson(full, sessionForDisk(child));
+        updatedChildren.push(child.id);
+      }
+    }
+    return { ok: true, value: n, updatedChildren };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message || err) };
+  }
+});
+
 ipcMain.handle('wake-workbuddy', async () => wakeWorkbuddy());
 
 // 启动/继续任务前的硬检查：没有 WorkBuddy 评分会话就别开批改循环。

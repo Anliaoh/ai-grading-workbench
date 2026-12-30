@@ -13219,6 +13219,33 @@ function fillWeeklyEditor() {
   if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = raw.enabled ? '周测已启用' : '';
 }
 
+let weeklyTailTimer = null;
+let weeklyTailSeq = 0;
+function scheduleWeeklyTailSave(delay = 220) {
+  const el = $('wsWeeklyKeepTail');
+  if (!el || !$('wsWeeklyOn') || !$('wsWeeklyOn').checked || !cfg.weekly || cfg.weekly.enabled !== true) return;
+  const text = String(el.value || '').trim();
+  if (!/^\d+$/.test(text)) return;
+  const n = Math.max(0, Math.min(40, parseInt(text, 10)));
+  // 先在内存里改这个小数字并更新提示，输入框不重建、不失焦；写盘走专用快通道。
+  cfg.weekly.keepTail = n;
+  if (Array.isArray(cfg.weekly.questions)) for (const q of cfg.weekly.questions) q.keepTail = n;
+  if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = `周测已启用（${(cfg.weekly.questions || []).length} 题，各题统一留尾 ${n} 份）· 保存中…`;
+  clearTimeout(weeklyTailTimer);
+  const seq = ++weeklyTailSeq;
+  weeklyTailTimer = setTimeout(async () => {
+    weeklyTailTimer = null;
+    try {
+      const r = await window.api.weeklySetKeepTail(n);
+      if (seq !== weeklyTailSeq) return;
+      if (!r || !r.ok) { toast((r && r.error) || '留尾数保存失败', true); return; }
+      if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = `周测已启用（${(cfg.weekly.questions || []).length} 题，各题统一留尾 ${r.value} 份）· 已保存`;
+    } catch (err) {
+      if (seq === weeklyTailSeq) toast('留尾数保存失败：' + String(err && err.message || err), true);
+    }
+  }, delay);
+}
+
 async function saveWeeklyEditor() {
   if (!$('wsWeeklyOn')) return false;
   weeklyUiNotice = '';
@@ -13227,6 +13254,19 @@ async function saveWeeklyEditor() {
   const prev = weeklyKeepTail();
   const commonTail = Math.max(0, Math.min(40, Math.floor(num(tailEl && tailEl.value, prev))));
   if (tailEl) tailEl.value = commonTail;
+  // 已经启用的周测只改留尾数：只更新这一项，不复制/重建整卷材料，也不全量写历史。
+  if (wantOn && cfg.weekly && cfg.weekly.enabled === true && Array.isArray(cfg.weekly.questions)) {
+    clearTimeout(weeklyTailTimer);
+    weeklyTailTimer = null;
+    const seq = ++weeklyTailSeq;
+    cfg.weekly.keepTail = commonTail;
+    for (const q of cfg.weekly.questions) q.keepTail = commonTail;
+    const r = await window.api.weeklySetKeepTail(commonTail);
+    if (seq !== weeklyTailSeq) return true;
+    if (!r || !r.ok) { toast((r && r.error) || '留尾数保存失败', true); return false; }
+    if ($('wsWeeklyHint')) $('wsWeeklyHint').textContent = `周测已启用（${cfg.weekly.questions.length} 题，各题统一留尾 ${commonTail} 份）· 已保存`;
+    return true;
+  }
   // 向导里的题目表/材料才是老师的输入。这里只保存给内部调度器用的结构化配置，
   // 老师不需要接触 JSON；旧版已经配置好的逐题周测（如3题）可原样保留。
   // collectConfig 会从另一张只作兼容的题目表重新读 assignment；先留存老师此刻
@@ -15026,7 +15066,10 @@ function bindAll() {
   if ($('btnWsStart')) $('btnWsStart').onclick = workspaceStart;
   if ($('btnWeeklySave')) $('btnWeeklySave').onclick = saveWeeklyEditor;
   if ($('wsWeeklyOn')) $('wsWeeklyOn').onchange = saveWeeklyEditor;
-  if ($('wsWeeklyKeepTail')) $('wsWeeklyKeepTail').onchange = saveWeeklyEditor;
+  if ($('wsWeeklyKeepTail')) {
+    $('wsWeeklyKeepTail').oninput = () => scheduleWeeklyTailSave();
+    $('wsWeeklyKeepTail').onchange = () => { clearTimeout(weeklyTailTimer); saveWeeklyEditor(); };
+  }
   // v405/F132：第4步「使用 API 接入」入口——展开面板、回填/输入 key、保存走 writeConfig
   function wsApiRefreshBase() {
     const port = Number((cfg && cfg.apiPort) || ($('wsApiPort') && $('wsApiPort').value) || 8901);
