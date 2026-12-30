@@ -4370,38 +4370,42 @@ ipcMain.handle('offline-rubric-read', (e, p) => withWeeklyOwnerScope(p, () => {
   try {
     const s = currentSession();
     const cfg = (s && s.config) || readConfig();
-    const d = readAcceptedRubric(s && s.id, cfg);
-    if (d) {
-      const images = [];
-      for (const it of (d.images || [])) {
-        try {
-          const file = path.resolve(offlinePaths().root, it.file);
-          const base = path.resolve(offlinePaths().rubricAssetsDir) + path.sep;
-          if (!file.startsWith(base)) continue;
-          images.push({ ...imageDataUrl(file), caption: String(it.caption || '原答案裁图'), file: it.file });
-        } catch (e) {}
+    // 周测父页的 rubrics 属于各题子会话，必须同时切到该子会话的 offline 目录；
+    // 只切 currentSession 仍会读到父目录，导致明明已验收却一直显示“AI 正在整理本题答案”。
+    return withOfflinePaths(s, () => {
+      const d = readAcceptedRubric(s && s.id, cfg);
+      if (d) {
+        const images = [];
+        for (const it of (d.images || [])) {
+          try {
+            const file = path.resolve(offlinePaths().root, it.file);
+            const base = path.resolve(offlinePaths().rubricAssetsDir) + path.sep;
+            if (!file.startsWith(base)) continue;
+            images.push({ ...imageDataUrl(file), caption: String(it.caption || '原答案裁图'), file: it.file });
+          } catch (e) {}
+        }
+        return {
+          ok: true, source: 'workbuddy-ai', rubric: String(d.rubric || ''), images,
+          aiRubricVersion: String(d.aiRubricVersion || ''), questionNo: String(d.questionNo || ''),
+          maxScore: Number(d.maxScore) || 0, taskLabel: String(d.taskLabel || ''), unfocused: false, fullScore: Number(d.maxScore) || 0
+        };
       }
+      if (s && offlineEnabled(cfg)) {
+        return {
+          ok: false, pending: true, source: 'workbuddy-ai-pending',
+          message: 'AI 主控正在核对原答案，自动整理本题标准答案与评分要点…'
+        };
+      }
+      const d0 = readJson(offlinePaths().rubricFile, null);
+      if (!d0) return { ok: false };
       return {
-        ok: true, source: 'workbuddy-ai', rubric: String(d.rubric || ''), images,
-        aiRubricVersion: String(d.aiRubricVersion || ''), questionNo: String(d.questionNo || ''),
-        maxScore: Number(d.maxScore) || 0, taskLabel: String(d.taskLabel || ''), unfocused: false, fullScore: Number(d.maxScore) || 0
+        ok: true,
+        rubric: String(d0.rubric || ''),
+        unfocused: !!d0.unfocused,
+        taskLabel: String(d0.taskLabel || ''),
+        fullScore: Number(d0.maxScore) || 0
       };
-    }
-    if (s && offlineEnabled(cfg)) {
-      return {
-        ok: false, pending: true, source: 'workbuddy-ai-pending',
-        message: 'AI 主控正在核对原答案，自动整理本题标准答案与评分要点…'
-      };
-    }
-    const d0 = readJson(offlinePaths().rubricFile, null);
-    if (!d0) return { ok: false };
-    return {
-      ok: true,
-      rubric: String(d0.rubric || ''),
-      unfocused: !!d0.unfocused,
-      taskLabel: String(d0.taskLabel || ''),
-      fullScore: Number(d0.maxScore) || 0
-    };
+    });
   } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
 }));
 
@@ -13338,7 +13342,7 @@ async function waitTailSubmitAccepted(rec, beforeStatus, timeoutMs) {
   };
 }
 
-ipcMain.handle('tail-direct-fetch', async () => withSiteOperationLock('tail-direct-fetch', async () => {
+ipcMain.handle('tail-direct-fetch', async (e, p) => withWeeklyOwnerScope(p || {}, () => withSiteOperationLock('tail-direct-fetch', async () => {
   const s = currentSession();
   tailDiag('enter', { hasSession: !!s, archived: !!(s && s.archived), hasWin: !!gradingWin && !gradingWin.isDestroyed() });
   if (!s || s.archived) return { ok: false, error: '没有进行中的会话' };
@@ -13404,10 +13408,10 @@ ipcMain.handle('tail-direct-fetch', async () => withSiteOperationLock('tail-dire
     saveSession(s);
     return { ok: true, no, image: r.dataURL, reused: false, record: rec };
   } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
-}));
+})));
 
 // 老师填完分：写回记录 + 提交网站 + 清标记。提交失败就不改本地分，避免两边不一致。
-ipcMain.handle('tail-direct-submit', async (e, p) => withSiteOperationLock('tail-direct-submit', async () => {
+ipcMain.handle('tail-direct-submit', async (e, p) => withWeeklyOwnerScope(p || {}, () => withSiteOperationLock('tail-direct-submit', async () => {
   const s = currentSession();
   if (!s || s.archived) return { ok: false, error: '没有进行中的会话' };
   const no = String((p && p.no) || '');
@@ -13503,7 +13507,7 @@ ipcMain.handle('tail-direct-submit', async (e, p) => withSiteOperationLock('tail
   } catch (e) {}
   saveSession(s);
   return { ok: true, record: rec, view: buildView(s), identityWarning: directIdentityError ? ('网站已收下老师的分数，但未能绑定网站行身份：' + directIdentityError + '；这份已结案，不会自动回写，请核对网站记录。') : '', aiFollowUp: { annotateQueued, classifyWoken } };
-}));
+})));
 
 ipcMain.handle('session-draw', () => {
   const s = currentSession();

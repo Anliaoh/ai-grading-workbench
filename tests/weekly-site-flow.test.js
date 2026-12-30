@@ -25,7 +25,7 @@ test('summarize/chooseAction：AI 分数未就绪不动作；有待写回先接�
   assert.deepEqual(summarize(p), {
     ready: true, pending: 5, written: 2, hard: 1, scored: 7, collected: 76, target: 79,
     ledgerReady: true, ledgerPending: 3, ledgerWriting: 0, ledgerUnknown: 0, ledgerWritten: 2,
-    reviewTotal: 0, reviewHard: 0, reviewRecheck: 0, reviewAudit: 0, reviewTail: 0
+    reviewTotal: 0, reviewHard: 0, reviewRecheck: 0, reviewAudit: 0, reviewTail: 0, tailRemaining: 0
   });
   assert.deepEqual(chooseAction(p, { loggedIn: false, phase: 'idle' }),
     { kind: 'weekly-takeover', n: 5, pending: 5, unknown: 0, connecting: false });

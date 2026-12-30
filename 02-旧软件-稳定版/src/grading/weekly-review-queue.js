@@ -15,7 +15,7 @@
   }
   // 与主进程 buildView 的 pendingJudgementRecs 完全同口径；不动尾卷/抽检占位。
   function isPendingHard(r) {
-    return !!(r && !isTeacherScored(r)
+    return !!(r && !isPendingTail(r) && !isTeacherScored(r)
       && (r.offlineState === 'undecided' || r.offlineState === 'hard-review'
         || (r.offlineState === 'graded' && r.hard && r.score == null)));
   }
@@ -23,7 +23,7 @@
   // 未确认的 reviewed/教师回评也要进二评，不能因为来源是教师就漏掉；已确认(allReviewed)移出。
   // 纯离线判不了（isPendingHard）由 hard 接管，避免同一卷在两张清单重复出现。
   function isPendingRecheck(r) {
-    if (!r || isPendingHard(r) || r.allReviewed) return false;
+    if (!r || isPendingTail(r) || isPendingHard(r) || r.allReviewed) return false;
     return r.needsRecheck === true || r.recheckState === 'undecided'
       || r.recheckState === 'third-pending' || r.recheckState === 'teacher-confirm';
   }
@@ -32,8 +32,8 @@
     return !!(r && r.auditSampled && !r.allReviewed && !r.reviewedAt && r.no);
   }
   function isPendingTail(r) {
-    if (!r || r.allReviewed === true || !r.no) return false;
-    return !!(r.tailPred || r.tailDirect || r.tailConfirm);
+    // 与看板「难卷」共用同一判据：待核尾卷只归尾卷，不能同时进难卷/二评清单。
+    return WeeklyMode.isPendingTailRecord(r);
   }
   function childQuestionNo(child, link) {
     const q = txt((link && link.questionNo) || child && child.weeklyQuestionNo);
@@ -74,10 +74,12 @@
         if (!r || !r.no) continue;
         const no = txt(r.no);
         const tags = [];
-        if (isPendingHard(r)) tags.push('hard');
-        if (isPendingRecheck(r)) tags.push('recheck');
         if (isPendingTail(r)) tags.push('tail');
-        if (isPendingAudit(r)) tags.push('audit');
+        else {
+          if (isPendingHard(r)) tags.push('hard');
+          if (isPendingRecheck(r)) tags.push('recheck');
+          if (isPendingAudit(r)) tags.push('audit');
+        }
         // 题号只在单题内唯一；周测不同题可能都出现 no=1，不能按裸题号去重。
         const key = txt(child.id) + '\n' + no;
         if (!tags.length || seen.has(key)) continue;

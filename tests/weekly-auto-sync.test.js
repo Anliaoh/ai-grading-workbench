@@ -1,6 +1,7 @@
 'use strict';
 // 周测结果自动入账：子会话 saveSession 落盘后，把已判待写回(graded)的结果幂等汇入父任务账本。
-// 覆盖：静态接线、真实 config.weeklyParent 归属、签名去重、新增结果、分数冲突不覆盖、
+// 覆盖：静态接线、真实 config.weeklyParent 归属、签名去重、新增结果、老师改分时待写回结果更新、
+// 已发出/已写回结果出现分数冲突不覆盖、
 // 非周测/停用/归档/缺父任务不写账本、旧顶层归属兼容。
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -135,7 +136,7 @@ test('签名去重：同一子会话结果未变时不再重复读写账本；�
   } finally { fs.rmSync(h.dir, { recursive: true, force: true }); }
 });
 
-test('分数冲突：同卷同题已有分数与新判分不同时拒绝入账、不覆盖账本，且每次保存继续报告（不记签名）', () => {
+test('老师改分：尚未发出的 pending 结果自动更新为新分并清零尝试次数，下次保存按新签名跳过', () => {
   const h = harness();
   try {
     h.writeSession(parent('P1'));
@@ -143,12 +144,35 @@ test('分数冲突：同卷同题已有分数与新判分不同时拒绝入账�
     h.writeSession(c);
     assert.equal(h.ctx.autoSyncParentWeeklyLedger(c), true);
     const changed = { ...c, records: c.records.map(r => r.no === '17-02' ? { ...r, offlineScore: 9 } : r) };
-    assert.equal(h.ctx.autoSyncParentWeeklyLedger(changed), false, '冲突时返回 false');
+    assert.equal(h.ctx.autoSyncParentWeeklyLedger(changed), true, '待写回阶段老师改分可以更新账本');
     assert.equal(h.calls(), 2);
-    assert.deepEqual(resultsOf(h, 'P1', '17').map(r => [String(r.no), r.score]).sort(), [['17-01', 18], ['17-02', 15]], '账本原分数不得被覆盖');
+    assert.deepEqual(resultsOf(h, 'P1', '17').map(r => [String(r.no), r.score, r.status, r.attempt]).sort(), [['17-01', 18, 'pending', 0], ['17-02', 9, 'pending', 0]]);
+    assert.equal(h.ctx.autoSyncParentWeeklyLedger(changed), false);
+    assert.equal(h.calls(), 2, '更新成功记签名，无变化时不再读写账本');
+  } finally { fs.rmSync(h.dir, { recursive: true, force: true }); }
+});
+
+test('已写回结果出现不同分仍拒绝入账、不覆盖账本，且每次保存继续报告（不记签名）', () => {
+  const h = harness();
+  try {
+    h.writeSession(parent('P1'));
+    const c = child17('c17', GRADED_17.slice());
+    h.writeSession(c);
+    assert.equal(h.ctx.autoSyncParentWeeklyLedger(c), true);
+    const file = ledgerFileOf(h, 'P1');
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const done = j.questions.find(x => x.key === '17').results.find(x => String(x.no) === '17-02');
+    done.status = 'written';
+    done.attempt = 1;
+    done.proof = { kind: 'test-readback' };
+    fs.writeFileSync(file, JSON.stringify(j), 'utf8');
+    const changed = { ...c, records: c.records.map(r => r.no === '17-02' ? { ...r, offlineScore: 9 } : r) };
+    assert.equal(h.ctx.autoSyncParentWeeklyLedger(changed), false, '写回确认后的分数冲突仍返回 false');
+    assert.equal(h.calls(), 2);
+    assert.deepEqual(resultsOf(h, 'P1', '17').map(r => [String(r.no), r.score, r.status]).sort(), [['17-01', 18, 'pending'], ['17-02', 15, 'written']], '已写回分数不得被覆盖');
     assert.equal(h.ctx.autoSyncParentWeeklyLedger(changed), false);
     assert.equal(h.calls(), 3, '冲突不记签名，下次保存仍会尝试并再次报告');
-    assert.deepEqual(resultsOf(h, 'P1', '17').map(r => [String(r.no), r.score]).sort(), [['17-01', 18], ['17-02', 15]]);
+    assert.deepEqual(resultsOf(h, 'P1', '17').map(r => [String(r.no), r.score, r.status]).sort(), [['17-01', 18, 'pending'], ['17-02', 15, 'written']]);
   } finally { fs.rmSync(h.dir, { recursive: true, force: true }); }
 });
 

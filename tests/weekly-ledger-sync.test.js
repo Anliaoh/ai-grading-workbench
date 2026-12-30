@@ -88,20 +88,50 @@ test('重复同步幂等：同卷同分只算 duplicate，不重复入账、不�
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('同卷不同分记 score-conflict，不覆盖账本里已有的分数与状态', () => {
+test('老师改分：尚未发出的 pending 结果随老师当前分数更新、清零尝试次数并可重新写回', () => {
   const { dir, ledger } = seeded();
   try {
     syncGradedResults(ledger, { raw: RAW, parentId: 'P1', sessions: baseSessions() });
+    const tried = ledger.beginWriteback('17', '17-02');
+    assert.equal(tried.ok, true);
+    assert.equal(ledger.cancelWriteback('17', '17-02', tried.token, 'review-select-failed').ok, true);
     const sessions = baseSessions();
     sessions[1].records[0] = { no: '17-01', paperKey: '17', offlineState: 'graded', offlineScore: 19 };
     const out = syncGradedResults(ledger, { raw: RAW, parentId: 'P1', sessions });
-    assert.equal(out.ok, false);
-    assert.equal(out.code, 'score-conflict');
-    assert.deepEqual(out.conflicts, [{ questionKey: '17', no: '17-01', ledgerScore: 18, score: 19, code: 'conflicting-score' }]);
+    assert.equal(out.ok, true);
+    assert.equal(out.updated, 1);
+    assert.deepEqual(out.conflicts, []);
     assert.equal(out.duplicates, 2);
-    assert.equal(ledger.status('17', '17-01').entry.score, 18);
+    assert.equal(ledger.status('17', '17-01').entry.score, 19);
     assert.equal(ledger.status('17', '17-01').entry.status, 'pending');
+    assert.equal(ledger.status('17', '17-01').entry.attempt, 0);
+    assert.equal(ledger.status('17', '17-01').entry.reason, 'teacher-score-updated');
+    assert.equal(ledger.status('17', '17-02').entry.score, 15);
+    assert.equal(ledger.status('17', '17-02').entry.attempt, 1);
+    assert.equal(ledger.beginWriteback('17', '17-01').ok, true);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('待写回结果一旦 writing/unknown/written，出现不同分仍记 score-conflict 且不改账', () => {
+  for (const state of ['writing', 'unknown', 'written']) {
+    const { dir, ledger } = seeded();
+    try {
+      syncGradedResults(ledger, { raw: RAW, parentId: 'P1', sessions: baseSessions() });
+      const begun = ledger.beginWriteback('17', '17-01');
+      if (state === 'unknown') assert.equal(ledger.markUnknown('17', '17-01', begun.token, 'writeback-timeout').ok, true);
+      if (state === 'written') assert.equal(ledger.confirmWriteback('17', '17-01', begun.token, { kind: 'test' }).ok, true);
+      const sessions = baseSessions();
+      sessions[1].records[0] = { no: '17-01', paperKey: '17', offlineState: 'graded', offlineScore: 20 };
+      const out = syncGradedResults(ledger, { raw: RAW, parentId: 'P1', sessions });
+      assert.equal(out.ok, false);
+      assert.equal(out.code, 'score-conflict');
+      assert.deepEqual(out.conflicts, [{ questionKey: '17', no: '17-01', ledgerScore: 18, score: 20, status: state, code: 'conflicting-score' }]);
+      const entry = ledger.status('17', '17-01').entry;
+      assert.equal(entry.score, 18);
+      assert.equal(entry.status, state);
+      assert.equal(entry.attempt, 1);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  }
 });
 
 test('别题 paperKey、graded 缺分数、超满分都被拒绝且不入账', () => {

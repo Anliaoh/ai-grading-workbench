@@ -43,7 +43,8 @@ let currentView = null;
 let running = false;
 const COLLECT_ACTION_KINDS = ['collected', 'collect-feeding', 'collect-running', 'collect-ready'];
 const WEEKLY_ACTION_KINDS = ['weekly-loading', 'weekly-error', 'weekly-collecting', 'weekly-dispatch',
-  'weekly-takeover', 'weekly-writing', 'weekly-writeback', 'weekly-reconcile', 'weekly-hard', 'weekly-review'];
+ 'weekly-takeover', 'weekly-writing', 'weekly-writeback', 'weekly-reconcile', 'weekly-hard', 'weekly-review',
+ 'weekly-tail', 'weekly-done'];
 // 周测统一核对页：worker 会话仍是各题的 owner；这里只给当前父页面一份带归属的只读快照。
 // 核对/改分后写回子会话磁盘，但不切主进程 current session，老师始终留在同一张跨题清单。
 let weeklyReviewUi = null;
@@ -4427,7 +4428,9 @@ function renderHardOpinionBox(rec, hard) {
   const box = $('reviewAiOpinion');
   if (!box) return;
   const opinion = String(rec.hardOpinion || '').trim();
-  const show = !reviewReadOnly && (hard || !!opinion);
+  // 周测尾卷是逐份对照原卷定分，不是 AI 判不了的难卷；不要用“难卷”辅助意见框误导老师。
+  const tailOnly = weeklyReviewModeNow() && !!(rec.tailDirect || rec.tailPred || rec.tailConfirm);
+  const show = !reviewReadOnly && !tailOnly && (hard || !!opinion);
   box.hidden = !show;
   if (!show) return;
   const text = $('reviewAiOpinionText');
@@ -4459,6 +4462,9 @@ function renderReviewItem() {
   // 保底不小于当前序号，避免分母小于分子。老版固定12只在"还没读到网站进度"时兜底。
   let tailDenom = reviewItems.length;
   const isTailDirect = !!(rec && rec.tailDirect);
+  // 父页投影的待核尾卷只带 tail 标签；它没有 AI 分是走逐份直评通道，不能叫“难卷”。
+  const weeklyPendingTail = isTailDirect && weeklyReviewModeNow()
+    && (item.reviewQueues || []).includes('tail') && !(item.reviewQueues || []).some(k => k !== 'tail');
   if (TailLease.review) {
     try {
       const v = currentView || {};
@@ -4493,7 +4499,7 @@ function renderReviewItem() {
   $('reviewNo').textContent = weeklyReviewModeNow()
     ? `第${item.weeklyQuestionNo}题 · ${item.no} · ${(item.reviewQueues || []).map(k => ({ hard: '难卷', recheck: '二评', audit: '抽检', tail: '尾卷' }[k] || k)).join('/')}`
     : String(item.no);
-  $('reviewAi').textContent = item.aiScore == null ? '—（难卷）' : String(item.aiScore);
+  $('reviewAi').textContent = item.aiScore == null ? (weeklyPendingTail ? '—（待核尾卷）' : '—（难卷）') : String(item.aiScore);
   // 归档只读：打分框被隐藏，教师分要在右侧明确显示，不能让老师看不到最终结果
   if ($('archiveScoreLine')) {
     $('archiveScoreLine').hidden = !reviewReadOnly;
@@ -4565,7 +4571,7 @@ function renderReviewItem() {
   }
   const simBtn = $('btnFindSimilar');
   if (simBtn) simBtn.hidden = weeklyReviewModeNow();
-  const hard = !!(item.hard || item.aiScore == null || rec.offlineState === 'undecided');
+  const hard = !weeklyPendingTail && !!(item.hard || item.aiScore == null || rec.offlineState === 'undecided');
   // 老师 2026-12-04 14:19：尾卷点「没问题」或提交分数后，确认按钮不能再按——
   // 不能再按出下一份卷的进度态（判卷中/正在标注得分点）。已确认就锁住两个确认按钮，
   // 状态明确写"已确认、待交卷"，让老师清楚这份等主按钮交卷、不是已经进到下一份。
@@ -4625,6 +4631,34 @@ function bindBusy(id, fn, busyText) {
 async function weeklyReviewDecide(act, item, override, comment) {
   const owner = reviewOwnerPayload(item);
   const key = reviewItemKey(item);
+  // 尾卷由老师逐份看原卷定分，走原有「直判尾卷」通道直接交网站并拿回读证明；
+  // 只在这一次 IPC 里切到所属子会话，页面仍留在父任务的统一核对页。
+  if (item.tailDirect) {
+    if (act !== 'correct') { toast('尾卷请填写教师分后点「按此分通过」', true, 6000); return; }
+    const busy = await window.api.tailDirectSubmit({ no: item.no, score: override, reason: comment, ...owner }).catch(e => ({ ok: false, error: String((e && e.message) || e) }));
+    if (!busy || !busy.ok) {
+      toast((busy && busy.error) || '尾卷提交网站失败，当前记录未计为已交', true, 10000);
+      return;
+    }
+    if ($('teacherComment')) $('teacherComment').value = '';
+    toast('已按教师分 ' + override + ' 交到网站并回读确认，继续读取下一份周测尾卷…', false, 6000);
+    await refreshWeeklyParentPlan();
+    await refreshWeeklyReview(key);
+    if (!weeklyReviewModeNow()) return;
+    if (weeklyReviewUi && weeklyReviewUi.counts && Number(weeklyReviewUi.counts.total || 0) > 0) {
+      renderReviewItem();
+      return;
+    }
+    closeReview();
+    updateStartButton();
+    const sm = WeeklySiteFlow.summarize(weeklyParentPlan);
+    if (sm.tailRemaining > 0) {
+      await weeklyTailFetchNext({ afterSubmit: true });
+    } else {
+      toast('周测三题的留尾卷也已全部交完，成绩已录入网站', false, 8000);
+    }
+    return;
+  }
   const ok = await applyDecision(item.no, act, override, comment, draftAnnotations, false, null, owner);
   if (!ok) return;
   if ($('teacherComment')) $('teacherComment').value = '';
@@ -7832,6 +7866,7 @@ async function weeklyRunSiteWriteback(opts) {
   }
   return res;
 }
+let _weeklyTakeoverTailNext = false;
 async function weeklyStartSiteTakeover() {
   const flow = weeklyFlowState();
   const sid = flow.sid;
@@ -7915,6 +7950,18 @@ async function weeklyStartSiteTakeover() {
       }
     }
     if (!alive() || !ready) return;
+    // 尾卷阶段沿用同一套登录/验证等待；就绪后不进入分数写回，而是抓下一份尾卷到统一核对页。
+    if (_weeklyTakeoverTailNext) {
+      wsLoggedIn = true; flow.phase = 'idle'; flow.lastAutoKey = '';
+      _weeklyTakeoverTailNext = false;
+      try { if (window.api.siteHideWindow) await window.api.siteHideWindow(); } catch (e) {}
+      if (!alive()) return;
+      await refreshWeeklyParentPlan();
+      if (!alive()) return;
+      updateStartButton();
+      await weeklyTailFetchNext({ afterLogin: true });
+      return;
+    }
     // 接管成功后紧接着写回；在跨 await 前就切到 writing，避免后台 1.8 秒节拍抢跑成并发周期。
     flow.phase = 'writing'; flow.error = ''; flow.note = ''; flow.lastResult = null; flow.lastAutoKey = '';
     wsLoggedIn = true;
@@ -7933,10 +7980,96 @@ async function weeklyStartSiteTakeover() {
       toast('接管未完成：' + msg, true, 12000);
     }
   } finally {
+    _weeklyTakeoverTailNext = false;
     if (_weeklySiteFlow === flow && flow.phase === 'connecting') {
       flow.phase = 'idle';
       if (currentSession && String(currentSession.id) === sid) updateStartButton();
     }
+  }
+}
+// 周测统一入口的尾卷阶段：每次取网站当前题尚未提交的最后一份留尾卷，落到对应子会话记录里，
+// 再交给父任务同一张核对页。记录仍归子会话，抓取只在该子会话作用域内执行，不切当前会话。
+let _weeklyTailFetchBusy = false;
+async function weeklyTailFetchNext(opts) {
+  const flow = weeklyFlowState();
+  const sid = flow.sid;
+  if (_weeklyTailFetchBusy) { if (!(opts && opts.afterSubmit)) toast('正在读取周测尾卷，请稍候…', false, 3000); return { ok: false, busy: true }; }
+  if (!weeklyParentNow()) return { ok: false };
+  if (!wsLoggedIn && !(opts && opts.afterLogin)) {
+    _weeklyTakeoverTailNext = true;
+    await weeklyStartSiteTakeover();
+    return { ok: false, connecting: true };
+  }
+  _weeklyTailFetchBusy = true;
+  try {
+    await refreshWeeklyParentPlan();
+    const p = weeklyParentPlan;
+    if (!p || p.ok !== true || !p.enabled || _weeklyParentPlanFor !== sid) { toast('周测进度读取失败，暂时不能进入尾卷', true, 6000); return { ok: false }; }
+    const sm = WeeklySiteFlow.summarize(p);
+    if (sm.reviewTotal > 0) { await openWeeklyReviewUnified(); return { ok: true, existing: true }; }
+    if (!(sm.tailRemaining > 0)) { updateStartButton(); return { ok: true, done: true }; }
+    const lanes = (Array.isArray(p.lanes) ? p.lanes : [])
+      .map(l => ({ lane: l, remaining: Math.max(0, (Number(l.totalPapers) || 0) - (Number(l.collected) || 0)),
+        childId: String((Array.isArray(l.children) && l.children[0]) || '') }))
+      .filter(x => x.remaining > 0 && x.childId)
+      .sort((a, b) => (Number(a.lane.lane) || 0) - (Number(b.lane.lane) || 0));
+    if (!lanes.length) { toast('没有找到可读取的周测尾卷题目，请刷新进度后重试', true, 6000); return { ok: false }; }
+    const target = lanes[0].lane;
+    // childId 在排队用的包装对象上；lane 本身只有 children 数组。别把两者混用，否则
+    // tail-direct-fetch 会丢周测归属，把尾卷错写进父会话的 records。
+    const targetChildId = lanes[0].childId;
+    let st = await siteStatusLite();
+    if (!weeklySiteUsableStatus(st)) {
+      if (st && st.ok === true && st.loginPage !== true) {
+        try { await weeklyAdvanceSiteToTaskList(st, flow); } catch (e) {}
+        await new Promise(r => setTimeout(r, 1400));
+        st = await siteStatusLite();
+      }
+    }
+    if (!weeklySiteUsableStatus(st)) {
+      wsLoggedIn = false; flow.usableSeen = false;
+      // 登录等待完成后会回调 weeklyTailFetchNext；这里先释放忙碌标志，否则回调会直接返回。
+      _weeklyTailFetchBusy = false;
+      _weeklyTakeoverTailNext = true;
+      await weeklyStartSiteTakeover();
+      return { ok: false, connecting: true };
+    }
+    const adapter = (typeof currentSiteAdapter === 'function') ? currentSiteAdapter() : null;
+    if (!adapter || adapter.id !== 'zhixue' || typeof adapter.code !== 'function') { toast('周测尾卷目前仅支持智学网阅卷网站', true, 6000); return { ok: false }; }
+    const wantQ = String(target.no || '').trim();
+    toast(`正在进入第${wantQ}题的尾卷：把网站切到正确题号并读取原卷…`, false, 5000);
+    let wr = await window.api.siteEval(adapter.code('clickTask', { targetNo: wantQ })).catch(e => ({ ok: false, error: String((e && e.message) || e) }));
+    let clicked = wr && wr.ok ? wr.value : wr;
+    if (!clicked || clicked.ok !== true) { toast('切到第' + wantQ + '题阅卷页失败：' + ((clicked && (clicked.error || clicked.code)) || '网站未就绪'), true, 9000); return { ok: false }; }
+    let st2 = null;
+    for (let i = 0; i < 24; i++) {
+      await new Promise(r => setTimeout(r, 300));
+      st2 = await siteStatusLite();
+      if (st2 && st2.ok === true && st2.ready === true && String(st2.currentQuestionNo || '') === wantQ) break;
+    }
+    if (!st2 || st2.ok !== true || st2.ready !== true || String(st2.currentQuestionNo || '') !== wantQ) {
+      toast(`网站还没停在第${wantQ}题阅卷页，未抓取尾卷（不会把别题的原卷存进本题）`, true, 8000);
+      return { ok: false };
+    }
+    // 等答题图真正加载并稳定，避免刚切题就截到上一题的残影。
+    await new Promise(r => setTimeout(r, 600));
+    const r = await window.api.tailDirectFetch({ weeklyOwnerId: String(targetChildId || ''), weeklyParentId: sid });
+    if (!r || !r.ok) { toast('读取周测尾卷失败：' + ((r && r.error) || '未知错误'), true, 9000); return { ok: false }; }
+    if (r.reused && r.record && r.record.siteSubmitted === true && r.record.score != null) {
+      toast('网站当前还是刚交过的尾卷，还没自动换到下一份；请等网站换卷后再点主按钮', false, 7000);
+      return { ok: false, stale: true };
+    }
+    await refreshWeeklyParentPlan();
+    const opened = await openWeeklyReviewUnified();
+    if (opened === false) toast('尾卷已取到，但打开周测统一核对页失败；请点主按钮重试', true, 8000);
+    else toast('周测尾卷已进入统一核对页：看原卷填教师分，点「按此分通过」后自动读下一份', false, 7000);
+    return { ok: true, no: r.no };
+  } catch (e) {
+    toast('读取周测尾卷失败：' + ((e && e.message) || e), true, 9000);
+    return { ok: false };
+  } finally {
+    _weeklyTailFetchBusy = false;
+    if (currentSession && String(currentSession.id) === sid) updateStartButton();
   }
 }
 async function weeklySiteAutoTick() {
@@ -8063,7 +8196,9 @@ function paintWeeklyParentChrome() {
     none.hidden = false;
     none.textContent = reviewTodoTotal > 0
       ? `有 ${reviewTodoTotal} 份周测待办（难卷、二评、抽检、尾卷）待你处理；点右边主按钮在这张统一核对页逐份看，不用切子会话`
-      : '没有要你动手的，点右边主按钮继续批改就行';
+      : tailLeft > 0
+        ? `还有 ${tailLeft} 份周测留尾卷待核对；点右边主按钮读取当前尾卷，在同一张统一核对页逐份看原卷填分，不用切子会话`
+        : '没有要你动手的，点右边主按钮继续批改就行';
   }
   const offline = $('todoOffline');
   if (offline) {
@@ -8071,6 +8206,7 @@ function paintWeeklyParentChrome() {
     if (writeTotal > 0) bits.push(`已写回 ${written}/${writeTotal}`);
     if (pendingWrite > 0) bits.push(`待回写 ${pendingWrite}`);
     if (hard > 0) bits.push(`待老师定分 ${hard}`);
+    if (reviewTodoTotal === 0 && tailLeft > 0) bits.push(`待核尾卷 ${tailLeft}`);
     const lanesN = Number(((currentSession.config || {}).offline || {}).lanes) || 8;
     offline.hidden = false;
     offline.textContent = `离线 ${lanesN} 路 · ` + (bits.length ? bits.join(' · ') : 'AI 队列空');
@@ -8663,6 +8799,8 @@ function mainButtonText(act) {
     case 'weekly-reconcile': return `对账 ${act.n || 0} 份回写未确认成绩`;
     case 'weekly-hard': return `处理 ${act.n || 0} 份难卷（去对应题目子会话）`;
     case 'weekly-review': return `处理 ${act.n || 0} 份周测待办（全部题目）`;
+    case 'weekly-tail': return act.connecting ? '正在接管阅卷网站（读取尾卷）…' : `开始周测尾卷（还剩 ${act.n || 0} 份）`;
+    case 'weekly-done': return '周测全部批改完成';
     // F148：API 模式全程没有 WB 主控任务，不显示「复制指令开新会话续批」
     default: return apiModeNow()
       ? 'API 批改中（核对页确认即可，无需 WorkBuddy）'
@@ -8730,6 +8868,10 @@ function mainButtonTip(act) {
       if (act.tail) bits.push(`尾卷 ${act.tail}`);
       return `周测全部题目共有 ${act.n} 份待老师处理（${bits.join('、') || '统一待办'}）。点这里在同一张核对页逐份看原卷、定分或核对，点卷号可跨题跳转；提交后留在清单自动切下一份，不再跳去对应子会话`;
     }
+    case 'weekly-tail': return act.connecting
+      ? '正在等待阅卷网站登录/验证完成；进入任务列表后会自动切到对应题目，读取下一份周测尾卷'
+      : `周测三题还有 ${act.n} 份留尾卷没有核对。点这里接管网站并按题号读取当前尾卷，在周测统一核对页逐份看原卷填分；交完一份自动换下一份，全部交完才结束`;
+    case 'weekly-done': return '三题的 AI 判分、难卷/二评/抽检和留尾卷已全部处理完，成绩已录入网站；点此处只提示完成，不会重复提交';
     // F148：API 模式不提示复制主控指令
     default: return apiModeNow()
       ? 'API 内置 AI 批改中，无需复制指令或重开 WorkBuddy；用工作台的暂停/结束按钮控制'
@@ -9015,6 +9157,19 @@ async function mainAction() {
   }
   if (act.kind === 'weekly-review') {
     if (typeof openWeeklyReviewUnified === 'function') await openWeeklyReviewUnified();
+    return;
+  }
+  if (act.kind === 'weekly-tail') {
+    if (act.connecting) {
+      try { if (window.api.siteShowWindow) await window.api.siteShowWindow({ manual: true }); } catch (e) {}
+      toast('正在等待阅卷网站验证完成：请在弹出的窗口完成登录/滑块；进入任务列表后会自动读取尾卷', false, 6000);
+      return;
+    }
+    weeklyTailFetchNext().catch(e => toast('读取周测尾卷失败：' + ((e && e.message) || e), true, 8000));
+    return;
+  }
+  if (act.kind === 'weekly-done') {
+    toast('周测三题已全部批改并录入完成，没有剩余尾卷或待办', false, 5000);
     return;
   }
   // 核对/难卷只是打开本地已收到的卷，绝不能顺手 wakeWorkbuddy：
@@ -9485,7 +9640,7 @@ function updateStartButton() {
     // F249：表单期(reconcile/second-enter)不被 running 残留禁用——一评已结束，
     // 主循环若还没退干净也不该挡住老师建表单/进二评。
     // 周测写回正由主进程单飞执行时按钮只显示进度、暂时禁用防连点；接管等待登录时仍可点（把网站窗口叫出来）。
-    b.disabled = act.kind === 'weekly-writing' ? true
+    b.disabled = (act.kind === 'weekly-writing' || act.kind === 'weekly-done') ? true
       : (formPhase || collectAction || ledgerBlocked ? false
         : (tailPhase ? (recheckBlocking || !!syncing) : (!!running || recheckBlocking || !!syncing)));
     b.textContent = formPhase || collectAction || ledgerBlocked ? mainButtonText(act)

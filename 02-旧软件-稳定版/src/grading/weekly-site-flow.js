@@ -35,6 +35,13 @@
       ledgerUnknown += num(lane.unknown);
       ledgerWritten += num(lane.written);
     }
+    let tailRemaining = 0;
+    for (const lane of lanes) {
+      if (!lane || typeof lane !== 'object') continue;
+      const total = Math.max(0, Number(lane.totalPapers != null ? lane.totalPapers : lane.total) || 0);
+      const collected = Math.max(0, Number(lane.collected) || 0);
+      tailRemaining += Math.max(0, total - collected);
+    }
     return {
       ready,
       pending: num(o.pending),
@@ -46,7 +53,7 @@
       ledgerReady: !!(snap && snap.ok !== false),
       ledgerPending, ledgerWriting, ledgerUnknown, ledgerWritten,
       reviewTotal: num(review.total), reviewHard: num(review.hard), reviewRecheck: num(review.recheck),
-      reviewAudit: num(review.audit), reviewTail: num(review.tail)
+      reviewAudit: num(review.audit), reviewTail: num(review.tail), tailRemaining
     };
   }
 
@@ -72,12 +79,19 @@
       return { kind: 'weekly-writeback', ...counts };
     }
     // 待老师在原卷上处理的卷进入父任务同一张核对页；不再让老师逐题跳子会话。
+    // 尾卷是留尾区尚未提交的最后几份；它们可以主动抓回统一核对页，而“已判待写回”的
+    // 卷不算尾卷。只有前面两轮（AI/老师定分）都完成、没有可写回项时才进入尾卷阶段。
+    const gradingComplete = s.target > 0 && s.scored >= s.target;
     if (s.reviewTotal > 0) {
       return { kind: 'weekly-review', n: s.reviewTotal, hard: s.reviewHard, recheck: s.reviewRecheck,
         audit: s.reviewAudit, tail: s.reviewTail };
     }
     // 兼容旧结算数据：没有 review 汇总时才退回旧计数。
     if (s.hard > 0) return { kind: 'weekly-hard', n: s.hard, hard: s.hard };
+    if (gradingComplete && s.tailRemaining > 0) {
+      return { kind: 'weekly-tail', n: s.tailRemaining, connecting: phase === 'connecting' };
+    }
+    if (gradingComplete && s.tailRemaining === 0) return { kind: 'weekly-done', n: 0 };
     return { kind: 'weekly-dispatch', n: lanes.length };
   }
 

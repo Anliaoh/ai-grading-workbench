@@ -191,6 +191,37 @@
       return res;
     }
 
+    // 老师可以在结果尚未发出时重新定分。子会话记录是老师当前评分的来源，
+    // 账本里旧的 pending 结果要跟着它更新；仅限 pending（从未发出、或已确定
+    // 没发出），并把之前因此累计的失败次数清掉，才允许下一轮按新分写回。
+    // writing/unknown/written 一律不能改：它们可能已经到达网站，必须先回读核对。
+    function updatePendingScore(key, no, result) {
+      const own = box(key);
+      if (!own) return { ok: false, code: 'unknown-question' };
+      const paper = own.papers.get(String(no || ''));
+      if (!paper) return { ok: false, code: 'paper-not-in-question' };
+      const routed = WeeklyMode.toWriteback(own.question, paper, result);
+      if (!routed.ok) return routed;
+      const entry = own.results.get(routed.payload.no);
+      if (!entry) return { ok: false, code: 'result-not-found' };
+      if (entry.status !== 'pending') {
+        return { ok: false, code: 'not-pending', status: entry.status, error: '只有尚未发出的待写回结果可以随老师改分更新' };
+      }
+      if (Number(entry.score) === Number(routed.payload.score)) {
+        return { ok: true, changed: false, questionKey: own.question.key, no: entry.no, score: entry.score };
+      }
+      const previousScore = entry.score;
+      entry.score = routed.payload.score;
+      entry.attempt = 0;
+      entry.token = '';
+      delete entry.owner;
+      entry.updatedAt = stamp();
+      entry.reason = 'teacher-score-updated';
+      entry.proof = null;
+      save();
+      return { ok: true, changed: true, questionKey: own.question.key, no: entry.no, score: entry.score, previousScore };
+    }
+
     function beginWriteback(key, no) {
       const { own, entry } = entryOf(key, no);
       if (!own) return { ok: false, code: 'unknown-question' };
@@ -346,14 +377,16 @@
     return {
       ok: true, enabled: true, file,
       recovered: recovered.map(r => ({ ...r })),
-      register, applyResult, beginWriteback, confirmWriteback, markUnknown, cancelWriteback, requeuePending, reconcile,
+      register, applyResult, updatePendingScore, beginWriteback, confirmWriteback, markUnknown, cancelWriteback, requeuePending, reconcile,
       pending, nextPending, status, snapshot
     };
   }
 
   // 把各题子会话里「已判待写回」(offlineState === 'graded' 且有数值 offlineScore) 的结果
   // 幂等地汇入父任务账本：只登记归属明确的本父任务子会话，已写回(rescored)的不再进待写回。
-  // 同一卷同一分重复汇入只算 duplicate，不改账；同卷不同分记冲突，交人工核对，绝不覆盖已有结果。
+  // 同一卷同一分重复汇入只算 duplicate，不改账。老师改分后：尚未发出的 pending
+  // 结果随老师当前评分更新并重新排队；writing/unknown/written 出现不同分仍记冲突，
+  // 交人工回读核对，绝不覆盖可能已经写回的结果。
   function syncGradedResults(ledger, options) {
     const o = options && typeof options === 'object' ? options : {};
     if (!ledger || typeof ledger.register !== 'function' || typeof ledger.applyResult !== 'function' || typeof ledger.status !== 'function') {
@@ -366,7 +399,7 @@
     if (!owner) return { ok: false, code: 'parent-required', error: '同步周测结果需要父任务标识' };
     const byKey = new Map(cfg.questions.map(q => [WeeklyMode.questionKey(q.key), q]));
     const sessions = Array.isArray(o.sessions) ? o.sessions : [];
-    const out = { ok: true, registered: 0, applied: 0, duplicates: 0, writtenSkipped: 0, ignored: 0, staleSkipped: 0, conflicts: [], rejected: [], staleChildren: [] };
+    const out = { ok: true, registered: 0, applied: 0, updated: 0, duplicates: 0, writtenSkipped: 0, ignored: 0, staleSkipped: 0, conflicts: [], rejected: [], staleChildren: [] };
     for (const s of sessions) {
       if (!s || s.archived === true) continue;
       const link = WeeklyMode.weeklyParentOf(s);
@@ -410,7 +443,13 @@
           const cur = ledger.status(key, no);
           const existingScore = cur && cur.ok ? Number(cur.entry.score) : NaN;
           if (existingScore === score) { out.duplicates++; continue; }
-          out.conflicts.push({ questionKey: key, no, ledgerScore: cur && cur.ok ? cur.entry.score : null, score, code: 'conflicting-score' });
+          const revised = cur && cur.ok && cur.entry.status === 'pending' && typeof ledger.updatePendingScore === 'function'
+            ? ledger.updatePendingScore(key, no, { no, score }) : null;
+          if (revised && revised.ok && revised.changed) { out.updated++; continue; }
+          out.conflicts.push({
+            questionKey: key, no, ledgerScore: cur && cur.ok ? cur.entry.score : null, score,
+            status: cur && cur.ok ? cur.entry.status : null, code: 'conflicting-score'
+          });
           continue;
         }
         out.rejected.push({ questionKey: key, no, code: res.code || 'apply-failed' });

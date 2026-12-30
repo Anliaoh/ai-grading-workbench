@@ -192,7 +192,7 @@ contextBridge.exposeInMainWorld('api', {
   siteSyncTaskList: () => ipcRenderer.invoke('site-sync-tasklist'),
   siteNoteDistributed: (total) => ipcRenderer.invoke('site-note-distributed', { total }), // F169：分发量变化检测
   siteExceptionList: () => ipcRenderer.invoke('site-exception-list'), // F173：网站异常记录
-  tailDirectFetch: () => ipcRenderer.invoke('tail-direct-fetch'),       // F178：尾卷老师直判-抓当前卷
+  tailDirectFetch: (p) => ipcRenderer.invoke('tail-direct-fetch', p || {}), // F178：尾卷老师直判-抓当前卷（周测按所属子会话作用域）
   tailDirectSubmit: (p) => ipcRenderer.invoke('tail-direct-submit', p), // F178：尾卷老师直判-交分
   siteWindowStatus: () => ipcRenderer.invoke('site-window-status'),
   siteSetSilent: (on) => ipcRenderer.invoke('site-set-silent', on),

@@ -12,6 +12,13 @@
     const pick = v => (v && typeof v === 'object' && cleanText(v.parentId)) ? v : null;
     return pick(session && session.weeklyParent) || pick(session && session.config && session.config.weeklyParent);
   }
+  // 已取得、还没直判提交的尾卷走老师逐份定分通道，不占“难卷(undecided)”名额。
+  // 已交的直判尾卷会留 tailDirect/tailConfirm 供审计，但不再是待办。
+  function isPendingTailRecord(r) {
+    if (!r || r.allReviewed === true || !r.no) return false;
+    if (r.siteSubmitted === true || r.siteSubmitState === 'submitted' || r.offlineState === 'rescored') return false;
+    return !!(r.tailPred || r.tailDirect || r.tailConfirm);
+  }
 
   // 周测不是把同一场的多题压进一套标准，而是同场多道彼此独立的题。
   // 这里只保存调度必需的结构；材料原文仍由调用方按题保存，不能共用一份评分标准。
@@ -214,18 +221,19 @@
     let undecided = 0;
     const lanes = plan.lanes.map(({ lane, question, ...state }) => {
       const own = list.filter(r => r && questionKey(r.paperKey || '') === questionKey(question.key));
-      const written = own.filter(r => r.offlineState === 'rescored' && r.offlineProof && r.offlineProof.kind === 'writeback').length;
+      const siteConfirmed = r => !!(r.offlineProof && (r.offlineProof.kind === 'writeback' || r.offlineProof.kind === 'tail-direct'));
+      const written = own.filter(r => r.offlineState === 'rescored' && siteConfirmed(r)).length;
       const scored = own.filter(r => (r.offlineState === 'graded' || r.offlineState === 'rescored') && Number.isFinite(Number(r.offlineScore))).length;
       const pending = own.filter(r => r.offlineState === 'graded').length;
       const tailReserved = own.filter(r => r.siteSubmitState !== 'submitted').length;
       // 父任务沿用原版工作台的「批改均分 / 难卷」，但不改 lane 原有字段形状：
       // 均分只取已判出分数（graded/rescored）的有效 offlineScore；undecided 才是等老师定分的难卷。
       for (const r of own) {
-        if (r.offlineState === 'undecided') undecided += 1;
+        if (r.offlineState === 'undecided' && !isPendingTailRecord(r)) undecided += 1;
         if ((r.offlineState === 'graded' || r.offlineState === 'rescored') && Number.isFinite(Number(r.offlineScore))) scoreSum += Number(r.offlineScore);
         // 老师口径：父页「已批改」只算真正录入网站（有 writeback 回执）的卷，均分也只取这些卷。
         // 全量 AI 已判均分仍保留 avgScore，供判分侧/tooltip 使用，不混成录入口径。
-        if (r.offlineState === 'rescored' && r.offlineProof && r.offlineProof.kind === 'writeback' && Number.isFinite(Number(r.offlineScore))) {
+        if (r.offlineState === 'rescored' && siteConfirmed(r) && Number.isFinite(Number(r.offlineScore))) {
           writtenScoreSum += Number(r.offlineScore);
           writtenScoreCount += 1;
         }
@@ -486,5 +494,5 @@
     };
   }
 
-  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, weeklyParentOf, weeklyVersionConflict, admitPaper, childConfigForQuestion, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, aggregateWeeklyProgress, existingWeeklyChildren, collectQuestionsInOrder, createWeeklyRouter };
+  return { normalizeWeeklyConfig, questionKey, paperQuestionKey, weeklyParentOf, isPendingTailRecord, weeklyVersionConflict, admitPaper, childConfigForQuestion, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, aggregateWeeklyProgress, existingWeeklyChildren, collectQuestionsInOrder, createWeeklyRouter };
 });
