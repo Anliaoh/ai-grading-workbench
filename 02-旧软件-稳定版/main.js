@@ -12203,7 +12203,9 @@ ipcMain.handle('weekly-plan', (e, payload) => {
   // 老师待办跨题汇总成一张清单（难卷/二评/抽检/尾卷）；只透出计数，完整记录按需走只读快照。
   const review = WeeklyReviewQueue.buildSnapshot({ parentId: s.id, children: sessions });
   return {
-    ok: true, enabled: true, ready: false, reason: 'weekly-runtime-not-wired',
+    // 周测的逐题过卷、分发、账本、写回与回读链路都已接入；该预检仅确认配置可汇总，
+    // 不再返回旧的开发期占位拒绝码，否则第4步永远无法创建周测任务。
+    ok: true, enabled: true, ready: true,
     ledger,
     review: { counts: review.counts, byQuestion: review.byQuestion },
     overall: { ...plan.overall, allCollected: plan.allCollected },

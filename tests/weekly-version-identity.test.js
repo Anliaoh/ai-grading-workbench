@@ -143,7 +143,7 @@ test('recordPackageSafeConfig：父任务每题版本与子会话归属版本都
   assert.equal(JSON.stringify(legacySafe.weeklyParent), JSON.stringify({ parentId: 'P2', questionKey: '18', questionNo: '18' }));
 });
 
-test('看板/周测预检透出版本号；正式周测入口仍保持 ready:false，不因版本号接线放开', () => {
+test('看板/周测预检透出版本号；正式周测入口接入后返回 ready:true', () => {
   const norm = WeeklyMode.normalizeWeeklyConfig(RAW);
   const summary = WeeklyMode.summarizeWeekly(RAW, []);
   assert.equal(summary.ok, true);
@@ -158,6 +158,7 @@ test('看板/周测预检透出版本号；正式周测入口仍保持 ready:fal
   const planSlice = main.slice(planBegin, main.indexOf("ipcMain.handle('weekly-ledger'", planBegin));
   assert.match(planSlice, /materialsVersion:\s*x\.materialsVersion/);
   assert.match(planSlice, /standardVersion:\s*x\.standardVersion/);
-  assert.match(planSlice, /ready:\s*false,\s*reason:\s*'weekly-runtime-not-wired'/);
+  assert.match(planSlice, /ready:\s*true/);
+  assert.ok(!planSlice.includes('weekly-runtime-not-wired'));
   assert.ok(norm.questions[0].materialsVersion, '归一化后的版本号是预检与建子会话的同一来源');
 });

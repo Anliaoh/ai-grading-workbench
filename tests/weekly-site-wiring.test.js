@@ -65,7 +65,7 @@ test('渲染器：新阶段只在周测父任务运行；主按钮分支调用�
   assert.ok(tick.includes('await weeklyRunSiteWriteback({ auto: true });'));
   assert.ok(tick.includes('if (flow.lastAutoKey === sig) return;'));
   assert.ok(app.includes("name: 'weeklyParentSiteWriteback',"));
-  assert.ok(app.includes('when: () => !!weeklyParentNow() && !document.hidden,'));
+  assert.ok(app.includes('when: () => weeklyParentJobsNeeded() && !document.hidden,'));
   assert.ok(app.includes('run: async () => { await weeklySiteAutoTick(); }'));
   const action = section(app, "  if (act.kind === 'weekly-takeover') {", '  // 核对/难卷只是打开本地已收到的卷');
   assert.ok(action.includes('weeklyStartSiteTakeover().catch(() => {});'));

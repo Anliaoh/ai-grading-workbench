@@ -124,7 +124,7 @@ test('周测父任务每 5 秒静默入账 WB 子代理结果并刷新工作台�
   const reg = app.slice(app.indexOf("name: 'weeklyParentPoolPoll'") - 60, app.indexOf('setInterval(() => { stageDispatcherTick()'));
   assert.ok(reg.includes("name: 'weeklyParentPoolPoll'"));
   assert.ok(reg.includes('intervalMs: 5000'));
-  assert.ok(reg.includes('when: () => !!weeklyParentNow() && !document.hidden'));
+  assert.ok(reg.includes('when: () => weeklyParentJobsNeeded() && !document.hidden'));
   assert.ok(reg.includes('run: async () => { await weeklyPoolPollTick(); }'));
 });
 

@@ -61,14 +61,14 @@ function harness() {
   return { dir, sessionsDir, handlers, parent, child17, child18, setCurrent: (s) => { cur = s; } };
 }
 
-test('静态接线：main 引入 weekly-ledger 并注册只读/同步 IPC，preload 暴露 API，weekly-plan 仍固定 ready:false', () => {
+test('静态接线：main 引入 weekly-ledger 并注册只读/同步 IPC，preload 暴露 API，weekly-plan 已返回 ready:true', () => {
   assert.match(main, /const WeeklyLedger = require\('\.\/src\/grading\/weekly-ledger\.js'\);/);
   assert.match(main, /ipcMain\.handle\('weekly-ledger',\s*\(e, payload\) => \{/);
   assert.match(main, /ipcMain\.handle\('weekly-ledger-sync',\s*\(e, payload\) => \{/);
   assert.match(preload, /weeklyLedger:\s*\(payload\)\s*=>\s*ipcRenderer\.invoke\('weekly-ledger', payload\)/);
   assert.match(preload, /weeklyLedgerSync:\s*\(payload\)\s*=>\s*ipcRenderer\.invoke\('weekly-ledger-sync', payload\)/);
   const planBlock = main.slice(main.indexOf("ipcMain.handle('weekly-plan'"), main.indexOf("ipcMain.handle('weekly-ledger'"));
-  assert.ok(planBlock.includes("ready: false, reason: 'weekly-runtime-not-wired'"));
+  assert.ok(planBlock.includes('ready: true'));
   assert.ok(planBlock.includes('ledger,'));
 });
 
@@ -101,7 +101,7 @@ test('只读查询不开账本文件；非父会话/父任务不符被拒', () =
   } finally { fs.rmSync(h.dir, { recursive: true, force: true }); }
 });
 
-test('同步入账只写父任务账本：graded 结果变 pending，rescored 跳过；重跑幂等；weekly-plan 带出账本摘要但仍 ready:false', () => {
+test('同步入账只写父任务账本：graded 结果变 pending，rescored 跳过；重跑幂等；weekly-plan 带出账本摘要并返回 ready:true', () => {
   const h = harness();
   try {
     h.setCurrent(h.parent);
@@ -132,8 +132,8 @@ test('同步入账只写父任务账本：graded 结果变 pending，rescored �
     const plan = h.handlers['weekly-plan'](null, {});
     assert.equal(plan.ok, true);
     assert.equal(plan.enabled, true);
-    assert.equal(plan.ready, false);
-    assert.equal(plan.reason, 'weekly-runtime-not-wired');
+    assert.equal(plan.ready, true);
+    assert.equal(plan.reason, undefined);
     assert.equal(plan.lanes.length, 2);
     assert.deepEqual(plan.lanes[0].children, ['c17']);
     assert.deepEqual(plan.lanes[1].children, ['c18']);
@@ -162,7 +162,7 @@ test('账本损坏时查询/同步/plan 摘要都明说 ledger-corrupt，原文�
     assert.equal(sync.code, 'ledger-corrupt');
     const plan = h.handlers['weekly-plan'](null, {});
     assert.equal(plan.ok, true);
-    assert.equal(plan.ready, false);
+    assert.equal(plan.ready, true);
     assert.equal(plan.ledger.ok, false);
     assert.equal(plan.ledger.code, 'ledger-corrupt');
     assert.equal(fs.readFileSync(ledgerFile, 'utf8'), 'not-json');

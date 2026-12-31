@@ -136,7 +136,7 @@ test('静态接线：main 注册 weekly-pool-poll 并走单飞锁，preload 暴�
   assert.match(pool, /collectWeeklyChildSessionsForWriteback\(s\.id, s\.config\.weekly\)/);
   assert.ok(!/zhixueReviewRescore|readZhixueReviewInventory|runOfflineDispatch|sessionOpen|zhixueReview/.test(pool), '评分池轮询只应用各自结果文件，不直接调用回评/盘点/派活');
   assert.match(preload, /weeklyPoolPoll: \(payload\) => ipcRenderer\.invoke\('weekly-pool-poll', payload\)/);
-  assert.match(main, /ready: false, reason: 'weekly-runtime-not-wired'/);
+  assert.match(main, /ready: true/);
   assert.match(block, /code: 'weekly-ledger-busy', error: '已有周测写回、对账或评分池轮询任务在运行/);
 });
 

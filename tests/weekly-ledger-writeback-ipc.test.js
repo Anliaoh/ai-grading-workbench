@@ -126,7 +126,7 @@ function harness() {
   };
 }
 
-test('静态接线：main 引入桥并注册 weekly-ledger-writeback，preload 暴露 API，周测仍固定 ready:false', () => {
+test('静态接线：main 引入桥并注册 weekly-ledger-writeback，preload 暴露 API，周测预检已接通', () => {
   assert.match(main, /const WeeklySiteBridge = require\('\.\/src\/grading\/weekly-site-bridge\.js'\);/);
   assert.match(main, /const WeeklySiteCycle = require\('\.\/src\/grading\/weekly-site-cycle\.js'\);/);
   assert.match(main, /async function weeklyLedgerExclusive\(fn\) \{/);
@@ -134,7 +134,7 @@ test('静态接线：main 引入桥并注册 weekly-ledger-writeback，preload �
   assert.match(main, /ipcMain\.handle\('weekly-ledger-writeback', \(e, payload\) => weeklyLedgerExclusive\(\(\) => weeklyLedgerWritebackForCurrentSession\(payload\)\)\);/);
   assert.match(preload, /weeklyLedgerWriteback:\s*\(payload\)\s*=>\s*ipcRenderer\.invoke\('weekly-ledger-writeback', payload\)/);
   const planBlock = main.slice(main.indexOf("ipcMain.handle('weekly-plan'"), main.indexOf("ipcMain.handle('weekly-ledger'"));
-  assert.ok(planBlock.includes("ready: false, reason: 'weekly-runtime-not-wired'"));
+  assert.ok(planBlock.includes('ready: true'));
   assert.ok(planBlock.includes('ledger,'));
 });
 
@@ -185,10 +185,10 @@ test('预检：无会话/非周测父任务/父任务不符/无账本/窗口未�
   assert.equal(led.status('17', '17-01').entry.status, 'pending');
   assert.equal(led.status('17', '17-01').entry.attempt, 0);
   assert.equal(led.status('18', '18-01').entry.attempt, 0);
-  // 写回通道存在后，主循环仍不接管：界面门仍是 ready:false
+  // 写回通道存在且周测运行时已接入：预检返回 ready:true
   const plan = h.handlers['weekly-plan'](null, {});
-  assert.equal(plan.ready, false);
-  assert.equal(plan.reason, 'weekly-runtime-not-wired');
+  assert.equal(plan.ready, true);
+  assert.equal(plan.reason, undefined);
 });
 
 test('成功路径：只切到本父任务的真实子会话逐题写回、带回读证据入账、写完恢复父任务现场、重同步不重排', async (t) => {
@@ -381,7 +381,7 @@ test('静态接线：main 注册 weekly-ledger-reconcile，preload 暴露 weekly
   assert.ok(!block.includes('zhixueReviewRescore') && !block.includes('submitScoreToSite'), '对账 handler 不得调用提交通道');
   assert.ok(block.includes('readZhixueReviewInventory'), '对账 handler 应只读阅卷记录表');
   const plan = main.slice(main.indexOf("ipcMain.handle('weekly-plan'"), main.indexOf("ipcMain.handle('weekly-ledger'"));
-  assert.ok(plan.includes("ready: false, reason: 'weekly-runtime-not-wired'"));
+  assert.ok(plan.includes('ready: true'));
 });
 
 test('只读对账 IPC：unknown 凭绑定身份回读同分→written；网站无此身份→保持 unknown；全程不调回评提交、切子会话后恢复父任务', async (t) => {

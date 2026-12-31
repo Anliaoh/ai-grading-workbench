@@ -29,11 +29,11 @@ test('workspaceStartWeekly 在写配置/建会话之前强制检查 weeklyPlan r
   assert.ok(block.indexOf('window.api.writeConfig(cfg)') > block.indexOf('weeklyGate.ok !== true || weeklyGate.ready !== true'));
 });
 
-test('主进程 weekly-plan 在后端验收完成前仍固定 ready:false，不会误放行', () => {
+test('主进程 weekly-plan 接口接入后返回 ready:true，启动硬闸可以放行', () => {
   const st = main.indexOf("ipcMain.handle('weekly-plan'");
   const block = main.slice(st, main.indexOf("ipcMain.handle('session-image'", st));
-  assert.ok(block.includes("ready: false, reason: 'weekly-runtime-not-wired'"));
-  assert.ok(!/ready:\s*true/.test(block));
+  assert.ok(block.includes('ready: true'));
+  assert.ok(!block.includes('weekly-runtime-not-wired'));
 });
 
 test('preload 暴露 weeklyPlan 供渲染器调用', () => {
