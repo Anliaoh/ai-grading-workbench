@@ -112,3 +112,14 @@ test('周测后台标准答案验收：未分发不空扫历史，分发后只�
   assert.match(sync, /if \(!sessions\) sessions = loadWeeklySessionsForDispatch\(\)/);
   assert.ok(!/for \(const s of sessions\) hydrateSessionImages/.test(sync));
 });
+
+test('周测父任务后台轮询：试阅未分发或已批完时不空扫全部历史', () => {
+  const gate = app.slice(app.indexOf('function weeklyParentJobsNeeded() {'), app.indexOf('// ===== 周测父任务：AI 分收齐后由老师接管受控阅卷网站'));
+  assert.match(gate, /Array\.isArray\(l\.children\) && l\.children\.length > 0/);
+  assert.match(gate, /act\.kind !== 'weekly-done'/);
+  const poolJob = app.slice(app.indexOf("name: 'weeklyParentPoolPoll'"), app.indexOf("name: 'weeklyParentSiteWriteback'"));
+  const siteJob = app.slice(app.indexOf("name: 'weeklyParentSiteWriteback'"), app.indexOf('setInterval(() => { stageDispatcherTick()'));
+  assert.match(poolJob, /when: \(\) => weeklyParentJobsNeeded\(\) && !document\.hidden/);
+  assert.match(siteJob, /when: \(\) => weeklyParentJobsNeeded\(\) && !document\.hidden/);
+  assert.ok(!/when: \(\) => !!weeklyParentNow\(\) && !document\.hidden/.test(app));
+});

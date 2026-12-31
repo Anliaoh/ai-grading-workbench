@@ -7818,6 +7818,18 @@ async function refreshWeeklyParentPlan() {
   if (currentSession && currentSession.id === sid) { weeklyParentPlan = res; _weeklyParentPlanFor = sid; }
   return res;
 }
+// 周测父任务的轮询只服务已经分发出去的少量子会话；试阅/未分发时没有子会话，不能每 5 秒读一遍全部历史。
+// 全部批完后的完成态也不再空转；普通单题任务没有 config.weekly.enabled，直接不进入这里。
+function weeklyParentJobsNeeded() {
+  if (!weeklyParentNow()) return false;
+  const sid = String(currentSession.id || '');
+  const p = _weeklyParentPlanFor === sid ? weeklyParentPlan : null;
+  if (!p || p.ok !== true || p.enabled !== true || !Array.isArray(p.lanes)) return false;
+  const hasChildren = p.lanes.some(l => l && Array.isArray(l.children) && l.children.length > 0);
+  if (!hasChildren) return false;
+  const act = weeklyParentAct();
+  return !!(act && act.kind !== 'weekly-done');
+}
 
 // ===== 周测父任务：AI 分收齐后由老师接管受控阅卷网站 → 回读对账 → 逐题写回 → 落回子任务记录 =====
 // 这是旧单题「回评写分」的周测专用版本：只动受控网站里的成绩，不改站点地址/账号/父会话配置，
@@ -17166,7 +17178,7 @@ registerStageJob({
 registerStageJob({
   name: 'weeklyParentPoolPoll',
   intervalMs: 5000,
-  when: () => !!weeklyParentNow() && !document.hidden,
+  when: () => weeklyParentJobsNeeded() && !document.hidden,
   run: async () => { await weeklyPoolPollTick(); }
 });
 // 周测父任务：AI 分收齐且受控阅卷网站已登录时，自动把 graded 结果对账/写回/回读确认，
@@ -17174,7 +17186,7 @@ registerStageJob({
 registerStageJob({
   name: 'weeklyParentSiteWriteback',
   intervalMs: 1800,
-  when: () => !!weeklyParentNow() && !document.hidden,
+  when: () => weeklyParentJobsNeeded() && !document.hidden,
   run: async () => { await weeklySiteAutoTick(); }
 });
 setInterval(() => { stageDispatcherTick().catch(() => {}); }, 500);
