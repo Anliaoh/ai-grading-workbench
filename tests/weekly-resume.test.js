@@ -5,7 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const W = require(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'grading', 'weekly-mode.js'));
+const W = require(path.join(__dirname, '..', 'app', 'src', 'grading', 'weekly-mode.js'));
 
 const RAW = { enabled: true, questions: [
   { no: '17', title: '17题', totalPapers: 4, keepTail: 1, rubric: '17标准' },
@@ -173,7 +173,7 @@ test('打开已有子会话失败时停下并明说，不偷偷新建', async ()
 });
 
 test('app.js 启动周测时建父后交给后台 worker；worker 把已登记子会话交给执行器并在作用域内取子会话', () => {
-  const app = fs.readFileSync(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'app.js'), 'utf8');
+  const app = fs.readFileSync(path.join(__dirname, '..', 'app', 'src', 'app.js'), 'utf8');
   const st = app.indexOf('async function workspaceStartWeekly(weekly) {');
   const block = app.slice(st, app.indexOf('\nfunction setupAnnotationDrawing() {', st));
   const mark = block.indexOf('const parent = await window.api.sessionNew({ config: cfg, rubric: cfg.rubric || \'\' });');

@@ -1,7 +1,7 @@
 /*
  * 上进 www.sipd.cn 站点适配器。
  *
- * 选择器来自仓库旧模板（02-旧软件-稳定版/main.js 与 03-模块拆分/_shared），
+ * 选择器来自仓库旧模板（app/main.js 与 tools/_shared），
  * 不把智学网的 Vue/AfterCorrect/初评已阅量逻辑混进来。pageOp 必须自包含，
  * 因为主进程会 Function#toString 后原样送进受控的阅卷窗口执行。
  */

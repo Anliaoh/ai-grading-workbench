@@ -11,7 +11,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
-const root = path.join(__dirname, '..', '02-旧软件-稳定版');
+const root = path.join(__dirname, '..', 'app');
 const main = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
 
 test('prepareWeeklyChildStaticBatch 在子会话 offline 作用域里写 rubric-source.json（否则核对指令指向不存在的文件）', () => {

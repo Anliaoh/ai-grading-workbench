@@ -3,10 +3,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const zhixue = require('../02-旧软件-稳定版/src/site-adapters/zhixue.js');
-const Weekly = require('../02-旧软件-稳定版/src/grading/weekly-mode.js');
+const zhixue = require('../app/src/site-adapters/zhixue.js');
+const Weekly = require('../app/src/grading/weekly-mode.js');
 
-const ROOT = path.resolve(__dirname, '..', '02-旧软件-稳定版');
+const ROOT = path.resolve(__dirname, '..', 'app');
 const app = fs.readFileSync(path.join(ROOT, 'src', 'app.js'), 'utf8');
 const main = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
 const preload = fs.readFileSync(path.join(ROOT, 'preload.js'), 'utf8');

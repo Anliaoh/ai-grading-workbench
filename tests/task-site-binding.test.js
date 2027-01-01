@@ -4,7 +4,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-const root = path.join(__dirname, '..', '02-旧软件-稳定版');
+const root = path.join(__dirname, '..', 'app');
 const TaskSelection = require(path.join(root, 'src', 'task-selection.js'));
 
 test('single assignment is the source of truth for the selected Zhixue question', () => {

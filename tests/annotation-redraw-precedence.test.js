@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const source = fs.readFileSync(path.join(__dirname, '..', '02-旧软件-稳定版', 'main.js'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '..', 'app', 'main.js'), 'utf8');
 
 test('红框重画统一收件箱必须覆盖评分路的旧 annotate 快照', () => {
   const start = source.indexOf('function applyOfflineAnnotationResult(s, byNo)');

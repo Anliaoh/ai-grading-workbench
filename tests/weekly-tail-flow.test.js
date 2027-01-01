@@ -4,9 +4,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const W = require('../02-旧软件-稳定版/src/grading/weekly-mode.js');
-const Q = require('../02-旧软件-稳定版/src/grading/weekly-review-queue.js');
-const F = require('../02-旧软件-稳定版/src/grading/weekly-site-flow.js');
+const W = require('../app/src/grading/weekly-mode.js');
+const Q = require('../app/src/grading/weekly-review-queue.js');
+const F = require('../app/src/grading/weekly-site-flow.js');
 
 function plan(overall, lanes) {
   return {
@@ -70,7 +70,7 @@ test('周测尾卷：待核尾卷只归尾卷，不占难卷/二评，也不让�
   assert.equal(Q.isPendingHard(tail), false);
   assert.equal(Q.isPendingRecheck(tail), false);
   assert.equal(W.summarizeWeekly(raw, [hard, tail]).overall.undecided, 1);
-  const app = fs.readFileSync(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'app.js'), 'utf8');
+  const app = fs.readFileSync(path.join(__dirname, '..', 'app', 'src', 'app.js'), 'utf8');
   assert.match(app, /const weeklyPendingTail = isTailDirect && weeklyReviewModeNow\(\)/);
   assert.match(app, /weeklyPendingTail \? '—（待核尾卷）' : '—（难卷）'/);
   assert.match(app, /const hard = !weeklyPendingTail && !\!\(item\.hard \|\| item\.aiScore == null/);
@@ -94,7 +94,7 @@ test('周测尾卷：教师直判的 tail-direct 回读证明按已录入口径�
 });
 
 test('周测尾卷抓取：owner 用排队包装的 childId，不能拿 lane 本身导致错写父会话', () => {
-  const app = fs.readFileSync(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'app.js'), 'utf8');
+  const app = fs.readFileSync(path.join(__dirname, '..', 'app', 'src', 'app.js'), 'utf8');
   const fn = app.slice(app.indexOf('async function weeklyTailFetchNext('), app.indexOf('async function weeklySiteAutoTick('));
   assert.ok(fn.length > 500);
   assert.match(fn, /const targetChildId = lanes\[0\]\.childId/);

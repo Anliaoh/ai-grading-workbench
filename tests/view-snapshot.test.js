@@ -3,8 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const VS = require(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'view-snapshot.js'));
-const GS = require(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'grading', 'state.js'));
+const VS = require(path.join(__dirname, '..', 'app', 'src', 'view-snapshot.js'));
+const GS = require(path.join(__dirname, '..', 'app', 'src', 'grading', 'state.js'));
 
 function payload(overrides) {
   return Object.assign({

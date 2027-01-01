@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const MAIN = fs.readFileSync(path.join(__dirname, '..', '02-旧软件-稳定版', 'main.js'), 'utf8');
+const MAIN = fs.readFileSync(path.join(__dirname, '..', 'app', 'main.js'), 'utf8');
 const start = MAIN.indexOf('const autoMergeCheckedSessionIds = new Set();');
 const end = MAIN.indexOf('\n// 每次改卷任务的数据单独存', start);
 assert.ok(start > 0 && end > start, '必须能从真实主进程源找到 currentSession 自动合并守卫');

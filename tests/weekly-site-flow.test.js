@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { summarize, hasBackgroundWork, chooseAction, outcomeText, looksLikeLoginProblem } = require(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'grading', 'weekly-site-flow.js'));
+const { summarize, hasBackgroundWork, chooseAction, outcomeText, looksLikeLoginProblem } = require(path.join(__dirname, '..', 'app', 'src', 'grading', 'weekly-site-flow.js'));
 
 function plan(overall, lanes, extra) {
   const snapshotLanes = lanes || [];

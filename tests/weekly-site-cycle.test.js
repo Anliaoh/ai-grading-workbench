@@ -4,7 +4,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const Cycle = require(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'grading', 'weekly-site-cycle.js'));
+const Cycle = require(path.join(__dirname, '..', 'app', 'src', 'grading', 'weekly-site-cycle.js'));
 
 test('维护周期：导出 runWeeklySiteCycle，先只读对账再逐题写回，快照取周期后写回的', async () => {
   assert.equal(typeof Cycle.runWeeklySiteCycle, 'function');

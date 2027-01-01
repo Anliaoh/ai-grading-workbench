@@ -5,9 +5,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
-const main = fs.readFileSync(path.join(root, '02-旧软件-稳定版', 'main.js'), 'utf8');
-const app = fs.readFileSync(path.join(root, '02-旧软件-稳定版', 'src', 'app.js'), 'utf8');
-const html = fs.readFileSync(path.join(root, '02-旧软件-稳定版', 'src', 'index.html'), 'utf8');
+const main = fs.readFileSync(path.join(root, 'app', 'main.js'), 'utf8');
+const app = fs.readFileSync(path.join(root, 'app', 'src', 'app.js'), 'utf8');
+const html = fs.readFileSync(path.join(root, 'app', 'src', 'index.html'), 'utf8');
 
 test('新任务默认 WorkBuddy 代理，但读取配置不覆盖老师已经选定的模式', () => {
   assert.match(main, /const DEFAULT_CONFIG = \{\s*\/\/[^\n]*\n\s*aiMode: 'wbproxy'/);

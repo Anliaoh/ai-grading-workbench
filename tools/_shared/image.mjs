@@ -1,5 +1,5 @@
 /**
- * 03-模块拆分公用图片链路：浏览器里抓当前卷答题卡 + Node 侧带 Referer 下载。
+ * tools公用图片链路：浏览器里抓当前卷答题卡 + Node 侧带 Referer 下载。
  *
  * 页面抓图判据（#imageFullScreen / img[data-stu]、markpic|/scan/、
  * naturalWidth>=500/naturalHeight>=150）原在回评下载与零分过卷两个脚本各写一份，

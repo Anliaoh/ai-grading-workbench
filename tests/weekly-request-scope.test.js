@@ -10,7 +10,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { AsyncLocalStorage } = require('node:async_hooks');
 
-const ROOT = path.join(__dirname, '..', '02-旧软件-稳定版');
+const ROOT = path.join(__dirname, '..', 'app');
 const main = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
 
 function functionSource(name) {

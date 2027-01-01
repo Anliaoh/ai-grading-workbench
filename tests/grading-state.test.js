@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const S = require('../02-旧软件-稳定版/src/grading/state.js');
+const S = require('../app/src/grading/state.js');
 
 test('collection progress counts collected originals, not written final scores', () => {
   const wait = { collecting: true, passed: 75, collectTarget: 75, progress: 0 };

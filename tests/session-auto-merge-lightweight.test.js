@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const ROOT = path.join(__dirname, '..', '02-旧软件-稳定版');
+const ROOT = path.join(__dirname, '..', 'app');
 const MAIN = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
 const start = MAIN.indexOf('function mergeAbandonedSameQuestionSessions(s) {');
 const end = MAIN.indexOf("\nipcMain.handle('session-new'", start);

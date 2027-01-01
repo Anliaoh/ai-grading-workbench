@@ -9,7 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { AsyncLocalStorage } = require('node:async_hooks');
-const root = path.join(__dirname, '..', '02-旧软件-稳定版');
+const root = path.join(__dirname, '..', 'app');
 const main = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
 const OfflinePaths = require(path.join(root, 'src', 'grading', 'offline-paths.js'));
 // POSIX 风格拼接器：断言路径结构不受运行平台分隔符影响

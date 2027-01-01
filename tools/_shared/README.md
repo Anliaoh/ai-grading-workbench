@@ -12,6 +12,6 @@
 ## 改动约定
 
 - 选择器与等待时间只写在 `review.mjs` / `image.mjs`，不要在四个调用脚本里复制。
-- 旧软件 `02-旧软件-稳定版` 的渲染进程/Main 进程共用链路在同仓 `02-旧软件-稳定版/src/site-control/review.js`；两套不能直接 import（一个走 BrowserView `site-eval`，这里走 CDP Node），但改站点时要一起看。
+- 旧软件 `app` 的渲染进程/Main 进程共用链路在同仓 `app/src/site-control/review.js`；两套不能直接 import（一个走 BrowserView `site-eval`，这里走 CDP Node），但改站点时要一起看。
 - 本目录 `.mjs` 为 Node 原生 ESM，不需要安装依赖；顶层用 `await connectSite()`。
 - 真站验证前先 `node --check`，零分确认/回评提交都是会改网站状态的路径，测试时先 `--check` 或 `--dry`。

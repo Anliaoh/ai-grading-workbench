@@ -1,5 +1,5 @@
 /**
- * 03-模块拆分公用 CDP 连接层。
+ * tools公用 CDP 连接层。
  *
  * 原来每个浏览器脚本都各写一遍 /json/list → WebSocket → Runtime.evaluate，
  * 这里统一一次；只做 CDP 传输，不含任何阅卷业务。

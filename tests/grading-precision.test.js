@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const root = path.join(__dirname, '..', '02-旧软件-稳定版');
+const root = path.join(__dirname, '..', 'app');
 const main = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
 
 test('一评入账不再照收模型自报总分，改为逐点合计并留审计', () => {

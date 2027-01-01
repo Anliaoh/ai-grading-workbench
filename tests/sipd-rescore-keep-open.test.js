@@ -4,8 +4,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const src = fs.readFileSync(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'app.js'), 'utf8');
-const review = require('../02-旧软件-稳定版/src/site-control/review.js');
+const src = fs.readFileSync(path.join(__dirname, '..', 'app', 'src', 'app.js'), 'utf8');
+const review = require('../app/src/site-control/review.js');
 
 test('Sipd auto rescore keeps the review panel open only after readback succeeds', () => {
   const start = src.indexOf('const keepReviewOpen = !!(');

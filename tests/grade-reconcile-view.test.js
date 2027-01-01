@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const view = require('../02-旧软件-稳定版/src/grade-reconcile-view.js');
+const view = require('../app/src/grade-reconcile-view.js');
 
 const issue = { message: '网站记录比本机多 4 条', unattributedSite: 4, siteRemaining: 8, expectedTailPending: 12 };
 const localRecords = [

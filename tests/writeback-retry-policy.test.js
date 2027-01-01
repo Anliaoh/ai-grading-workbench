@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const policy = require('../02-旧软件-稳定版/src/writeback-retry-policy.js');
+const policy = require('../app/src/writeback-retry-policy.js');
 
 test('首次回写保留完整的 25.2 秒确认窗口', () => {
   assert.equal(policy.confirmTimeoutMs(), policy.FIRST_CONFIRM_TIMEOUT_MS);

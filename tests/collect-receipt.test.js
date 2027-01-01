@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const CollectCount = require('../02-旧软件-稳定版/src/grading/collect-count.js');
+const CollectCount = require('../app/src/grading/collect-count.js');
 
 const siteRows = (n) => Array.from({ length: n }, (_, j) => {
   // 网站在最上面显示最新提交：row1 收得最晚，row n 收得最早。
@@ -97,7 +97,7 @@ test('分页重影行确定性落位：只去掉重影槽位那一份，其余�
 });
 
 test('renderer hot path reads only status/image/submit; inventory is used only by final batch', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/src/app.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '../app/src/app.js'), 'utf8');
   const start = source.indexOf('async function offlineCollectOnlyStep(');
   const end = source.indexOf('\nasync function offlineStep(', start);
   assert.ok(start >= 0 && end > start);
@@ -118,7 +118,7 @@ test('renderer hot path reads only status/image/submit; inventory is used only b
 });
 
 test('main count handler persists baseline atomically and only confirms exactly +1', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/main.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '../app/main.js'), 'utf8');
   const start = source.indexOf("ipcMain.handle('session-collect-count'");
   const end = source.indexOf("ipcMain.handle('site-submit-score'", start);
   assert.ok(start >= 0 && end > start);
@@ -199,7 +199,7 @@ test('resume stops on unresolved earlier papers, inconsistent identities and cou
 });
 
 test('collector uses the real tail setting, stops at target, and never guesses a baseline', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/src/app.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '../app/src/app.js'), 'utf8');
   const start = source.indexOf('async function offlineCollectOnlyStep(');
   const end = source.indexOf('\nasync function offlineStep(', start);
   const fn = source.slice(start, end);
@@ -223,7 +223,7 @@ test('collector uses the real tail setting, stops at target, and never guesses a
 });
 
 test('Zhixue image snapshot carries baseline metadata through capture without changing the image', () => {
-  const adapter = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/src/site-adapters/zhixue.js'), 'utf8');
+  const adapter = fs.readFileSync(path.join(__dirname, '../app/src/site-adapters/zhixue.js'), 'utf8');
   const imageStart = adapter.indexOf("if (op === 'image')");
   const imageEnd = adapter.indexOf("if (op === 'fillScore')", imageStart);
   const imageOp = adapter.slice(imageStart, imageEnd);
@@ -231,7 +231,7 @@ test('Zhixue image snapshot carries baseline metadata through capture without ch
   assert.match(imageOp, /ready: isMarking\(\) && reviewRows\(\)\.length === 0/);
   assert.match(imageOp, /readCount: card\.readCount/);
   assert.match(imageOp, /totalPapers: card\.total/);
-  const main = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/main.js'), 'utf8');
+  const main = fs.readFileSync(path.join(__dirname, '../app/main.js'), 'utf8');
   const capStart = main.indexOf('async function captureSiteImage()');
   const capEnd = main.indexOf("ipcMain.handle('site-image'", capStart);
   const cap = main.slice(capStart, capEnd);
@@ -243,7 +243,7 @@ test('Zhixue image snapshot carries baseline metadata through capture without ch
 });
 
 test('main refuses stale blocked receipts while preserving the one allowed prepared migration', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/main.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '../app/main.js'), 'utf8');
   const start = source.indexOf("ipcMain.handle('session-collect-count'");
   const end = source.indexOf("ipcMain.handle('site-submit-score'", start);
   const h = source.slice(start, end);
@@ -254,7 +254,7 @@ test('main refuses stale blocked receipts while preserving the one allowed prepa
 });
 
 test('collect-count rebinding requires a confirmed +1 receipt and never reopens writeback-settled rows', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/main.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '../app/main.js'), 'utf8');
   const start = source.indexOf('function confirmedCollectCountBinding(');
   const end = source.indexOf("ipcMain.handle('session-collect-receipt'", start);
   const h = source.slice(start, end);
@@ -269,7 +269,7 @@ test('collect-count rebinding requires a confirmed +1 receipt and never reopens 
   assert.match(h, /rec\.siteIdentity = \{ id: identity\.id, userCode: identity\.userCode, boundAt: new Date\(\)\.toISOString\(\), source \}/);
   assert.match(h, /requeueWeeklyPendingAfterBinding\(s, rec\)/);
   // 修复后单条补绑失败不再丢弃整批：重盘名单后只补尚未绑定的行，已成功项保留。
-  const app = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/src/app.js'), 'utf8');
+  const app = fs.readFileSync(path.join(__dirname, '../app/src/app.js'), 'utf8');
   const bindStart = app.indexOf('async function bindCollectedIdentitiesOnce()');
   const bindEnd = app.indexOf('\nasync function offlineCollectOnlyStep(', bindStart);
   const bind = app.slice(bindStart, bindEnd);

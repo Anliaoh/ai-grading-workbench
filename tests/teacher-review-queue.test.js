@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const queue = require('../02-旧软件-稳定版/src/grading/teacher-review-queue.js');
+const queue = require('../app/src/grading/teacher-review-queue.js');
 
 test('难卷回评只列真正未定分的两份，不把已结账后残留的 recheckState 当待办', () => {
   const records = [

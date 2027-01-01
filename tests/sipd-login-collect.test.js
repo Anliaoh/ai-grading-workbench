@@ -3,10 +3,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const sipd = require('../02-旧软件-稳定版/src/site-adapters/sipd.js');
+const sipd = require('../app/src/site-adapters/sipd.js');
 
 test('Shangjin login submits once and waits for a stable logged-in page', () => {
-  const app = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/src/app.js'), 'utf8');
+  const app = fs.readFileSync(path.join(__dirname, '../app/src/app.js'), 'utf8');
   const start = app.indexOf('// 上进等可自动化站点：提交登录只发一次');
   const end = app.indexOf('    watchSiteLogin();', start);
   assert.ok(start > 0 && end > start);

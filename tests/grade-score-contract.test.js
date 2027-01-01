@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const contract = require('../02-旧软件-稳定版/src/grade-score-contract.js');
+const contract = require('../app/src/grade-score-contract.js');
 
 const rawPoints = [
   { id: '（1）①ATP、NADPH', max: 2, got: 2 },

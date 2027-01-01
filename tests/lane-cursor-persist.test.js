@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 test('评分路游标跨重启持久化，并保留迁移水位防止旧冲突重新点亮', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', '02-旧软件-稳定版', 'main.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'app', 'main.js'), 'utf8');
   assert.match(source, /LANE_APPLIED_CURSOR_FILE = path\.join\(OFFLINE_ROOT, 'lane-apply-cursors\.json'\)/);
   assert.match(source, /saved\.version === 1/);
   assert.match(source, /saved\.rows[\s\S]{0,220}_laneAppliedRows\.set/);

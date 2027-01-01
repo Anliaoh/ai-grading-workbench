@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const ROOT = path.resolve(__dirname, '..', '02-旧软件-稳定版');
+const ROOT = path.resolve(__dirname, '..', 'app');
 const main = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
 const app = fs.readFileSync(path.join(ROOT, 'src', 'app.js'), 'utf8');
 const html = fs.readFileSync(path.join(ROOT, 'src', 'index.html'), 'utf8');

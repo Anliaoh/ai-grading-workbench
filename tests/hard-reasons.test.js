@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const H = require('../02-旧软件-稳定版/src/grading/hard-reasons.js');
+const H = require('../app/src/grading/hard-reasons.js');
 
 test('难卷结果必须同时给出不同的判分理由与具体难卷理由', () => {
   assert.equal(H.parse({ why: '得分点1作答正确，得2分', doubt: '第(3)问涂改重叠，无法确认最终比例' }).ok, true);
@@ -27,7 +27,7 @@ test('难卷双理由分字段保存与读取，旧记录仍可兼容', () => {
 });
 
 test('周测核对页与待核对表同时渲染判分理由、难卷理由，不把其中一项当全部', () => {
-  const app = fs.readFileSync(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'app.js'), 'utf8');
+  const app = fs.readFileSync(path.join(__dirname, '..', 'app', 'src', 'app.js'), 'utf8');
   const start = app.indexOf('function hardReasonTexts(rec) {');
   const end = app.indexOf('function renderHardOpinionBox(rec, hard) {');
   assert.ok(start > 0 && end > start);
@@ -49,7 +49,7 @@ test('周测核对页与待核对表同时渲染判分理由、难卷理由，�
 });
 
 test('难卷评分提示要求双理由且在不可判分支保存两份理由', () => {
-  const main = fs.readFileSync(path.join(__dirname, '..', '02-旧软件-稳定版', 'main.js'), 'utf8');
+  const main = fs.readFileSync(path.join(__dirname, '..', 'app', 'main.js'), 'utf8');
   assert.match(main, /必须同时写 why（判分理由/);
   assert.match(main, /r\.offlineJudgeWhy = hardReasons\.judgeWhy;\s+r\.offlineHardWhy = hardReasons\.hardWhy;/);
   assert.match(main, /"kind":"hard-result","decidable":false,"score":null,"why":"判分理由：逐点说明能确认的作答和暂判依据","doubt":"难卷理由：/);

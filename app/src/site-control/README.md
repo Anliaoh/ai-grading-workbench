@@ -15,6 +15,6 @@
 - 渲染进程有 `contextIsolation:true`，不能 `require` Node 模块；新增浏览器侧辅助脚本请放在 `src/` 下并在 `index.html` 里用普通 `<script>` 按顺序加载。
 - `package.json` 的 build.include 已包含 `src/**/*`，新子目录会自动打进包。
 
-## 与 03-模块拆分 的关系
+## 与 tools 的关系
 
-`03-模块拆分/_shared/` 是独立 CLI 脚本（Node/CDP）的同类公共层；两套运行环境不同（独立 BrowserWindow `site-eval` vs CDP），保持各自实现，但站点选择器变化要一起改。
+`tools/_shared/` 是独立 CLI 脚本（Node/CDP）的同类公共层；两套运行环境不同（独立 BrowserWindow `site-eval` vs CDP），保持各自实现，但站点选择器变化要一起改。

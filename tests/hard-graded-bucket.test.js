@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 test('难卷不重复扣减回写与尾卷待办', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', '02-旧软件-稳定版', 'main.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'app', 'main.js'), 'utf8');
   assert.match(source, /canonicalHardGraded[\s\S]{0,220}offlineState === 'graded' && r\.hard && r\.score == null/);
   assert.match(source, /canonicalAwaitingRescore = offlineAny \? Math\.max\(0, offline\.graded - canonicalHardGraded\)/);
   assert.match(source, /canonicalAwaitingTeacher = s\.archived \? 0 : \(offlineAny \? Math\.max\(pendingJudgement, hardTodo\)/);

@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const repair = require('../02-旧软件-稳定版/src/recheck-point-repair.js');
+const repair = require('../app/src/recheck-point-repair.js');
 
 const rules = { maxScore: 5, scoreStep: 0.5 };
 const base = () => ({ score: 5, points: [
@@ -162,9 +162,9 @@ test('自动补齐只放行原始总分错配的未出分 AI 卷，不碰教师�
 test('补正后的逐点原始分必须同步供后续契约检查，防止再次被判错配', () => {
   const fs = require('node:fs');
   const path = require('node:path');
-  const src = fs.readFileSync(path.join(__dirname, '..', '02-旧软件-稳定版', 'main.js'), 'utf8');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'app', 'main.js'), 'utf8');
   assert.match(src, /rec\.offlineRawPoints = repaired\.points\.map/);
-  const contract = require('../02-旧软件-稳定版/src/grade-score-contract.js');
+  const contract = require('../app/src/grade-score-contract.js');
   const repaired = repair.repairMismatchedTotal(
     { score: 8, points: [2, 2, 2, 1, 2, 0].map((got, i) => ({ id: 'p' + (i + 1), max: 2, got })) },
     { score: 8, point: { id: 'p5', max: 2, got: 1 } },

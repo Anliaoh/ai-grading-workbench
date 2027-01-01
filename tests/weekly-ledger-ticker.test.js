@@ -5,7 +5,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const Ticker = require(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'grading', 'weekly-ledger-ticker.js'));
+const Ticker = require(path.join(__dirname, '..', 'app', 'src', 'grading', 'weekly-ledger-ticker.js'));
 
 function fakeClock() {
   let seq = 1;

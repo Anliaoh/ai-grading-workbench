@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const Lease = require(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'tail-lease.js'));
+const Lease = require(path.join(__dirname, '..', 'app', 'src', 'tail-lease.js'));
 
 test.beforeEach(() => { Lease.reset(); Lease.miss = 0; });
 

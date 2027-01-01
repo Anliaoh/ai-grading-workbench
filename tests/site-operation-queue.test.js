@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createQueue } = require('../02-旧软件-稳定版/src/site-operation-queue.js');
+const { createQueue } = require('../app/src/site-operation-queue.js');
 
 test('自动回写和尾卷直判进入同一队列：前者未结束时后者不能操作网站', async () => {
   const queue = createQueue();

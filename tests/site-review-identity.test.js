@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const api = require('../02-旧软件-稳定版/src/site-review-identity.js');
+const api = require('../app/src/site-review-identity.js');
 
 const row = (id, userCode, score) => ({ id: 'row-' + id, userCode: 'u' + userCode, totalScore: score });
 

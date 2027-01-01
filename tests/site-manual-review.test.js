@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const manual = require('../02-旧软件-稳定版/src/site-manual-review.js');
+const manual = require('../app/src/site-manual-review.js');
 
 const idA = { id: 'record-aaaa', userCode: '27001234' };
 const idB = { id: 'record-bbbb', userCode: '27005678' };

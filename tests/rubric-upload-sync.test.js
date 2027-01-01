@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const ROOT = path.resolve(__dirname, '..', '02-旧软件-稳定版');
+const ROOT = path.resolve(__dirname, '..', 'app');
 const app = fs.readFileSync(path.join(ROOT, 'src', 'app.js'), 'utf8');
 
 test('重新上传 rubric 文件会替换 rubricText 并把新文本写回配置', () => {

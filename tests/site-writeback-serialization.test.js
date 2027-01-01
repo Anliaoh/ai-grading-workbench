@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const main = fs.readFileSync(path.join(__dirname, '..', '02-旧软件-稳定版', 'main.js'), 'utf8');
+const main = fs.readFileSync(path.join(__dirname, '..', 'app', 'main.js'), 'utf8');
 
 function handler(name) {
   const token = "ipcMain.handle('" + name + "'";

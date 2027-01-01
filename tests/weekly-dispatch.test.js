@@ -4,7 +4,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const ROOT = path.join(__dirname, '..', '02-旧软件-稳定版');
+const ROOT = path.join(__dirname, '..', 'app');
 const WeeklyDispatch = require(path.join(ROOT, 'src', 'grading', 'weekly-dispatch.js'));
 
 function lanesOfThree() {

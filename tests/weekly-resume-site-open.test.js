@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const app = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/src/app.js'), 'utf8');
+const app = fs.readFileSync(path.join(__dirname, '../app/src/app.js'), 'utf8');
 
 test('weekly resume reopens the controlled site before switching the task question', () => {
   const runChild = app.indexOf('runChild: async (created, q) => {');

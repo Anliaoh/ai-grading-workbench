@@ -64,7 +64,7 @@ function prepareLanes({ kind, taskKey, taskNo, items, rubric, baseDir, laneCount
 }
 
 function buildAnnotateInstruction(batchFile, resultFile, taskNo) {
-  const MODULE = '<REPO>/publish/03-模块拆分/01-子代理判分';
+  const MODULE = '<REPO>/tools/01-子代理判分';
   return `你是红框标注子代理（${taskNo}）。**常驻路**：跟评分结果边判边画框，不打分、不提交网站、不阻断评分主线。
 
 ## 读任务
@@ -88,7 +88,7 @@ node "${MODULE}/read-batch.mjs" "${batchFile}"
 }
 
 function buildClassifyInstruction(batchFile, resultFile, taskNo) {
-  const MODULE = '<REPO>/publish/03-模块拆分/01-子代理判分';
+  const MODULE = '<REPO>/tools/01-子代理判分';
   return `你是同类卷分类子代理（${taskNo}）。**常驻路**：看原卷+评分结果，把同一根因的卷归成类、给出口径卡，不打分、不提交网站、不阻断主线。
 
 ## 读任务

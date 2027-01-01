@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const root = path.join(__dirname, '..', '02-旧软件-稳定版');
+const root = path.join(__dirname, '..', 'app');
 const main = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
 
 function harness() {

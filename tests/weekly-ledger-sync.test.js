@@ -5,8 +5,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createWeeklyLedger, syncGradedResults } = require(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'grading', 'weekly-ledger.js'));
-const OfflinePaths = require(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'grading', 'offline-paths.js'));
+const { createWeeklyLedger, syncGradedResults } = require(path.join(__dirname, '..', 'app', 'src', 'grading', 'weekly-ledger.js'));
+const OfflinePaths = require(path.join(__dirname, '..', 'app', 'src', 'grading', 'offline-paths.js'));
 
 const RAW = { enabled: true, questions: [
   { no: '17', title: '17题', totalPapers: 4, keepTail: 1, fullScore: 20, rubric: '17标准' },

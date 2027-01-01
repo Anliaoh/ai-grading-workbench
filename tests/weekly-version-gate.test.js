@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
-const ROOT = path.join(__dirname, '..', '02-旧软件-稳定版');
+const ROOT = path.join(__dirname, '..', 'app');
 const WeeklyMode = require(path.join(ROOT, 'src', 'grading', 'weekly-mode.js'));
 const { createWeeklyLedger, syncGradedResults } = require(path.join(ROOT, 'src', 'grading', 'weekly-ledger.js'));
 

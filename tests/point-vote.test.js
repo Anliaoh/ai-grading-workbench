@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const V = require('../02-旧软件-稳定版/src/grading/point-vote.js');
+const V = require('../app/src/grading/point-vote.js');
 
 const rules = { maxScore: 6, scoreStep: 0.5 };
 const pts = (...got) => got.map((n, i) => ({ id: 'p' + (i + 1), max: 2, got: n, why: '第' + (i + 1) + '点有正向依据' }));

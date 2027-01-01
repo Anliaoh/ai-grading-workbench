@@ -1,8 +1,8 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const S = require('../02-旧软件-稳定版/src/grading/state.js');
-const M = require('../02-旧软件-稳定版/src/grading/machine.js');
+const S = require('../app/src/grading/state.js');
+const M = require('../app/src/grading/machine.js');
 
 const T0 = '2026-12-23T10:00:00.000Z';
 const T1 = '2026-12-23T10:00:05.000Z';

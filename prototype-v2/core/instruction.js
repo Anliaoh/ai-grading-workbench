@@ -3,7 +3,7 @@
  * 指令按模块1（01-子代理判分）的流程写：子代理只做「读batch → 看原卷判分 → 写result」，不碰网站。
  */
 
-const MODULE_DIR = '<REPO>/publish/03-模块拆分/01-子代理判分';
+const MODULE_DIR = '<REPO>/tools/01-子代理判分';
 
 function buildInstruction({ kind, batchFile, resultFile, taskNo, count, rubric, lane, lanes }) {
   const round = kind === 'second' ? '二评' : '一评';

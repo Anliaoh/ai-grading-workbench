@@ -7,7 +7,7 @@ const vm = require('node:vm');
 
 // 提交回执的回归保护：本机内联截图绝不能充当“网站卷身份”，否则占位 0 分刚点下
 // 就会被误判为网站已收分/已换卷，抢在新增阅卷记录出现前把本地记录标成已提交。
-const source = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/src/app.js'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '../app/src/app.js'), 'utf8');
 const extract = name => {
   const start = source.indexOf('function ' + name + '(');
   assert.ok(start >= 0, 'missing ' + name);

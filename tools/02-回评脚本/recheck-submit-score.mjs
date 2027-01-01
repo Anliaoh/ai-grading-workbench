@@ -50,7 +50,7 @@ if (fs.existsSync(LOG)) {
 tasks = tasks.filter(t => !done.has(String(t.s))).slice(0, LIMIT);
 console.log(`本轮处理 ${tasks.length} 份（--check=${CHECK_ONLY}）`);
 
-// ---- CDP 连接（统一走 03-模块拆分/_shared/cdp.mjs）----
+// ---- CDP 连接（统一走 tools/_shared/cdp.mjs）----
 const cdp = await connectSite({ port: PORT }).catch((e) => { console.error(e.message); process.exit(1); });
 const log = o => { fs.appendFileSync(LOG, JSON.stringify(o) + '\n'); console.log(JSON.stringify(o)); };
 

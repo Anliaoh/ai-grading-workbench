@@ -1,9 +1,9 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const State = require('../02-旧软件-稳定版/src/grading/state.js');
+const State = require('../app/src/grading/state.js');
 global.GradingState = State;
-const SiteStage = require('../02-旧软件-稳定版/src/site-stage.js');
+const SiteStage = require('../app/src/site-stage.js');
 
 const CASES = {
   unavailable: null,

@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { reconcile } = require('../02-旧软件-稳定版/src/grading/progress-reconcile.js');
+const { reconcile } = require('../app/src/grading/progress-reconcile.js');
 
 const base = { enabled: true, archived: false, total: 32, localFinalDone: 20, localAccounted: 20, siteDone: 24, keepTail: 12, tailPending: 12, externalRead: 0 };
 
