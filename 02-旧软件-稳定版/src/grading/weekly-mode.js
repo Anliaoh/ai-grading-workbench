@@ -49,11 +49,15 @@
       seen.add(key);
       const total = Math.max(0, Math.floor(Number(q.totalPapers) || 0));
       const keepTail = sharedTail == null ? Math.max(0, Math.floor(Number(q.keepTail) || 0)) : sharedTail;
+      // 已人工确认并从本地移除的重影/重复收集记录。它们不在网站唯一学生名单里，
+      // 不能继续拉低已收进度或让父任务永远停在“待收集 1”；仅减本题有效目标，不改原始任务量。
+      const dedupeDrops = Math.max(0, Math.floor(Number(q.dedupeDrops) || 0));
       questions.push({
         key, no,
         title: cleanText(q.title) || `第${no}题`,
         totalPapers: total,
         keepTail,
+        ...(dedupeDrops > 0 ? { dedupeDrops } : {}),
         fullScore: q.fullScore == null || q.fullScore === '' ? null : Number(q.fullScore),
         rubric: cleanText(q.rubric),
         answer: cleanText(q.answer),
@@ -95,6 +99,14 @@
       rubric: materialSection(raw.rubric && raw.rubric.text, raw.rubric && raw.rubric.files)
     };
   }
+  // 周测每道题的满分可以不同（例如生物周测第18题11分、第20题13分），
+  // 子会话必须继承本题 fullScore，不能沿用父配置当前选中题的 maxScore。
+  function childQuestionMaxScore(parent, q) {
+    const own = q && q.fullScore != null && q.fullScore !== '' ? Number(q.fullScore) : NaN;
+    if (Number.isFinite(own) && own > 0) return own;
+    const fallback = parent && parent.maxScore != null && parent.maxScore !== '' ? Number(parent.maxScore) : NaN;
+    return Number.isFinite(fallback) && fallback > 0 ? fallback : null;
+  }
   function childConfigForQuestion(parentCfg, rawQuestion, parentId) {
     const parent = parentCfg && typeof parentCfg === 'object' ? parentCfg : {};
     const raw = rawQuestion && typeof rawQuestion === 'object' ? rawQuestion : {};
@@ -117,12 +129,14 @@
       && parent.weekly.keepTail !== '' && Number.isFinite(Number(parent.weekly.keepTail))
       ? Number(parent.weekly.keepTail) : null;
     const keepTail = Math.min(total, Math.max(0, parentTail == null ? (Number(q.keepTail) || 0) : parentTail));
+    const maxScore = childQuestionMaxScore(parent, q);
     return {
       ok: true,
       config: {
         ...parent,
         selectedTaskNo: q.no,
-        assignment: [{ no: q.no, title: q.title, fullScore: q.fullScore == null ? 0 : q.fullScore }],
+        maxScore: maxScore == null ? parent.maxScore : maxScore,
+        assignment: [{ no: q.no, title: q.title, fullScore: maxScore == null ? (q.fullScore == null ? 0 : q.fullScore) : maxScore }],
         assignmentConfirmed: true,
         totalPapers: total,
         totalPinned: total > 0,
@@ -136,6 +150,30 @@
         weeklyParent: childWeeklyParent(q, parentId)
       }
     };
+  }
+  // 已存在的旧周测子会话可能继承了父任务当前选中题的满分（历史缺陷：全部写成12）。
+  // 按父任务当前题目配置纠正子会话自己的 maxScore 与 assignment 满分；只改分值，不动答卷/账本。
+  function applyChildQuestionScale(parentCfg, child) {
+    if (!child || typeof child !== 'object') return { ok: false, code: 'child-missing' };
+    const link = weeklyParentOf(child);
+    if (!link) return { ok: false, code: 'not-weekly-child' };
+    const norm = normalizeWeeklyConfig(parentCfg && parentCfg.weekly);
+    if (!norm.ok || !norm.enabled) return { ok: false, code: 'parent-weekly-invalid' };
+    const wantKey = questionKey(link.questionKey || link.questionNo || '');
+    const q = norm.questions.find(item => questionKey(item.key) === wantKey || questionKey(item.no) === wantKey);
+    if (!q) return { ok: false, code: 'question-not-found' };
+    const want = q.fullScore != null && q.fullScore !== '' ? Number(q.fullScore) : NaN;
+    if (!(Number.isFinite(want) && want > 0)) return { ok: false, code: 'question-full-score-missing' };
+    const cfg = child.config;
+    if (!cfg || typeof cfg !== 'object') return { ok: false, code: 'child-config-missing' };
+    const oldAssign = Array.isArray(cfg.assignment) ? cfg.assignment : [];
+    const oldFirst = oldAssign[0] && typeof oldAssign[0] === 'object' ? oldAssign[0] : {};
+    const nextAssign = [{ ...oldFirst, no: q.no, title: oldFirst.title || q.title || `第${q.no}题`, fullScore: want }];
+    const changed = Number(cfg.maxScore) !== want || JSON.stringify(oldAssign) !== JSON.stringify(nextAssign);
+    if (changed) {
+      child.config = { ...cfg, maxScore: want, assignment: nextAssign, assignmentConfirmed: true };
+    }
+    return { ok: true, changed, maxScore: want, previousMaxScore: Number(cfg.maxScore) || null, no: q.no };
   }
 
   // 子会话出生时把本题的材料/标准版本快照写进归属链接；没登记版本的题不写这两个键，
@@ -201,9 +239,10 @@
     }
     const total = Math.max(0, Number(question.totalPapers) || 0);
     const keepTail = Math.min(total, Math.max(0, Number(question.keepTail) || 0));
+    const dedupeDrops = Math.min(Math.max(0, total - keepTail), Math.max(0, Math.floor(Number(question.dedupeDrops) || 0)));
     // 留尾是“尚未提交的最后 keepTail 份”；实际已提交数不能越过 total-keepTail。
-    const target = Math.max(0, total - keepTail);
-    return { collected: collected.size, read, total, keepTail, target, ready: collected.size >= target && target > 0 };
+    const target = Math.max(0, total - keepTail - dedupeDrops);
+    return { collected: collected.size, read, total, keepTail, ...(dedupeDrops > 0 ? { dedupeDrops } : {}), target, ready: collected.size >= target && target > 0 };
   }
 
   // 一条结果只能由其题目的标准解释。题号缺失/不符、卷号不属于该题都会拒绝，
@@ -237,8 +276,13 @@
     let enteredScoreSum = 0;
     let enteredScoreCount = 0;
     let undecided = 0;
+    // 周测父页的均分按“一名学生五道题的总分”统计，不能把五道题的得分混在一起
+    // 当一个均分（那只是单题均分）。跨题只认网站绑定的学生身份；缺题、身份缺失
+    // 或同题出现多条矛盾绑定的学生不参与总分均分，绝不靠卷号/顺序猜人。
+    const questionRecords = new Map();
     const lanes = plan.lanes.map(({ lane, question, ...state }) => {
       const own = list.filter(r => r && questionKey(r.paperKey || '') === questionKey(question.key));
+      questionRecords.set(questionKey(question.key), own);
       const siteConfirmed = r => !!(r.offlineProof && (r.offlineProof.kind === 'writeback' || r.offlineProof.kind === 'tail-direct'));
       const written = own.filter(r => r.offlineState === 'rescored' && siteConfirmed(r)).length;
       const scored = own.filter(r => (r.offlineState === 'graded' || r.offlineState === 'rescored') && Number.isFinite(Number(r.offlineScore))).length;
@@ -277,6 +321,72 @@
     overall.writtenAvgScore = writtenScoreCount > 0 ? Math.round(writtenScoreSum / writtenScoreCount * 10) / 10 : null;
     overall.entered = enteredScoreCount;
     overall.enteredAvgScore = enteredScoreCount > 0 ? Math.round(enteredScoreSum / enteredScoreCount * 10) / 10 : null;
+    const studentKeyOf = r => {
+      const ident = r && r.siteIdentity && typeof r.siteIdentity === 'object' ? r.siteIdentity : {};
+      return cleanText(ident.userCode || ident.id || '');
+    };
+    const studentIds = new Set();
+    for (const own of questionRecords.values()) {
+      for (const r of own) {
+        const key = studentKeyOf(r);
+        if (key) studentIds.add(key);
+      }
+    }
+    let totalSum = 0;
+    let totalCount = 0;
+    let writtenTotalSum = 0;
+    let writtenTotalCount = 0;
+    let enteredTotalSum = 0;
+    let enteredTotalCount = 0;
+    for (const student of studentIds) {
+      let scoredTotal = 0;
+      let scoredComplete = true;
+      let writtenTotal = 0;
+      let writtenComplete = true;
+      let enteredTotal = 0;
+      let enteredComplete = true;
+      for (const [key, own] of questionRecords) {
+        // questionRecords 按配置逐题登记；每名学生在每题最多只能有一条绑定记录。
+        const rows = own.filter(r => studentKeyOf(r) === student);
+        if (rows.length !== 1) {
+          scoredComplete = false;
+          writtenComplete = false;
+          enteredComplete = false;
+          break;
+        }
+        const r = rows[0];
+        const score = Number(r.offlineScore);
+        const numeric = Number.isFinite(score);
+        const scoredRow = numeric && (r.offlineState === 'graded' || r.offlineState === 'rescored');
+        if (!scoredRow) scoredComplete = false;
+        else scoredTotal += score;
+        const enteredRow = numeric && r.offlineState === 'rescored';
+        if (!enteredRow) enteredComplete = false;
+        else enteredTotal += score;
+        const writtenRow = enteredRow && !!(r.offlineProof && (r.offlineProof.kind === 'writeback' || r.offlineProof.kind === 'tail-direct'));
+        if (!writtenRow) writtenComplete = false;
+        else writtenTotal += score;
+      }
+      if (scoredComplete) {
+        totalSum += scoredTotal;
+        totalCount += 1;
+      }
+      if (writtenComplete) {
+        writtenTotalSum += writtenTotal;
+        writtenTotalCount += 1;
+      }
+      if (enteredComplete) {
+        enteredTotalSum += enteredTotal;
+        enteredTotalCount += 1;
+      }
+    }
+    const roundedMean = (sum, count) => count > 0 ? Math.round(sum / count * 10) / 10 : null;
+    overall.totalAvgScore = roundedMean(totalSum, totalCount);
+    overall.writtenTotalAvgScore = roundedMean(writtenTotalSum, writtenTotalCount);
+    overall.enteredTotalAvgScore = roundedMean(enteredTotalSum, enteredTotalCount);
+    overall.totalAvgStudents = totalCount;
+    overall.writtenTotalAvgStudents = writtenTotalCount;
+    overall.enteredTotalAvgStudents = enteredTotalCount;
     return { ok: true, enabled: true, lanes, overall, allCollected: lanes.every(x => x.ready) };
   }
 
@@ -498,6 +608,15 @@
         own.results.set(record.no, { ...routed.payload });
         return { ok: true, questionKey: routed.questionKey, questionNo: routed.questionNo, payload: { ...routed.payload } };
       },
+      removePaper(key, no, opts) {
+        const own = box(key);
+        if (!own) return { ok: false, code: 'unknown-question' };
+        const id = String(no == null ? '' : no);
+        if (own.results.has(id) && !(opts && opts.dropResult === true)) return { ok: false, code: 'result-exists' };
+        const removedResult = own.results.delete(id);
+        const changed = own.papers.delete(id);
+        return { ok: true, questionKey: own.question.key, no: id, changed: changed || removedResult };
+      },
       pendingWriteback(key) {
         const own = box(key);
         if (!own) return { ok: false, code: 'unknown-question' };
@@ -582,5 +701,5 @@
     return normalized;
   }
 
-  return { normalizeWeeklyConfig, buildWeeklyFromWorkspace, questionKey, paperQuestionKey, weeklyParentOf, isPendingTailRecord, weeklyVersionConflict, admitPaper, childConfigForQuestion, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, aggregateWeeklyProgress, existingWeeklyChildren, collectQuestionsInOrder, createWeeklyRouter };
+  return { normalizeWeeklyConfig, buildWeeklyFromWorkspace, questionKey, paperQuestionKey, weeklyParentOf, isPendingTailRecord, weeklyVersionConflict, admitPaper, childConfigForQuestion, applyChildQuestionScale, collectionState, routeResult, toWriteback, buildWeeklyPlan, summarizeWeekly, aggregateWeeklyProgress, existingWeeklyChildren, collectQuestionsInOrder, createWeeklyRouter };
 });

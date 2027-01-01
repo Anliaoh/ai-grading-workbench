@@ -223,8 +223,8 @@ test('syncGradedResults 改版门槛：版本不一致子会话里的已判成�
 
 test('collectWeeklyChildSessionsForWriteback 按父任务当前版本过滤：写回、回读对账、评分池轮询都不接管旧子会话', () => {
   const main = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
-  const begin = main.indexOf('function collectWeeklyChildSessionsForWriteback(parentId, rawWeekly) {');
-  const endMark = '// 周测账本的写回、回读对账、维护周期共用一把进程内单飞锁';
+  const begin = main.indexOf('function loadWeeklySessionsCached() {');
+  const endMark = '// 智学网受控窗口的写回、回读对账、维护周期共用站点单飞锁';
   const end = main.indexOf(endMark, begin);
   assert.ok(begin > 0 && end > begin, 'main.js 里应能找到 collectWeeklyChildSessionsForWriteback 及其后标记');
   const block = main.slice(begin, end);
@@ -232,9 +232,12 @@ test('collectWeeklyChildSessionsForWriteback 按父任务当前版本过滤：�
   for (const s of sessions()) byName[s.id + '.json'] = s;
   const ctx = {
     WeeklyMode,
+    ipcMain: { handle: () => {} },
+    _weeklyPlanSessionCache: new Map(),
     SESSIONS_DIR: 'S',
-    fs: { existsSync: () => true, readdirSync: () => Object.keys(byName) },
+    fs: { existsSync: () => true, readdirSync: () => Object.keys(byName), statSync: () => ({ mtimeMs: 1, size: 1 }) },
     readJson: file => byName[String(file).split('/').pop()] || null,
+    backfillWeeklyIdentity: () => {},
     path: { join: (...parts) => parts.join('/') }
   };
   vm.runInNewContext(block, ctx);
@@ -248,13 +251,14 @@ test('collectWeeklyChildSessionsForWriteback 按父任务当前版本过滤：�
 test('接线静态检查：三处调用都传父任务当前 weekly；plan 透出 staleChildren；前端 openChild 返回版本链接', () => {
   const main = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
   const calls = main.match(/collectWeeklyChildSessionsForWriteback\(s\.id, s\.config\.weekly\)/g) || [];
-  assert.equal(calls.length, 3, '写回/回读对账/评分池轮询三处都要传父任务当前 weekly 配置');
+  assert.equal(calls.length, 4, '写回取清单/逐份重读清单/回读对账/评分池轮询都要传父任务当前 weekly 配置');
   assert.ok(!/collectWeeklyChildSessionsForWriteback\(s\.id\)/.test(main), '不应残留不传版本配置的旧调用');
   assert.ok(main.includes('...(Array.isArray(x.staleChildren) && x.staleChildren.length ? { staleChildren: x.staleChildren } : {}),'));
   const app = fs.readFileSync(path.join(ROOT, 'src', 'app.js'), 'utf8');
   const openAt = app.indexOf('openChild: async (childId, q) => {');
   assert.ok(openAt > 0);
-  const openBlock = app.slice(openAt, openAt + 1200);
-  assert.ok(openBlock.includes('const openedLink = WeeklyMode.weeklyParentOf(ro.session);'));
-  assert.ok(openBlock.includes('return { ok: true, childId, link: openedLink || undefined };'));
+  const openBlock = app.slice(openAt, openAt + 1400);
+  assert.ok(openBlock.includes('const rr = await window.api.sessionSummary();'));
+  assert.ok(openBlock.includes('link = WeeklyMode.weeklyParentOf(rr.session) || null;'));
+  assert.ok(openBlock.includes('return { ok: true, childId, link: link || undefined };'));
 });

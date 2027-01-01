@@ -172,20 +172,28 @@ test('打开已有子会话失败时停下并明说，不偷偷新建', async ()
   assert.equal(createdCount, 0);
 });
 
-test('app.js 启动周测时把已登记子会话交给执行器并提供 openChild；回到父会话同步父配置', () => {
+test('app.js 启动周测时建父后交给后台 worker；worker 把已登记子会话交给执行器并在作用域内取子会话', () => {
   const app = fs.readFileSync(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'app.js'), 'utf8');
   const st = app.indexOf('async function workspaceStartWeekly(weekly) {');
   const block = app.slice(st, app.indexOf('\nfunction setupAnnotationDrawing() {', st));
   const mark = block.indexOf('const parent = await window.api.sessionNew({ config: cfg, rubric: cfg.rubric || \'\' });');
-  assert.ok(mark > 0);
-  const plan = block.indexOf('const gp = await window.api.weeklyPlan({ weekly: cfg.weekly });');
-  const collect = block.indexOf('const out = await WeeklyMode.collectQuestionsInOrder({');
-  assert.ok(plan > mark && plan < collect, '创建父会话之后、执行收集之前要读已登记子会话');
-  assert.ok(block.includes('existingByKey[lane.key] = Array.isArray(lane.children) ? lane.children.slice() : [];'));
-  assert.ok(block.includes('existingChildren: existingByKey,'));
-  assert.ok(block.includes('openChild: async (childId, q) => {'));
-  const openBlock = block.slice(block.indexOf('openChild: async (childId, q) => {'));
-  assert.ok(openBlock.indexOf('const ro = await window.api.sessionOpen(childId);') > 0);
-  assert.ok(openBlock.includes('cfg = (ro.session && ro.session.config) || cfg;'));
-  assert.ok(block.includes('cfg = (ro.session && ro.session.config) || ro.config || cfg;'));
+  const bg = block.indexOf('await window.api.weeklyBgStart({ parentId })');
+  assert.ok(mark > 0 && bg > mark, '创建父会话之后要启动后台采集，主页面不再自己跑收集循环');
+  assert.ok(!block.includes('collectQuestionsInOrder('), '主页面只停在父任务，不直接在本页跑五题循环');
+  const wt = app.indexOf('async function weeklyWorkerMain()');
+  assert.ok(wt > 0);
+  const worker = app.slice(wt, app.indexOf('// 这些状态被 updateStartButton', wt));
+  const plan = worker.indexOf('const gp = await window.api.weeklyPlan({ parentId });');
+  const collect = worker.indexOf('const out = await WeeklyMode.collectQuestionsInOrder({');
+  assert.ok(plan > 0 && collect > plan, '后台 worker 在执行收集之前要按父任务读已登记子会话');
+  assert.ok(worker.includes('existingByKey[lane.key] = Array.isArray(lane.children) ? lane.children.slice() : [];'));
+  assert.ok(worker.includes('existingChildren: existingByKey,'));
+  assert.ok(worker.includes('openChild: async (childId, q) => {'));
+  const openBlock = worker.slice(worker.indexOf('openChild: async (childId, q) => {'));
+  assert.ok(openBlock.includes('const b = await bind(childId,'));
+  assert.ok(openBlock.includes('const rr = await window.api.sessionSummary();'));
+  assert.ok(!openBlock.includes('window.api.sessionOpen('), 'worker 不能用 sessionOpen 改写全局当前会话文件');
+  assert.ok(openBlock.includes('link = WeeklyMode.weeklyParentOf(rr.session) || null;'));
+  assert.ok(worker.includes('const po = await window.api.sessionSummary();'));
+  assert.ok(worker.includes('const parentCfg = JSON.parse(JSON.stringify(po.session.config || {}));'));
 });

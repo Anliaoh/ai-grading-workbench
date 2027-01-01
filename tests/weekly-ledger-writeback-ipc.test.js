@@ -81,6 +81,11 @@ function harness() {
 
   const ctx = {
     ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
+    _weeklyPlanSessionCache: new Map(),
+    weeklyLedgerForParent: (parent, rawWeekly, file) => WeeklyLedger.createWeeklyLedger({
+      raw: rawWeekly || (parent && parent.config && parent.config.weekly) || {},
+      file, parentId: String((parent && parent.id) || ''), owner: 'test-owner'
+    }),
     fs, path, console, WeeklyMode, WeeklyLedger, WeeklyReviewQueue, WeeklySiteBridge: Bridge, WeeklySiteCycle, WeeklyResultSync,
     sessionForDisk: (s) => JSON.parse(JSON.stringify(s)),
     backupSessionBeforeSave: () => {},
@@ -380,6 +385,8 @@ test('静态接线：main 注册 weekly-ledger-reconcile，preload 暴露 weekly
   assert.ok(block.length > 0);
   assert.ok(!block.includes('zhixueReviewRescore') && !block.includes('submitScoreToSite'), '对账 handler 不得调用提交通道');
   assert.ok(block.includes('readZhixueReviewInventory'), '对账 handler 应只读阅卷记录表');
+  assert.ok(block.includes("String(rec.offlineState || '') === 'graded' && !rec.writebackManualReview"), '只有普通 AI 已判且无人工标记的卷才允许旧分重排');
+  assert.ok(block.includes('requeueOnMismatch: aiOnly'), '重排标记必须由主进程按记录状态显式给出');
   const plan = main.slice(main.indexOf("ipcMain.handle('weekly-plan'"), main.indexOf("ipcMain.handle('weekly-ledger'"));
   assert.ok(plan.includes('ready: true'));
 });

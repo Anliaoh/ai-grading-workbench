@@ -88,6 +88,49 @@ test('重复同步幂等：同卷同分只算 duplicate，不重复入账、不�
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('账号或题号改判难卷后再次保存：撤下旧 pending，不把旧 AI 分留在写回队列', () => {
+  const { dir, ledger } = seeded();
+  try {
+    const first = syncGradedResults(ledger, { raw: RAW, parentId: 'P1', sessions: baseSessions() });
+    assert.equal(first.withdrawn, 0);
+    assert.equal(ledger.pending('17').list.length, 2);
+
+    const changed = baseSessions();
+    changed[1].records[0] = { no: '17-01', paperKey: '17', offlineState: 'undecided', offlineScore: 9 };
+    const second = syncGradedResults(ledger, { raw: RAW, parentId: 'P1', sessions: changed });
+    assert.equal(second.ok, true);
+    assert.equal(second.withdrawn, 1);
+    assert.equal(second.ignored, 2);
+    assert.deepEqual(ledger.pending('17').list.map(x => x.no), ['17-02']);
+    assert.equal(ledger.snapshot().lanes[0].pending, 1);
+    assert.equal(ledger.status('17', '17-01').code, 'result-not-found');
+    assert.equal(syncGradedResults(ledger, { raw: RAW, parentId: 'P1', sessions: changed }).withdrawn, 0);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('withdrawPending 只撤回还没有开始写回的 pending，writing/unknown 会被拒绝', () => {
+  const { dir, ledger } = seeded();
+  try {
+    assert.equal(syncGradedResults(ledger, { raw: RAW, parentId: 'P1', sessions: baseSessions() }).applied, 3);
+    assert.equal(ledger.withdrawPending('17', '17-02', 'record-state:undecided').changed, true);
+    assert.equal(ledger.status('17', '17-02').code, 'result-not-found');
+    assert.equal(ledger.withdrawPending('17', '17-02', 'again').changed, false);
+    const begun = ledger.beginWriteback('17', '17-01');
+    assert.equal(begun.ok, true);
+    const denied = ledger.withdrawPending('17', '17-01', 'too-late');
+    assert.equal(denied.ok, false);
+    assert.equal(denied.code, 'not-pending');
+    assert.equal(ledger.status('17', '17-01').entry.status, 'writing');
+    const begun18 = ledger.beginWriteback('18', '18-01');
+    assert.equal(begun18.ok, true);
+    assert.equal(ledger.markUnknown('18', '18-01', begun18.token, 'timeout').ok, true);
+    const deniedUnknown = ledger.withdrawPending('18', '18-01', 'too-late');
+    assert.equal(deniedUnknown.ok, false);
+    assert.equal(deniedUnknown.code, 'not-pending');
+    assert.equal(ledger.status('18', '18-01').entry.status, 'unknown');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('老师改分：尚未发出的 pending 结果随老师当前分数更新、清零尝试次数并可重新写回', () => {
   const { dir, ledger } = seeded();
   try {
@@ -179,4 +222,27 @@ test('参数校验与周测账本路径约定：父任务 sessions/<id>/weekly/l
   const legacyPath = OfflinePaths.resolveOfflinePaths({ id: 'old', config: {} }, { userDir, sessionsDir });
   assert.equal(legacyPath.scope, 'legacy');
   assert.equal(legacyPath.weeklyLedgerFile, '');
+});
+
+test('人工确认移出重影记录后，只撤下对应 pending 及其登记，writing/written 绝不能被误删', () => {
+  const { dir, ledger } = seeded();
+  try {
+    syncGradedResults(ledger, { raw: RAW, parentId: 'P1', sessions: baseSessions() });
+    assert.equal(ledger.snapshot().lanes[0].registered, 2);
+    const dropped = ledger.dropPendingRecord('17', '17-02', 'record-deduped');
+    assert.equal(dropped.ok, true);
+    assert.equal(dropped.changed, true);
+    assert.equal(dropped.status, 'dropped');
+    assert.equal(ledger.status('17', '17-02').code, 'result-not-found');
+    assert.equal(ledger.snapshot().lanes[0].registered, 1);
+    assert.deepEqual(ledger.pending('17').list.map(x => x.no), ['17-01']);
+
+    const writing = ledger.beginWriteback('17', '17-01');
+    assert.equal(writing.ok, true);
+    const denied = ledger.dropPendingRecord('17', '17-01', 'too-late');
+    assert.equal(denied.ok, false);
+    assert.equal(denied.code, 'not-pending');
+    assert.equal(ledger.status('17', '17-01').entry.status, 'writing');
+    assert.equal(ledger.snapshot().lanes[0].registered, 1);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

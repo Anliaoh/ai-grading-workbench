@@ -107,7 +107,7 @@ test('a late timeout receipt cannot re-lock an already proven writeback', () => 
 });
 
 test('stable readback remains identity-bound while waiting for the submitted score', () => {
-  assert.match(adapter, /const holdMs = 2000;/);
+  assert.match(adapter, /const holdMs = 140;/);
   assert.match(adapter, /const identityHere = reviewPageHasIdentity\(wantIdentity\)/);
   assert.match(adapter, /if \(!loading && got != null && Math\.abs\(got - want\) < 0\.001\)[\s\S]{0,180}matchedAt/);
   assert.match(adapter, /if \(Date\.now\(\) - matchedAt >= holdMs\) \{[\s\S]{0,500}return \{ ok: true, row: liveRowNo/);

@@ -309,6 +309,53 @@
       return { ok: true, changed: true, questionKey: own.question.key, no: entry.no, status: 'pending', attempt: 0, previousAttempt: before };
     }
 
+    // 账本里残留的待写回结果只有在子会话记录仍是 AI 已判（graded / rescored）时才可发送。
+    // 记录后来改为待老师定分（undecided / hard-review）时，旧的 AI 分数不能再自动写回：
+    // 只允许撤下尚未发出的 pending 条目；writing/unknown/written 可能已有网站回执，绝不在这里动。
+    function withdrawPending(key, no, reason) {
+      const { own, entry } = entryOf(key, no);
+      if (!own) return { ok: false, code: 'unknown-question' };
+      if (!entry) return { ok: true, changed: false, questionKey: own.question.key, no: String(no == null ? '' : no), status: 'missing' };
+      if (entry.status !== 'pending') {
+        return { ok: false, code: 'not-pending', status: entry.status, error: '只有尚未发出的待写回结果可以撤回' };
+      }
+      const previousScore = entry.score;
+      own.results.delete(String(no == null ? '' : no));
+      save();
+      return {
+        ok: true, changed: true, questionKey: own.question.key, no: String(no == null ? '' : no),
+        status: 'withdrawn', previousScore, reason: String(reason || '').trim() || 'record-not-gradable'
+      };
+    }
+
+    // 老师已确认某条采集记录是重影并把它从本地卷单删除时，同时撤下账本里这条尚未发出的
+    // 待写回结果和"已登记"占位。绝不能动 writing/unknown/written——它们可能已有网站回执。
+    function dropPendingRecord(key, no, reason) {
+      const { own, entry } = entryOf(key, no);
+      if (!own) return { ok: false, code: 'unknown-question' };
+      const id = String(no == null ? '' : no);
+      if (!entry) {
+        const removed = own.papers.delete(id);
+        const unregistered = removed ? router.removePaper(key, id) : { ok: true, changed: false };
+        if (!unregistered.ok) return unregistered;
+        if (removed) save();
+        return { ok: true, changed: removed, questionKey: own.question.key, no: id, status: removed ? 'dropped' : 'missing' };
+      }
+      if (entry.status !== 'pending') {
+        return { ok: false, code: 'not-pending', status: entry.status, error: '只有尚未发出的待写回结果可以随重影记录移除' };
+      }
+      const previousScore = entry.score;
+      const unregistered = router.removePaper(key, id, { dropResult: true });
+      if (!unregistered.ok) return unregistered;
+      own.results.delete(id);
+      own.papers.delete(id);
+      save();
+      return {
+        ok: true, changed: true, questionKey: own.question.key, no: id, status: 'dropped',
+        previousScore, reason: String(reason || '').trim() || 'record-dropped'
+      };
+    }
+
     // 只对 unknown 的结果接受回读证据：现场确实有分→written；确认没有→才回到 pending 安全重排。
     function reconcile(key, no, evidence) {
       const { own, entry } = entryOf(key, no);
@@ -316,6 +363,23 @@
       if (!entry) return { ok: false, code: 'result-not-found' };
       if (entry.status !== 'unknown') return { ok: false, code: 'not-unknown', status: entry.status };
       const ev = evidence && typeof evidence === 'object' ? evidence : {};
+      // 仅普通 AI 已判、无需老师定分的卷允许在回读分数不一致时重新排队：
+      // 网站仍是旧分（如采集时的 0 分占位）时，不能卡在 unknown 等老师处理。
+      if (ev.requeue === true && ev.present === true) {
+        const expected = ev.expected != null ? Number(ev.expected) : Number(entry.score);
+        entry.status = 'pending';
+        delete entry.owner;
+        entry.updatedAt = stamp();
+        entry.reason = String(ev.reason || 'readback-score-mismatch');
+        entry.proof = {
+          kind: 'readback-score-mismatch', present: true,
+          ...(ev.score != null ? { score: Number(ev.score) } : {}),
+          ...(Number.isFinite(expected) ? { expected } : {}),
+          ...(ev.note ? { note: String(ev.note) } : {})
+        };
+        save();
+        return { ok: true, questionKey: own.question.key, no: entry.no, status: 'pending', code: 'readback-score-mismatch' };
+      }
       if (ev.present === true) {
         entry.status = 'written';
         delete entry.owner;
@@ -377,7 +441,7 @@
     return {
       ok: true, enabled: true, file,
       recovered: recovered.map(r => ({ ...r })),
-      register, applyResult, updatePendingScore, beginWriteback, confirmWriteback, markUnknown, cancelWriteback, requeuePending, reconcile,
+      register, applyResult, updatePendingScore, beginWriteback, confirmWriteback, markUnknown, cancelWriteback, requeuePending, withdrawPending, dropPendingRecord, reconcile,
       pending, nextPending, status, snapshot
     };
   }
@@ -399,7 +463,7 @@
     if (!owner) return { ok: false, code: 'parent-required', error: '同步周测结果需要父任务标识' };
     const byKey = new Map(cfg.questions.map(q => [WeeklyMode.questionKey(q.key), q]));
     const sessions = Array.isArray(o.sessions) ? o.sessions : [];
-    const out = { ok: true, registered: 0, applied: 0, updated: 0, duplicates: 0, writtenSkipped: 0, ignored: 0, staleSkipped: 0, conflicts: [], rejected: [], staleChildren: [] };
+    const out = { ok: true, registered: 0, applied: 0, updated: 0, duplicates: 0, writtenSkipped: 0, ignored: 0, withdrawn: 0, staleSkipped: 0, conflicts: [], rejected: [], staleChildren: [] };
     for (const s of sessions) {
       if (!s || s.archived === true) continue;
       const link = WeeklyMode.weeklyParentOf(s);
@@ -417,9 +481,18 @@
       const records = Array.isArray(s.records) ? s.records : [];
       for (const r of records) {
         if (!r || r.no == null || String(r.no) === '') continue;
+        const no = String(r.no);
         const state = String(r.offlineState || '');
-        if (state === 'rescored') { out.writtenSkipped++; continue; }
-        if (state !== 'graded') { out.ignored++; continue; }
+        // 记录已经变成待老师定分（或其它不可自动写回状态）时，不能把账本里旧的 pending
+        // 继续当成可写回结果；必须在同步阶段主动撤下，避免主按钮误计数、旧分再次提交网站。
+        if (state !== 'graded') {
+          if (ledger.withdrawPending) {
+            const withdrawn = ledger.withdrawPending(key, no, 'record-state:' + (state || 'unset'));
+            if (withdrawn && withdrawn.ok && withdrawn.changed) out.withdrawn += 1;
+          }
+          if (state === 'rescored') out.writtenSkipped++; else out.ignored++;
+          continue;
+        }
         const score = Number(r.offlineScore);
         if (r.offlineScore == null || r.offlineScore === '' || !Number.isFinite(score)) {
           out.rejected.push({ questionKey: key, no: String(r.no), code: 'missing-score' });
@@ -430,7 +503,6 @@
           out.rejected.push({ questionKey: key, no: String(r.no), code: 'question-mismatch' });
           continue;
         }
-        const no = String(r.no);
         const reg = ledger.register(key, { no, paperKey: q.key });
         if (reg.ok) out.registered++;
         else if (reg.code !== 'duplicate-paper') {

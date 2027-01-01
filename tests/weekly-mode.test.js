@@ -25,6 +25,23 @@ test('一题的已提交数只推进自己进度，不借用别题记录', () =>
   assert.deepEqual(W.collectionState(q17, recs), { collected: 1, read: 76, total: 79, keepTail: 2, target: 77, ready: false });
 });
 
+test('已人工确认移除的重影记录只减本题有效目标，不把原始任务量改掉', () => {
+  const cfg = W.normalizeWeeklyConfig({ enabled: true, questions: [{ no: '19', totalPapers: 87, keepTail: 1, dedupeDrops: 1 }, { no: '20', totalPapers: 87, keepTail: 1 }] });
+  assert.equal(cfg.ok, true);
+  assert.equal(cfg.questions[0].dedupeDrops, 1);
+  assert.equal(cfg.questions[0].totalPapers, 87);
+  assert.equal(cfg.questions[0].keepTail, 1);
+  const recs = Array.from({ length: 85 }, (_, i) => ({ no: `q19-${i}`, paperKey: '19', siteSubmitState: 'submitted' }));
+  const state = W.collectionState(cfg.questions[0], recs);
+  assert.equal(state.collected, 85);
+  assert.equal(state.target, 85);
+  assert.equal(state.dedupeDrops, 1);
+  assert.equal(state.ready, true);
+  const capped = W.collectionState({ ...cfg.questions[0], dedupeDrops: 999 }, recs);
+  assert.equal(capped.target, 0);
+  assert.equal(capped.ready, false);
+});
+
 test('周测：老师已定分待写回仍算已收，不因站点状态变成 unknown 退回“过卷中”', () => {
   const q20 = { key: '20', no: '20', totalPapers: 3, keepTail: 1 };
   const recs = [
@@ -147,6 +164,46 @@ test('周测看板拒绝无题目标识的记录，不把未知卷算到任何�
   assert.equal(out.allCollected, false);
 });
 
+test('周测看板均分按五题总分统计，不混成单题均分，也不猜未绑定的学生', () => {
+  const raw = { enabled: true, questions: [17, 18, 19, 20, 21].map(no => ({ no: String(no), key: String(no), totalPapers: 4, keepTail: 1 })) };
+  const scores = { 17: [8, 10], 18: [6, 7], 19: [11, 9], 20: [12, 13], 21: [10, 12] };
+  const recs = [];
+  for (const [qi, no] of [17, 18, 19, 20, 21].entries()) {
+    scores[no].forEach((score, i) => recs.push({
+      no: `q${no}-${i}`, paperKey: String(no), siteIdentity: { userCode: `S${i + 1}` },
+      offlineState: 'rescored', offlineScore: score, offlineProof: { kind: 'writeback' }
+    }));
+  }
+  // 只有单题分数的学生不能算成五题总分；缺身份的同题卷也不能靠顺序猜人。
+  recs.push({ no: '17-only', paperKey: '17', siteIdentity: { userCode: 'ONLY17' }, offlineState: 'rescored', offlineScore: 12, offlineProof: { kind: 'writeback' } });
+  recs.push({ no: '18-unbound-a', paperKey: '18', offlineState: 'rescored', offlineScore: 1 });
+  recs.push({ no: '18-unbound-b', paperKey: '18', offlineState: 'rescored', offlineScore: 2 });
+  const out = W.summarizeWeekly(raw, recs);
+  // S1=8+6+11+12+10=47，S2=10+7+9+13+12=51；总分均分=(47+51)/2=49。
+  assert.equal(out.overall.totalAvgScore, 49);
+  assert.equal(out.overall.writtenTotalAvgScore, 49);
+  assert.equal(out.overall.enteredTotalAvgScore, 49);
+  assert.equal(out.overall.totalAvgStudents, 2);
+  assert.equal(out.overall.enteredTotalAvgStudents, 2);
+  // 旧单题口径字段保留给内部兼容，不能再被父页拿来显示成总分均分。
+  assert.notEqual(out.overall.enteredAvgScore, out.overall.enteredTotalAvgScore);
+});
+
+test('周测总分均分：未录入的一题不按 0 分压低五题总分；最终录入后才计入并四舍五入到一位', () => {
+  const raw = { enabled: true, questions: [17, 18, 19, 20, 21].map(no => ({ no: String(no), key: String(no), totalPapers: 2, keepTail: 1 })) };
+  const recs = [];
+  for (const no of [17, 18, 19, 20, 21]) {
+    recs.push({ no: `${no}-1`, paperKey: String(no), siteIdentity: { userCode: 'S1' }, offlineState: 'rescored', offlineScore: 2, offlineProof: { kind: 'writeback' } });
+  }
+  recs.push({ no: '17-2', paperKey: '17', siteIdentity: { userCode: 'S2' }, offlineState: 'rescored', offlineScore: 10, offlineProof: { kind: 'writeback' } });
+  for (const no of [18, 19, 20, 21]) recs.push({ no: `${no}-2`, paperKey: String(no), siteIdentity: { userCode: 'S2' }, offlineState: 'graded', offlineScore: 7 });
+  const out = W.summarizeWeekly(raw, recs);
+  // S1 五题已录入总分 10；S2 尚有一题待写回，不把该生按缺考 0 分计入录入均分。
+  assert.equal(out.overall.enteredTotalAvgScore, 10);
+  assert.equal(out.overall.enteredTotalAvgStudents, 1);
+  assert.equal(out.overall.totalAvgScore, 24); // 全部已判口径 S1=10, S2=38 -> 24
+});
+
 test('周测内存单写者只接受所属题卷号的结果，重复或错题不覆盖', () => {
   const router = W.createWeeklyRouter({ enabled: true, questions });
   assert.equal(router.ok, true);
@@ -177,6 +234,8 @@ test('周测每道题生成独立的单题配置，题目/答案/标准、份数
   assert.equal(a.ok, true); assert.equal(b.ok, true);
   assert.equal(a.config.selectedTaskNo, '17'); assert.equal(b.config.selectedTaskNo, '18');
   assert.equal(a.config.totalPapers, 79); assert.equal(b.config.totalPapers, 80);
+  assert.equal(a.config.maxScore, 6); assert.equal(b.config.maxScore, 12);
+  assert.equal(a.config.assignment[0].fullScore, 6); assert.equal(b.config.assignment[0].fullScore, 12);
   assert.equal(a.config.offline.keepTail, 2); assert.equal(b.config.offline.keepTail, 3);
   assert.equal(a.config.offline.collectFirst, true);
   assert.equal(a.config.offline.lanes, 8); assert.equal(a.config.teacher, '教师D');
@@ -316,4 +375,21 @@ test('旧周测配置保存后保留共享值；没有显式共享值的老数�
   assert.equal(disabled.ok, true);
   assert.equal(disabled.enabled, false);
   assert.equal(disabled.keepTail, 5);
+});
+
+test('已存在的周测子会话按父任务本题 fullScore 纠正满分，不沿用父配置默认12分', () => {
+  const parent = { maxScore: 12, scoreStep: 0.5, weekly: { enabled: true, questions: [
+    { no: '17', totalPapers: 79, fullScore: 12 }, { no: '18', totalPapers: 85, fullScore: 11 }, { no: '20', totalPapers: 80, fullScore: 13 }
+  ] } };
+  const oldQ18 = { id: 'c18', config: { maxScore: 12, scoreStep: 0.5, selectedTaskNo: '18', assignment: [{ no: '18', title: '第18题', fullScore: 12 }], weeklyParent: { parentId: 'P1', questionKey: '18', questionNo: '18' } }, records: [] };
+  const fixed = W.applyChildQuestionScale(parent, oldQ18);
+  assert.equal(fixed.ok, true); assert.equal(fixed.changed, true);
+  assert.equal(oldQ18.config.maxScore, 11);
+  assert.equal(oldQ18.config.assignment[0].fullScore, 11);
+  assert.equal(oldQ18.records.length, 0);
+  assert.equal(W.applyChildQuestionScale(parent, oldQ18).changed, false);
+  const oldQ20 = { config: { maxScore: 12, assignment: [{ no: '20', fullScore: 12 }], weeklyParent: { parentId: 'P1', questionKey: '20', questionNo: '20' } } };
+  assert.equal(W.applyChildQuestionScale(parent, oldQ20).changed, true);
+  assert.equal(oldQ20.config.maxScore, 13);
+  assert.equal(oldQ20.config.assignment[0].fullScore, 13);
 });

@@ -11,6 +11,8 @@ contextBridge.exposeInMainWorld('api', {
   onStuckHint: (cb) => { ipcRenderer.on('stuck-hint', (e, p) => cb(p)); },
   onStuckRecovered: (cb) => { ipcRenderer.on('stuck-recovered', (e, p) => cb(p)); },
   onRubricAiUpdated: (cb) => { ipcRenderer.on('rubric-ai-updated', (e, p) => cb(p)); },
+  onWeeklyBgProgress: (cb) => { ipcRenderer.on('weekly-bg-progress', (e, p) => cb(p)); },
+  onWeeklyBgDone: (cb) => { ipcRenderer.on('weekly-bg-done', (e, p) => cb(p)); },
   stuckState: () => ipcRenderer.invoke('stuck-state'),
   openWorkbuddy: () => ipcRenderer.invoke('open-workbuddy'),
   copyText: (text) => ipcRenderer.invoke('copy-text', { text }),
@@ -96,14 +98,20 @@ contextBridge.exposeInMainWorld('api', {
   configNewTask: () => ipcRenderer.invoke('config-new-task'),
   sessionCurrent: () => ipcRenderer.invoke('session-current'),
   sessionSummary: () => ipcRenderer.invoke('session-summary'),
+  sessionCollectProgress: () => ipcRenderer.invoke('session-collect-progress'),
   weeklyPlan: (payload) => ipcRenderer.invoke('weekly-plan', payload),
   weeklyReviewSnapshot: (payload) => ipcRenderer.invoke('weekly-review-snapshot', payload),
+  weeklyReviewAll: (payload) => ipcRenderer.invoke('weekly-review-all', payload),
   weeklyLedger: (payload) => ipcRenderer.invoke('weekly-ledger', payload),
   weeklyLedgerSync: (payload) => ipcRenderer.invoke('weekly-ledger-sync', payload),
   weeklyLedgerWriteback: (payload) => ipcRenderer.invoke('weekly-ledger-writeback', payload),
   weeklyLedgerReconcile: (payload) => ipcRenderer.invoke('weekly-ledger-reconcile', payload),
   weeklyLedgerCycle: (payload) => ipcRenderer.invoke('weekly-ledger-cycle', payload),
   weeklyPoolPoll: (payload) => ipcRenderer.invoke('weekly-pool-poll', payload),
+  weeklyBgStart: (payload) => ipcRenderer.invoke('weekly-bg-start', payload),
+  weeklyBgStatus: () => ipcRenderer.invoke('weekly-bg-status'),
+  weeklyBgBind: (sessionId) => ipcRenderer.invoke('weekly-bg-bind', { sessionId }),
+  weeklyBgProgress: (payload) => ipcRenderer.invoke('weekly-bg-progress', payload),
   weeklyPoolTickerStart: (payload) => ipcRenderer.invoke('weekly-pool-ticker-start', payload),
   weeklyPoolTickerStop: () => ipcRenderer.invoke('weekly-pool-ticker-stop'),
   weeklyPoolTickerStatus: () => ipcRenderer.invoke('weekly-pool-ticker-status'),
@@ -151,6 +159,7 @@ contextBridge.exposeInMainWorld('api', {
   sessionAuditLevel: (p) => ipcRenderer.invoke('session-audit-level', p),
   sessionMarkSubmitted: (p) => ipcRenderer.invoke('session-mark-submitted', p),
   sessionBindSiteReviewRow: (p) => ipcRenderer.invoke('session-bind-site-review-row', p),
+  sessionBindSiteReviewRows: (p) => ipcRenderer.invoke('session-bind-site-review-rows', p),
   sessionCollectReceipt: (p) => ipcRenderer.invoke('session-collect-receipt', p),
   sessionCollectCount: (p) => ipcRenderer.invoke('session-collect-count', p),
   tailCleanUnscored: (p) => ipcRenderer.invoke('tail-clean-unscored', p || {}),
@@ -191,6 +200,7 @@ contextBridge.exposeInMainWorld('api', {
   secondBuildForm: (rows) => ipcRenderer.invoke('second-build-form', { rows }), // F247：按任务总数建满二评表单(三要素齐全)
   // 后台只读一次任务列表（隐藏窗口，不打断批改）：拿网站真实的「已阅量 / 平均分」
   siteSyncTaskList: () => ipcRenderer.invoke('site-sync-tasklist'),
+  siteEnsureTaskQuestion: () => ipcRenderer.invoke('site-ensure-task-question'), // 周测逐题过卷前强制切到当前子题题号
   siteNoteDistributed: (total) => ipcRenderer.invoke('site-note-distributed', { total }), // F169：分发量变化检测
   siteExceptionList: () => ipcRenderer.invoke('site-exception-list'), // F173：网站异常记录
   tailDirectFetch: (p) => ipcRenderer.invoke('tail-direct-fetch', p || {}), // F178：尾卷老师直判-抓当前卷（周测按所属子会话作用域）

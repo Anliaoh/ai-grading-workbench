@@ -61,7 +61,7 @@ test('rescore-plan 在选出 gradable 前先清理旧折算 graded，教师和�
 });
 
 test('回写 IPC 在定位/提交前核对本地记录与入账口径，教师定分不套用 AI 点分契约', () => {
-  const begin = main.indexOf('async function zhixueReviewRescore(payload) {');
+  const begin = main.indexOf('async function zhixueReviewRescore(payload, runtime) {');
   const end = main.indexOf("ipcMain.handle('site-zhixue-review'", begin);
   const handler = main.slice(begin, end);
   const check = handler.indexOf('validateRecordScoreContract(rec, session.config || {})');

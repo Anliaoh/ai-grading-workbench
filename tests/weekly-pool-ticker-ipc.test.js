@@ -63,9 +63,9 @@ function harness() {
     WeeklyLedgerTicker: Ticker,
     WeeklyMode,
     currentSession: () => state.session,
-    weeklyLedgerExclusive: async (fn) => {
+    weeklyPoolExclusive: async (fn) => {
       state.exclusiveCalls++;
-      if (state.lockBusy) return { ok: false, code: 'weekly-ledger-busy', error: '已有周测写回、对账或评分池轮询任务在运行，请等待本轮结束' };
+      if (state.lockBusy) return { ok: false, code: 'weekly-pool-busy', error: '已有周测评分池轮询任务在运行，请等待本轮结束' };
       state.lockBusy = true;
       try { return await fn(); } finally { state.lockBusy = false; }
     },
@@ -92,7 +92,7 @@ test('静态接线：main.js 注册三个评分池轮询节拍器 IPC 并在单�
   assert.equal(main.split("ipcMain.handle('weekly-pool-ticker-start'").length - 1, 1);
   assert.equal(main.split("ipcMain.handle('weekly-pool-ticker-stop'").length - 1, 1);
   assert.equal(main.split("ipcMain.handle('weekly-pool-ticker-status'").length - 1, 1);
-  assert.ok(main.includes("run: () => weeklyLedgerExclusive(() => weeklyLedgerPoolPollForCurrentSession({}))"), '每拍都应经同一把单飞锁走既有评分池轮询');
+  assert.ok(main.includes("run: () => weeklyPoolExclusive(() => weeklyLedgerPoolPollForCurrentSession({}))"), '每拍都应经池轮询自己的单飞锁走既有评分池轮询');
   assert.match(main, /function weeklyPoolTickerStart\(payload\) \{[\s\S]*?s\.config && s\.config\.weekly && s\.config\.weekly\.enabled === true[\s\S]*?WeeklyMode\.weeklyParentOf\(s\)/);
 
   for (const line of [
@@ -282,7 +282,7 @@ test('上一拍未结束/单飞锁被占时直接跳过，不排队不并发，�
   assert.equal(st.okCount, 1);
   assert.equal(st.active, true);
 
-  // 维护周期/手工写回正持有单飞锁 → 本次节拍得到 weekly-ledger-busy，记失败但不停止
+  // 另一轮评分池轮询正持有池单飞锁 → 本次节拍得到 weekly-pool-busy，记失败但不停止
   h.state.lockBusy = true;
   fireAll(h.timers);
   await flush();
@@ -290,7 +290,7 @@ test('上一拍未结束/单飞锁被占时直接跳过，不排队不并发，�
   assert.equal(st.rounds, 2);
   assert.equal(st.failCount, 1);
   assert.equal(st.last.ok, false);
-  assert.equal(st.last.code, 'weekly-ledger-busy');
+  assert.equal(st.last.code, 'weekly-pool-busy');
   assert.equal(st.active, true, '锁被占只是本轮跳过，不停表');
   assert.equal(h.state.poolCalls.length, 1, '锁被占时不进入评分池轮询');
   assert.equal(h.state.exclusiveCalls, 2);

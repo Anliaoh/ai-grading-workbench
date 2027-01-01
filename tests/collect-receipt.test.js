@@ -77,6 +77,25 @@ test('new rows must still be zero score; partial saved binding is idempotent', (
   assert.deepEqual(CollectCount.planBatchBind(records, rows), { ok: true, assignments: [], done: true });
 });
 
+test('分页重影行确定性落位：只去掉重影槽位那一份，其余绑定不前移错位', () => {
+  const rows = siteRows(4);
+  const kept = rows.find(r => r.rowNo === 4);
+  kept.shadowRowNos = [5];
+  const records = Array.from({ length: 5 }, (_, i) => ({
+    no: 'paper-' + (i + 1), offlineState: 'wait', siteSubmitted: true, siteSubmitState: 'submitted',
+    collectCount: { baseline: i, readCount: i + 1, confirmedAt: '2027-01-01T00:00:00.000Z' }
+  }));
+  const plan = CollectCount.planBatchBind(records, rows);
+  assert.equal(plan.ok, true);
+  assert.deepEqual(plan.duplicateExtras.map(x => x.no), ['paper-1']);
+  assert.equal(plan.assignments.length, 4);
+  assert.equal(plan.assignments[0].no, 'paper-2');
+  assert.equal(plan.assignments[0].rowNo, 4);
+  assert.equal(plan.assignments[3].no, 'paper-5');
+  assert.equal(plan.assignments[3].rowNo, 1);
+  assert.equal(new Set(plan.assignments.map(x => x.identity.id)).size, 4);
+});
+
 test('renderer hot path reads only status/image/submit; inventory is used only by final batch', () => {
   const source = fs.readFileSync(path.join(__dirname, '../02-旧软件-稳定版/src/app.js'), 'utf8');
   const start = source.indexOf('async function offlineCollectOnlyStep(');
@@ -143,6 +162,20 @@ test('crash after saving a tagged paper but before prepare is recoverable; untag
   assert.equal(CollectCount.validateCollectionProgress(fresh).code, 'last-state-unknown');
 });
 
+test('an earlier saved-but-not-prepared paper resumes after a later paper was confirmed', () => {
+  const records = legacyPrepared();
+  const saved = records[9];
+  delete saved.collectReceipt;
+  saved.siteSubmitState = 'unknown'; saved.collectByCount = true; saved.siteSubmitted = false;
+  records.push({ no: 'paper-11', offlineState: 'wait', siteSubmitState: 'submitted', siteSubmitted: true,
+    collectCount: { baseline: 70, readCount: 71, confirmedAt: 'now' } });
+  assert.deepEqual(CollectCount.validateCollectionProgress(records), { ok: true });
+  assert.equal(CollectCount.isUnsubmittedFreshRecord(saved), true);
+  // 没有 collectByCount 标记的旧 unknown 夹在中间仍然必须拦截，不能当作可重交的新卷。
+  delete saved.collectByCount;
+  assert.equal(CollectCount.validateCollectionProgress(records).code, 'earlier-unconfirmed');
+});
+
 test('legacy blocked or unknown receipts never resume as fresh work', () => {
   const blocked = legacyPrepared(); blocked[9].collectReceipt.phase = 'blocked'; blocked[9].siteSubmitState = 'failed';
   assert.equal(CollectCount.validateCollectionProgress(blocked).code, 'legacy-receipt-blocked');
@@ -173,8 +206,8 @@ test('collector uses the real tail setting, stops at target, and never guesses a
   assert.match(source, /function collectFeedTarget\(\)[\s\S]*?const tail = offlineKeepTail\(\);/);
   assert.doesNotMatch(source.slice(source.indexOf('function collectFeedTarget()'), source.indexOf('async function waitCollectReadCount')), /\|\| 3\b/);
   assert.match(fn, /window\.CollectCount\.validateCollectionProgress\(records\)/);
-  assert.match(fn, /if \(records\.length >= target\) \{\s*\/\/[^\n]*\n\s*await bindCollectedIdentitiesOnce\(\);\s*return 'break';/);
-  assert.match(fn, /if \(after\.length >= target\) \{ await bindCollectedIdentitiesOnce\(\); return 'break'; \}/);
+  assert.match(fn, /if \(records\.length >= target\) \{\s*\/\/[^\n]*\n\s*if \(!await bindCollectedIdentitiesOnce\(\)\) return 'break';\s*return 'break';/);
+  assert.match(fn, /if \(after\.length >= target\) \{\s*if \(!await bindCollectedIdentitiesOnce\(\)\) return 'break';\s*return 'break';\s*\}/);
   assert.doesNotMatch(fn, /return await bindCollectedIdentitiesOnce\(\) \? 'continue' : 'break'/);
   assert.doesNotMatch(fn, /records\.length - 1\)/);
   assert.match(fn, /collectByCount: true/);
@@ -244,5 +277,10 @@ test('collect-count rebinding requires a confirmed +1 receipt and never reopens 
   assert.match(bind, /source: 'collect-count'/);
   assert.match(bind, /if \(round \+ 1 < 3\) \{ await sleep\(500\); continue; \}/);
   assert.match(bind, /await refreshSession\(\);\s*if \(round \+ 1 < 3\) await sleep\(500\);/);
+  // 批量补绑请求成功不等于每份都绑上；刷新后仍有未绑定记录必须失败，不能继续判分/写回。
+  assert.match(bind, /await refreshSession\(\);\s*const remaining = \(\(currentSession && currentSession\.records\) \|\| \[\]\)\.filter\(/);
+  assert.match(bind, /if \(remaining\.length\) \{[\s\S]*?lastFailure = `网站名单已核对，但仍有 \$\{remaining\.length\} 份原卷没有绑定网站学生身份/);
+  assert.match(bind, /if \(round \+ 1 < 3\) \{ await sleep\(500\); continue; \}/);
+  assert.match(bind, /toast\('名单已核对，但' \+ lastFailure[\s\S]*?return false;/);
   assert.doesNotMatch(bind, /identity: \{ id: 'row-/, '不能在生产补绑函数里硬编码或猜网站身份');
 });

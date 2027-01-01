@@ -467,6 +467,38 @@ test('reconcileWeeklySiteUnknown：分数不符/读回异常/找不到持卷子�
   assert.equal(seed.led.status('18', '18-01').entry.status, 'unknown');
 });
 
+test('reconcileWeeklySiteUnknown：普通 AI 已判标记下旧分可重排，随后由 pending 通道写回目标分', async (t) => {
+  const children = childrenFixture();
+  const seed = seededLedger(t, children);
+  markUnknown(seed.led, '17', '17-01');
+  let cur = 'P1', opened = 0;
+  const out = await Bridge.reconcileWeeklySiteUnknown({
+    ledger: seed.led, children,
+    openChild: async (id) => { opened++; cur = id; },
+    readback: async () => ({ ok: true, present: true, score: 0, row: 17, note: 'site-old-zero', requeueOnMismatch: true }),
+    restore: async () => { cur = 'P1'; }
+  });
+  assert.equal(out.ok, true);
+  assert.equal(opened, 1);
+  assert.equal(out.written.length, 0);
+  assert.equal(out.held.length, 0);
+  assert.deepEqual(out.retried.map(x => [x.no, x.code]), [['17-01', 'readback-score-mismatch']]);
+  const entry = seed.led.status('17', '17-01').entry;
+  assert.equal(entry.status, 'pending');
+  assert.equal(entry.proof.kind, 'readback-score-mismatch');
+  assert.equal(entry.proof.score, 0);
+  assert.equal(entry.proof.expected, 18);
+  const sent = [];
+  const wb = await Writeback.runWeeklyWriteback({
+    ledger: seed.led, questionKeys: ['17'],
+    write: async (item) => { sent.push(item.no + ':' + item.score); return { ok: true, confirmed: true }; }
+  });
+  assert.equal(wb.ok, true);
+  assert.deepEqual(sent.sort(), ['17-01:18', '17-02:15']);
+  assert.equal(seed.led.status('17', '17-01').entry.status, 'written');
+  assert.equal(cur, 'P1');
+});
+
 test('reconcileWeeklySiteUnknown：参数/站点校验与 questionKeys 限定', async (t) => {
   const children = childrenFixture();
   const seed = seededLedger(t, children);

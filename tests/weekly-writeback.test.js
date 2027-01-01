@@ -208,6 +208,36 @@ test('unknown 只能凭回读对账：分数不符/异常/不明确都拒绝且�
   } finally { fs.rmSync(b.dir, { recursive: true, force: true }); }
 });
 
+test('普通 AI 已判且无需老师定分：网站仍为旧分时按明确标记重新排队，并直接写回 AI 分', async () => {
+  const { dir, led } = seeded();
+  try {
+    await runWeeklyWriteback({ ledger: led, questionKeys: ['17'], write: async () => ({ ok: false, timedOut: true }) });
+    assert.equal(led.status('17', '17-01').entry.status, 'unknown');
+    const rb = await reconcileWeeklyUnknown({
+      ledger: led, questionKey: '17', no: '17-01',
+      readback: async () => ({ present: true, score: 0, note: 'site-old-zero', requeueOnMismatch: true })
+    });
+    assert.equal(rb.ok, true);
+    assert.equal(rb.status, 'pending');
+    assert.equal(rb.code, 'readback-score-mismatch');
+    const entry = led.status('17', '17-01').entry;
+    assert.equal(entry.status, 'pending');
+    assert.equal(entry.reason, 'readback-score-mismatch');
+    assert.equal(entry.proof.kind, 'readback-score-mismatch');
+    assert.equal(entry.proof.score, 0);
+    assert.equal(entry.proof.expected, 18);
+    const sent = [];
+    const out = await runWeeklyWriteback({
+      ledger: led, questionKeys: ['17'],
+      write: async (item) => { sent.push(item.no + ':' + item.score); return { ok: true, confirmed: true }; }
+    });
+    assert.equal(out.ok, true);
+    assert.deepEqual(sent, ['17-01:18']);
+    assert.equal(led.status('17', '17-01').entry.status, 'written');
+    assert.equal(led.status('17', '17-01').entry.attempt, 2);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('参数校验：缺账本/缺 write/未知题号/缺 readback 都明说', async () => {
   const { dir, led } = seeded();
   try {
@@ -221,5 +251,63 @@ test('参数校验：缺账本/缺 write/未知题号/缺 readback 都明说', a
     assert.equal((await reconcileWeeklyUnknown({ ledger: led, questionKey: '17', no: '17-01' })).code, 'readback-required');
     assert.equal((await reconcileWeeklyUnknown({ ledger: led, questionKey: '17', no: '99', readback: async () => ({ present: false }) })).code, 'result-not-found');
     assert.equal(led.status('17', '17-01').entry.status, 'pending');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('同题按站点行序写回：orderItems 完整排列生效，非法排列或回调异常回退自然卷号顺序', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'weekly-writeback-order-'));
+  const raw = { enabled: true, questions: [
+    { no: '17', title: '17题', totalPapers: 4, keepTail: 1, fullScore: 20, rubric: '17标准' },
+    { no: '18', title: '18题', totalPapers: 1, keepTail: 1, fullScore: 10, rubric: '18标准' }
+  ] };
+  const makeLedger = (suffix) => {
+    const file = path.join(dir, 'weekly', 'ledger-' + suffix + '.json');
+    let n = 0;
+    const led = createWeeklyLedger({ raw, file, parentId: 'P1', newToken: () => 'tok-' + (++n) });
+    assert.equal(led.ok, true);
+    for (const no of ['17-03', '17-01', '17-04', '17-02']) {
+      assert.equal(led.register('17', { no, paperKey: '17' }).ok, true);
+      assert.equal(led.applyResult('17', no, { no, score: 10 }).ok, true);
+    }
+    return led;
+  };
+  try {
+    const led1 = makeLedger('custom');
+    const sent1 = [];
+    const asked = [];
+    const out1 = await runWeeklyWriteback({
+      ledger: led1,
+      orderItems: async ({ questionKey, items }) => {
+        asked.push(questionKey + ':' + items.map(x => x.no).join(','));
+        return items.slice().reverse();
+      },
+      write: async (p) => { sent1.push(p.no); return { ok: true, confirmed: true, proof: { kind: 'writeback', echo: p.score } }; }
+    });
+    assert.equal(out1.ok, true);
+    assert.equal(out1.written.length, 4);
+    assert.deepEqual(asked, ['17:17-03,17-01,17-04,17-02']);
+    assert.deepEqual(sent1, ['17-02', '17-04', '17-01', '17-03']);
+
+    const led2 = makeLedger('fallback');
+    const sent2 = [];
+    const out2 = await runWeeklyWriteback({
+      ledger: led2,
+      orderItems: async ({ items }) => [items[0], items[0], items[1], items[2]],
+      write: async (p) => { sent2.push(p.no); return { ok: true, confirmed: true, proof: { kind: 'writeback', echo: p.score } }; }
+    });
+    assert.equal(out2.ok, true);
+    assert.equal(out2.written.length, 4);
+    assert.deepEqual(sent2, ['17-01', '17-02', '17-03', '17-04']);
+
+    const led3 = makeLedger('throw');
+    const sent3 = [];
+    const out3 = await runWeeklyWriteback({
+      ledger: led3,
+      orderItems: async () => { throw new Error('站点记录表暂时打不开'); },
+      write: async (p) => { sent3.push(p.no); return { ok: true, confirmed: true, proof: { kind: 'writeback', echo: p.score } }; }
+    });
+    assert.equal(out3.ok, true);
+    assert.equal(out3.written.length, 4);
+    assert.deepEqual(sent3, ['17-01', '17-02', '17-03', '17-04']);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

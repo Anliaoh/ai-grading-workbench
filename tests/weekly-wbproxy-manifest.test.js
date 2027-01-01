@@ -184,6 +184,6 @@ test('静态接线：require、IPC 处理经同一把周测单飞锁、preload �
   const idx = main.indexOf("ipcMain.handle('weekly-wbproxy-manifest'");
   assert.ok(idx > 0, 'main.js 缺少 weekly-wbproxy-manifest IPC');
   const line = main.slice(idx, main.indexOf('\n', idx));
-  assert.match(line, /weeklyLedgerExclusive\(\(\) => weeklyWbproxyManifestForCurrentSession\(payload\)\)/);
+  assert.match(line, /weeklyWbproxyManifestForCurrentSession\(payload\)/);
   assert.ok(preload.includes("weeklyWbproxyManifest: (payload) => ipcRenderer.invoke('weekly-wbproxy-manifest', payload),"));
 });

@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { summarize, chooseAction, outcomeText, looksLikeLoginProblem } = require(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'grading', 'weekly-site-flow.js'));
+const { summarize, hasBackgroundWork, chooseAction, outcomeText, looksLikeLoginProblem } = require(path.join(__dirname, '..', '02-旧软件-稳定版', 'src', 'grading', 'weekly-site-flow.js'));
 
 function plan(overall, lanes, extra) {
   const snapshotLanes = lanes || [];
@@ -67,6 +67,26 @@ test('chooseAction：老师手工定分后记录已是 rescored，账本待写�
   assert.equal(chooseAction(writing, { loggedIn: true, phase: 'writing' }).kind, 'weekly-writing');
   const unknownOnly = plan({ pending: 0, undecided: 6 }, [{ pending: 0, writing: 0, unknown: 1, written: 74 }]);
   assert.equal(chooseAction(unknownOnly, { loggedIn: true, phase: 'idle' }).kind, 'weekly-reconcile');
+});
+
+test('hasBackgroundWork：只剩老师判分/留尾时停轮询；AI 在途或账本待处理时继续', () => {
+  const onlyTeacher = plan({ scored: 416, undecided: 4, collected: 420, target: 420, pending: 0, written: 323 }, [
+    { pending: 0, writing: 0, unknown: 0, written: 80 },
+    { pending: 0, writing: 0, unknown: 0, written: 61 }
+  ], { review: { counts: { total: 4, hard: 4 } } });
+  assert.equal(hasBackgroundWork(onlyTeacher), false);
+  assert.equal(chooseAction(onlyTeacher, { loggedIn: false, phase: 'idle' }).kind, 'weekly-review');
+
+  const aiRunning = plan({ scored: 400, undecided: 3, collected: 420, target: 420 }, []);
+  assert.equal(hasBackgroundWork(aiRunning), true);
+  const pendingWrite = plan({ scored: 420, undecided: 0, collected: 420, target: 420, pending: 0 }, [
+    { pending: 1, writing: 0, unknown: 0, written: 0 }
+  ]);
+  assert.equal(hasBackgroundWork(pendingWrite), true);
+  const unknownWrite = plan({ scored: 420, undecided: 0, collected: 420, target: 420 }, [
+    { pending: 0, writing: 0, unknown: 1, written: 0 }
+  ]);
+  assert.equal(hasBackgroundWork(unknownWrite), true);
 });
 
 test('outcomeText：全部确认才报成功；对账退回后本轮写成的 retried 不算未解决', () => {

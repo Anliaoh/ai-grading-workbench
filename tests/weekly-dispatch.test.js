@@ -35,7 +35,7 @@ test('三道题生成三路子代理指令：总控短句指向分发文件，�
   // 并行（同一消息）与隔离/软件自动收分规则要在总控说明里
   assert.ok(out.text.includes('同一条消息里并行发起'));
   assert.ok(out.text.includes('每个子代理只读写自己那道题的独占目录'));
-  assert.ok(out.text.includes('软件会定时自动读'));
+  assert.ok(out.text.includes('软件只负责后台自动接收 result.jsonl'));
 });
 
 test('题号做子代理名时剔除非法字符，题目标题可带可带引号不影响模板', () => {

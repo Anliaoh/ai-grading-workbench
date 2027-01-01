@@ -65,7 +65,7 @@ const GRADED_17 = [
 ];
 
 test('静态接线：saveSession 先按会话作用域落盘，再自动入账父任务账本且异常不外泄', () => {
-  assert.match(main, /const WEEKLY_LEDGER_SYNC_MEMO = new Map\(\);\s*function autoSyncParentWeeklyLedger\(s\) \{/);
+  assert.match(main, /const WEEKLY_LEDGER_SYNC_MEMO = new Map\(\);(?:(?!function autoSyncParentWeeklyLedger)[\s\S])*?function autoSyncParentWeeklyLedger\(s\) \{/);
   assert.match(main, /function saveSession\(s\) \{\s*const saved = withOfflinePaths\(s, \(\) => saveSessionScoped\(s\)\);\s*try \{ autoSyncParentWeeklyLedger\(s\); \} catch \(e\) \{\}\s*return saved;\s*\}/);
   const autoPos = main.indexOf('function autoSyncParentWeeklyLedger(s) {');
   const savePos = main.indexOf('function saveSession(s) {', autoPos);
@@ -130,7 +130,7 @@ test('签名去重：同一子会话结果未变时不再重复读写账本；�
     assert.equal(h.calls(), 1, '未变化时不应再创建/读写账本');
     const more = { ...c, records: [...c.records, { no: '17-05', paperKey: '17', offlineState: 'graded', offlineScore: 11 }] };
     assert.equal(h.ctx.autoSyncParentWeeklyLedger(more), true);
-    assert.equal(h.calls(), 2);
+    assert.equal(h.calls(), 1, '共享同一父任务账本实例，不再重复 create');
     const nos = resultsOf(h, 'P1', '17').map(r => String(r.no)).sort();
     assert.deepEqual(nos, ['17-01', '17-02', '17-05']);
   } finally { fs.rmSync(h.dir, { recursive: true, force: true }); }
@@ -145,10 +145,10 @@ test('老师改分：尚未发出的 pending 结果自动更新为新分并清�
     assert.equal(h.ctx.autoSyncParentWeeklyLedger(c), true);
     const changed = { ...c, records: c.records.map(r => r.no === '17-02' ? { ...r, offlineScore: 9 } : r) };
     assert.equal(h.ctx.autoSyncParentWeeklyLedger(changed), true, '待写回阶段老师改分可以更新账本');
-    assert.equal(h.calls(), 2);
+    assert.equal(h.calls(), 1);
     assert.deepEqual(resultsOf(h, 'P1', '17').map(r => [String(r.no), r.score, r.status, r.attempt]).sort(), [['17-01', 18, 'pending', 0], ['17-02', 9, 'pending', 0]]);
     assert.equal(h.ctx.autoSyncParentWeeklyLedger(changed), false);
-    assert.equal(h.calls(), 2, '更新成功记签名，无变化时不再读写账本');
+    assert.equal(h.calls(), 1, '更新成功记签名，无变化时不再读写账本');
   } finally { fs.rmSync(h.dir, { recursive: true, force: true }); }
 });
 
@@ -166,12 +166,14 @@ test('已写回结果出现不同分仍拒绝入账、不覆盖账本，且每�
     done.attempt = 1;
     done.proof = { kind: 'test-readback' };
     fs.writeFileSync(file, JSON.stringify(j), 'utf8');
+    // 模拟外部进程/手工改写账本：共享缓存需要能让测试主动失效一次
+    vm.runInContext('WEEKLY_LEDGER_INSTANCES.clear()', h.ctx);
     const changed = { ...c, records: c.records.map(r => r.no === '17-02' ? { ...r, offlineScore: 9 } : r) };
     assert.equal(h.ctx.autoSyncParentWeeklyLedger(changed), false, '写回确认后的分数冲突仍返回 false');
     assert.equal(h.calls(), 2);
     assert.deepEqual(resultsOf(h, 'P1', '17').map(r => [String(r.no), r.score, r.status]).sort(), [['17-01', 18, 'pending'], ['17-02', 15, 'written']], '已写回分数不得被覆盖');
     assert.equal(h.ctx.autoSyncParentWeeklyLedger(changed), false);
-    assert.equal(h.calls(), 3, '冲突不记签名，下次保存仍会尝试并再次报告');
+    assert.equal(h.calls(), 2, '共享同一父任务账本实例，冲突不记签名，下次保存仍会再次报告');
     assert.deepEqual(resultsOf(h, 'P1', '17').map(r => [String(r.no), r.score, r.status]).sort(), [['17-01', 18, 'pending'], ['17-02', 15, 'written']]);
   } finally { fs.rmSync(h.dir, { recursive: true, force: true }); }
 });

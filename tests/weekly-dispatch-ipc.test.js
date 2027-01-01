@@ -20,7 +20,7 @@ function section(src, start, end) {
 
 test('main.js：require WeeklyDispatch，weekly-dispatch 走 ledger 互斥，只对周测父任务放行', () => {
   assert.ok(main.includes("const WeeklyDispatch = require('./src/grading/weekly-dispatch.js');"));
-  assert.ok(main.includes("ipcMain.handle('weekly-dispatch', (e, payload) => weeklyLedgerExclusive(() => weeklyDispatchForCurrentSession(payload)));"));
+  assert.ok(main.includes("ipcMain.handle('weekly-dispatch', (e, payload) => weeklyDispatchForCurrentSession(payload));"));
   const fn = section(main, 'async function weeklyDispatchForCurrentSession(payload) {', 'ipcMain.handle(\'weekly-dispatch\'');
   assert.ok(fn.includes("code: 'not-weekly-parent'"));
   assert.ok(fn.includes("code: 'weekly-not-collected'"));
@@ -63,14 +63,14 @@ test('preload.js：暴露 weeklyDispatch → weekly-dispatch', () => {
 });
 
 test('app.js：周测父任务「总份数」显示各题卷数之和，六格沿用原版标签', () => {
-  assert.ok(app.includes("const sumTotal = lanes.reduce((a, l) => a + (Number(l.totalPapers) || 0), 0);"));
+  assert.ok(app.includes("const sumTotal = lanes.reduce((a, l) => a + Math.max(0, (Number(l.totalPapers) || 0) - Math.max(0, Math.floor(Number(l.dedupeDrops) || 0))), 0);"));
   for (const line of [
     "setT('mTotalLabel', '总份数');", "setT('mTotal', sumTotal);",
     "setT('mDoneLabel', '已批改');", "setT('mDone', entered);",
     "setT('mTodoLabel', '待批改');", "setT('mTodo', todo);",
-    "setT('mAvgLabel', '批改均分');", "setT('mAvg', avgText);",
+    "setT('mAvgLabel', '五题总分均分');", "setT('mAvg', avgText);",
     "setT('mCheckLabel', '抽检');", "setT('mCheck', checkedNow);",
-    "setT('mHardLabel', '难卷');", "setT('mHard', hard);",
+    "setT('mHardLabel', '需要老师判分');", "setT('mHard', hard);",
     "setT('dashItemsLabel', '本次题目');", "setT('dashAuditLabel', '抽检强度');"
   ]) assert.ok(app.includes(line), line);
   for (const id of ['mTotal', 'mDone', 'mTodo', 'mAvg', 'mCheck', 'mHard']) assert.ok(app.includes(`setT(id, badPlan ? '—' : '…')`) || app.includes(`setT('${id}',`), id);
@@ -96,7 +96,7 @@ test('app.js：周测父任务主按钮优先走 weekly 动作，点分发才调
   // 文本与提示
   assert.ok(app.includes("case 'weekly-dispatch': return `分发 ${act.n} 路子代理改卷`;"));
   assert.ok(app.includes("case 'weekly-collecting': return `周测过卷中（已收齐 ${act.n - act.waiting}/${act.n} 题）`;"));
-  assert.ok(app.includes("case 'weekly-dispatch': return `所有题都已收齐：点这里为每道题生成子代理指令并复制总控口令"));
+  assert.ok(app.includes("case 'weekly-dispatch': return `所有题都已收齐：点这里复制周测总控口令"));
   // 按钮可点
   assert.ok(app.includes('const collectAction = COLLECT_ACTION_KINDS.includes(act.kind) || WEEKLY_ACTION_KINDS.includes(act.kind);'));
   // mainAction 分支
@@ -105,6 +105,16 @@ test('app.js：周测父任务主按钮优先走 weekly 动作，点分发才调
   assert.ok(dispatchBlock.includes('window.api.copyText(r.clipboard)'));
   assert.ok(dispatchBlock.includes('r.laneCount'));
   assert.ok(dispatchBlock.includes('collectActionBusy = false;'));
+  // 软件已收到过 rubric 也必须重新让老师在本次 WB 会话确认，不能直接退化成“已齐全”模板。
+  const dispatchFn = section(main, 'async function weeklyDispatchForCurrentSession(payload) {', "ipcMain.handle('weekly-dispatch'");
+  assert.ok(!dispatchFn.includes("items.push({ no: lane.no, title: lane.title || '', childId: child.id, prompt: res.prompt });"));
+  assert.ok(dispatchFn.includes('const rpAccepted = WeeklyDispatch.buildWeeklyRubricPrompt'));
+  assert.ok(dispatchFn.includes("rubricFirst: true, gradePrompt: res.prompt || ''"));
+  // 即使软件原先已收到 rubric，核对指令也必须指向子会话自己的 offline，绝不能指向父会话目录。
+  assert.ok(dispatchFn.includes("const childOfflineRoot = path.join(SESSIONS_DIR, childId, 'offline').replace(/\\\\/g, '/');"));
+  assert.ok((dispatchFn.match(/root: childOfflineRoot/g) || []).length >= 2);
+  const prepFn = section(main, 'function prepareWeeklyChildStaticBatch(child) {', '// 过卷收齐后立即');
+  assert.ok(prepFn.includes("root: offlinePaths().root.replace("));
   // 计划缓存：summary 渲染时写 weeklyParentPlan 并刷新按钮
   const sumFn = section(app, 'async function renderWeeklyParentSummary() {', 'function renderWsFiles() {');
   assert.ok(sumFn.includes('weeklyParentPlan = res; _weeklyParentPlanFor = sid;'));
@@ -152,5 +162,6 @@ test('main.js：周测父任务后台验收子会话 rubric.ai.json，验收后�
   assert.ok(listener.includes('p.weekly === true'));
   assert.ok(listener.includes('await refreshWeeklyParentPlan();'));
   assert.ok(listener.includes('updateStartButton();'));
-  assert.ok(listener.includes('题的标准答案已通过软件验收'));
+  assert.ok(listener.includes('已后台接收第 ${(p.nos || []).join(\'、\')} 题的标准答案'));
+  assert.ok(listener.includes('软件只负责接收，不审批、不阻塞'));
 });

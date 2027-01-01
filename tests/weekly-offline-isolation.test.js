@@ -96,7 +96,11 @@ function accessorHarness() {
     AsyncLocalStorage, OfflinePaths, USER_DIR: userDir, SESSIONS_DIR: sessionsDir,
     CURRENT_FILE: path.join(userDir, 'current-session.json'),
     readJson: (file, d) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return d; } },
-    sessionPath: id => path.join(sessionsDir, OfflinePaths.safeName(id) + '.json')
+    sessionPath: id => path.join(sessionsDir, OfflinePaths.safeName(id) + '.json'),
+    // 这个切片现在也包含周测后台 worker 的 IPC 注册（只声明/登记，不在本测试触发）。
+    __rawIpcMainHandle: () => {},
+    sendToMainWindow: () => {},
+    BrowserWindow: function BrowserWindow() {}
   };
   vm.createContext(ctx);
   const begin = main.indexOf('const _offlinePathScope = new AsyncLocalStorage();');

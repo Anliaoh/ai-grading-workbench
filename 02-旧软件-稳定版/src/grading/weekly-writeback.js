@@ -19,6 +19,16 @@
       && typeof ledger.confirmWriteback === 'function' && typeof ledger.markUnknown === 'function');
   }
 
+  // 同一道题的阅卷记录天然按卷号相邻；没有站点行号排序时也按卷号自然顺序
+  // 处理，避免按 Map 插入顺序在整张记录表里来回跳页。
+  function naturalNo(a, b) {
+    return String(a == null ? '' : a).localeCompare(String(b == null ? '' : b), 'zh-CN', { numeric: true });
+  }
+
+  function defaultOrder(items) {
+    return items.slice().sort((a, b) => naturalNo(a && a.no, b && b.no));
+  }
+
   async function runWeeklyWriteback(options) {
     const o = options && typeof options === 'object' ? options : {};
     const ledger = o.ledger;
@@ -38,7 +48,28 @@
       if (!allKeys.includes(key)) { out.errors.push({ questionKey: key, code: 'unknown-question' }); continue; }
       const pend = ledger.pending(key);
       if (!pend || !pend.ok) { out.errors.push({ questionKey: key, code: (pend && pend.code) || 'pending-failed' }); continue; }
-      const queue = pend.list.filter(x => x.status === 'pending').map(x => x.no);
+      const pendingItems = pend.list.filter(x => x.status === 'pending').map(x => ({ ...x }));
+      let orderedItems = defaultOrder(pendingItems);
+      // 主进程可提供站点当前真实行序（按绑定身份映射，不按本地卷号猜行号）；
+      // 排序失败时保留自然卷号顺序。只接受原待写项的完整排列，防止重复/漏项。
+      if (typeof o.orderItems === 'function' && pendingItems.length > 1) {
+        try {
+          const custom = await o.orderItems({ questionKey: key, items: pendingItems.map(x => ({ ...x })) });
+          if (Array.isArray(custom) && custom.length === pendingItems.length) {
+            const byNo = new Map(pendingItems.map(x => [String(x.no), x]));
+            const seen = new Set();
+            const picked = [];
+            for (const x of custom) {
+              const no = String(x && x.no != null ? x.no : '');
+              if (!byNo.has(no) || seen.has(no)) break;
+              seen.add(no);
+              picked.push(byNo.get(no));
+            }
+            if (picked.length === pendingItems.length) orderedItems = picked;
+          }
+        } catch (err) { /* 排序只是提速，不阻断已确认的写回路径 */ }
+      }
+      const queue = orderedItems.map(x => x.no);
       for (const no of queue) {
         const cur = ledger.status(key, no);
         if (!cur || !cur.ok) { out.errors.push({ questionKey: key, no, code: 'result-not-found' }); continue; }
@@ -111,6 +142,17 @@
       return { ok: false, code: 'readback-inconclusive', error: '回读没有给出明确的 present:true/false' };
     }
     if (ev.present === true && ev.score != null && Number(ev.score) !== Number(entry.score)) {
+      // 老师定分的卷仍保持 unknown 等人工确认；只有明确标记为普通 AI 已判的卷
+      //（main 里按 offlineState==='graded' 且无人工复核标记判定）才重新排队直接写回。
+      if (ev.requeueOnMismatch === true) {
+        const evidence = {
+          present: true, requeue: true, score: Number(ev.score), expected: Number(entry.score),
+          reason: 'readback-score-mismatch', ...(ev.note ? { note: String(ev.note) } : {})
+        };
+        const res = ledger.reconcile(key, no, evidence);
+        if (!res || !res.ok) return res || { ok: false, code: 'reconcile-failed' };
+        return { ...res, evidence };
+      }
       return { ok: false, code: 'readback-score-mismatch', expected: entry.score, actual: Number(ev.score) };
     }
     const evidence = {

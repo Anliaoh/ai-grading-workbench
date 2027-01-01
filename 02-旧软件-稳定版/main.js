@@ -19,6 +19,7 @@ const WritebackRetryPolicy = require('./src/writeback-retry-policy.js');
 const GradeScoreContract = require('./src/grade-score-contract.js');
 const GradingRecheckPointRepair = require('./src/recheck-point-repair.js');
 const GradingPointVote = require('./src/grading/point-vote.js');
+const HardReasons = require('./src/grading/hard-reasons.js');
 const RecheckResultReader = require('./src/grading/recheck-result-reader.js');
 const RecordsPackage = require('./src/records/package.js');
 const SiteAdapters = require('./src/site-adapters/index.js');
@@ -41,6 +42,13 @@ const siteOperationQueue = SiteOperationQueue.createQueue();
 
 let mainWindow = null;
 let gradingWin = null;
+// 周测后台采集子窗口：隐藏窗口里跑同一套渲染代码，只是不显示、不抢焦点、不刷新可见工作台。
+// 主窗口始终停在周测父任务上；子窗口的每次 IPC 只在子会话作用域内执行（见下方 ipcMain.handle 包装）。
+let weeklyBgWorker = null;
+let weeklyBgScopeSession = null;
+let weeklyBgJob = null;
+// 周测汇总只读缓存：会话 JSON 很大，未变化的文件不要每次轮询都重新解析。
+const _weeklyPlanSessionCache = new Map();
 // 静默模式：受控浏览器在后台运行，不显示、不抢焦点（教师回评改分用）
 let gradingSilent = false;
 // 老师用右下角悬浮按钮主动打开查看网站：保持原静默状态不变，
@@ -280,6 +288,28 @@ function adaptSiteCode(code) {
   swap('计划阅卷量|开始阅卷|分发阅卷量', t.taskList || '计划阅卷量|开始阅卷|分发阅卷量');
   return out;
 }
+// ---------- 周测后台采集子窗口：IPC 作用域包装 ----------
+// 必须在任何业务 handler 注册之前包住 ipcMain.handle。可见主窗口的请求完全走原逻辑；
+// 只有来自周测后台子窗口（weeklyBgWorker）的请求，才在“绑定到该子窗口的会话”作用域内执行，
+// 让 currentSession/saveSession/config/offline 路径全部落在后台当前题上。
+const __rawIpcMainHandle = ipcMain.handle.bind(ipcMain);
+const WEEKLY_BG_EXEMPT_CHANNELS = new Set(['weekly-bg-bind', 'weekly-bg-progress', 'weekly-bg-ready']);
+ipcMain.handle = function (channel, listener) {
+  return __rawIpcMainHandle(channel, (event, ...args) => {
+    const isWorker = !!(weeklyBgWorker && weeklyBgWorker.win && !weeklyBgWorker.win.isDestroyed()
+      && event && event.sender === weeklyBgWorker.win.webContents);
+    if (!isWorker || WEEKLY_BG_EXEMPT_CHANNELS.has(channel) || !weeklyBgScopeSession || !weeklyBgScopeSession.id) {
+      return listener(event, ...args);
+    }
+    let fresh = weeklyBgScopeSession;
+    try {
+      const onDisk = readJson(sessionPath(String(weeklyBgScopeSession.id)), null);
+      if (onDisk) fresh = onDisk;
+    } catch (e) {}
+    weeklyBgScopeSession = fresh;
+    return withSessionScope(fresh, () => withOfflinePaths(fresh, () => listener(event, ...args)));
+  });
+};
 ipcMain.handle('site-profile', () => ({ ok: true, profile: currentSiteProfile() }));
 const CURRENT_FILE = path.join(USER_DIR, 'current-session.json');
 
@@ -350,6 +380,119 @@ function activeOfflinePaths() {
     return offlinePathsForSession(null);
   }
 }
+// ---------- 周测后台采集子窗口：窗口、状态与 IPC ----------
+function sendToMainWindow(channel, payload) {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
+  } catch (e) {}
+}
+function weeklyBgPublicStatus() {
+  const job = weeklyBgJob;
+  if (!job) return { ok: true, running: false, parentId: '', hasJob: false, lanes: [], result: null, error: '' };
+  return { ok: true, running: !!job.running, parentId: job.parentId || '', hasJob: true, startedAt: job.startedAt || '',
+    lastProgress: job.lastProgress || null, lanes: Array.isArray(job.lanes) ? job.lanes : [], result: job.result || null,
+    done: !!job.done, error: job.error || '' };
+}
+async function ensureWeeklyBgWorker() {
+  if (weeklyBgWorker && weeklyBgWorker.win && !weeklyBgWorker.win.isDestroyed()) return weeklyBgWorker;
+  const win = new BrowserWindow({
+    show: false, width: 1000, height: 760, skipTaskbar: true,
+    title: '周测后台采集',
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, backgroundThrottling: false }
+  });
+  try { win.webContents.setBackgroundThrottling(false); } catch (e) {}
+  try { win.setMenu(null); } catch (e) {}
+  weeklyBgWorker = { win };
+  win.on('closed', () => {
+    if (weeklyBgWorker && weeklyBgWorker.win === win) {
+      weeklyBgWorker = null;
+      weeklyBgScopeSession = null;
+      if (weeklyBgJob && weeklyBgJob.running) {
+        weeklyBgJob.running = false;
+        weeklyBgJob.done = true;
+        weeklyBgJob.error = '周测后台窗口已关闭，进度已保住，可点主按钮继续';
+        sendToMainWindow('weekly-bg-done', { parentId: weeklyBgJob.parentId, result: { ok: false, error: weeklyBgJob.error } });
+      }
+    }
+  });
+  await win.loadFile(path.join(__dirname, 'src', 'index.html'), { query: { weeklyWorker: '1' } });
+  // 等渲染层脚本加载完并挂出后台入口
+  const deadline = Date.now() + 30000;
+  let ready = false;
+  while (Date.now() < deadline) {
+    try {
+      ready = await win.webContents.executeJavaScript('typeof window.__weeklyWorkerRun === "function"', true);
+    } catch (e) { ready = false; }
+    if (ready) break;
+    await new Promise(r => setTimeout(r, 120));
+  }
+  if (!ready) {
+    try { win.destroy(); } catch (e) {}
+    if (weeklyBgWorker && weeklyBgWorker.win === win) weeklyBgWorker = null;
+    throw new Error('周测后台采集窗口没有就绪');
+  }
+  return weeklyBgWorker;
+}
+__rawIpcMainHandle('weekly-bg-bind', (e, payload) => {
+  if (!weeklyBgWorker || !weeklyBgWorker.win || e.sender !== weeklyBgWorker.win.webContents) {
+    return { ok: false, error: 'not-worker' };
+  }
+  const id = String((payload && payload.sessionId) || payload || '').trim();
+  if (!id) { weeklyBgScopeSession = null; return { ok: true, sessionId: '' }; }
+  const s = readJson(sessionPath(id), null);
+  if (!s) return { ok: false, error: '未找到会话 ' + id };
+  weeklyBgScopeSession = s;
+  return { ok: true, sessionId: id };
+});
+__rawIpcMainHandle('weekly-bg-progress', (e, payload) => {
+  if (!weeklyBgWorker || !weeklyBgWorker.win || e.sender !== weeklyBgWorker.win.webContents) return { ok: false };
+  if (!weeklyBgJob) return { ok: false };
+  const p = (payload && typeof payload === 'object') ? { ...payload } : {};
+  delete p.session;
+  weeklyBgJob.lastProgress = p;
+  if (p.event === 'lane' || p.event === 'start' || p.event === 'create-child' || p.event === 'open-child' || p.event === 'child-done') {
+    weeklyBgJob.lanes.push({ event: p.event, lane: p.lane || 0, at: new Date().toISOString(), text: p.text || '' });
+    if (weeklyBgJob.lanes.length > 60) weeklyBgJob.lanes.shift();
+  }
+  sendToMainWindow('weekly-bg-progress', p);
+  return { ok: true };
+});
+__rawIpcMainHandle('weekly-bg-start', async (e, payload) => {
+  if (weeklyBgWorker && weeklyBgWorker.win && e.sender === weeklyBgWorker.win.webContents) return { ok: false, error: 'worker-cannot-start' };
+  const parentId = String((payload && payload.parentId) || '').trim();
+  const parent = parentId ? readJson(sessionPath(parentId), null) : null;
+  if (!parent) return { ok: false, error: '未找到周测父任务' };
+  const w = parent.config && parent.config.weekly;
+  if (!w || w.enabled !== true) return { ok: false, error: '当前不是周测父任务' };
+  if (weeklyBgJob && weeklyBgJob.running) {
+    if (weeklyBgJob.parentId === parentId) return { ok: true, alreadyRunning: true, parentId, status: weeklyBgPublicStatus() };
+    return { ok: false, error: '另一个周测后台采集还在运行' };
+  }
+  let worker = null;
+  try { worker = await ensureWeeklyBgWorker(); } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+  weeklyBgJob = {
+    running: true, parentId, startedAt: new Date().toISOString(), done: false,
+    error: '', result: null, lastProgress: null, lanes: []
+  };
+  sendToMainWindow('weekly-bg-progress', { event: 'start', parentId });
+  // 不阻塞 IPC 返回：后台真正在跑，主窗口用轮询/事件刷新
+  (async () => {
+    let res = null;
+    try {
+      res = await worker.win.webContents.executeJavaScript(`window.__weeklyWorkerRun(${JSON.stringify({ parentId })})`, true);
+    } catch (err) {
+      res = { ok: false, error: String((err && err.message) || err) };
+    }
+    const job = weeklyBgJob;
+    if (job && job.parentId === parentId) {
+      job.running = false; job.done = true; job.result = res || null;
+      job.error = (res && !res.ok && res.error) ? String(res.error) : '';
+    }
+    sendToMainWindow('weekly-bg-done', { parentId, result: res || null });
+  })();
+  return { ok: true, started: true, parentId, status: weeklyBgPublicStatus() };
+});
+__rawIpcMainHandle('weekly-bg-status', () => weeklyBgPublicStatus());
 const SHORTCUT_FLAG = path.join(USER_DIR, 'desktop-shortcut-created.flag');
 const SITES_FILE = path.join(USER_DIR, 'sites.json');
 const CRED_FILE = path.join(USER_DIR, 'site-credentials.json');
@@ -413,7 +556,7 @@ const ARCHIVE_BLOCKED_CHANNELS = new Set([
   'site-hide-window', 'site-show-window', 'site-embed-show', 'site-peek', 'site-read-paper',
   'site-read-status', 'site-click-task', 'site-goto-paper', 'site-read-assignment',
   // 归档只读时仍要看原卷，所以 session-image 只读取本地图片，不在封锁名单里。
-  'site-image', 'site-sync-tasklist', 'site-eval', 'site-capture',
+  'site-image', 'site-sync-tasklist', 'site-ensure-task-question', 'site-eval', 'site-capture',
   'site-fill-score', 'site-submit-score', 'site-wait-next', 'site-remember-logged',
   'confirm-grading-info', 'paper-refetch-images',
   // 会话写入 / 复核 / 离线代理：归档后成绩冻结，不再派活也不再改分
@@ -497,7 +640,7 @@ function writeOfflineRubricSource(cfg, s, opts) {
     scoreStep: cfg.scoreStep == null ? null : Number(cfg.scoreStep),
     text: sourceText,
     materials: sourceMaterials,
-    note: 'text 是软件带入本题的参考答案正文；并请以 materials 中 exists=true 的原始答案文件为准（PDF/图片看原版，文字 OCR 仅索引）。只提取当前题的标准答案/评分要点，不抄题干；仅当答案本身包含需要画图的图形时，从原答案裁剪对应图片。'
+    note: 'text 是软件带入本题的参考答案正文；并请以 materials 中 exists=true 的原始答案文件为准（PDF/图片看原版，文字 OCR 仅索引）。只提取当前题的标准答案要点和评分要点，不抄题干。原文中的【详解】【解析】【小问N详解】、解题思路、推导过程、原因说明等一律跳过，不得转述、摘录或写入 rubric.ai.json 的 text；标准答案本身必须保留。仅当答案本身包含需要画图的图形时，从原答案裁剪对应图片。'
   };
   const oldMeta = readJson(offlinePaths().rubricSourceFile, null);
   const sourceKey = JSON.stringify({ sid, questionNo, maxScore: meta.maxScore, step: meta.scoreStep, materials: sourceMaterials });
@@ -674,40 +817,54 @@ function ingestAiRubric(s) {
 
 let rubricAiTimer = null;
 const _weeklyRubricNotified = new Map();
+const _weeklyRubricAcceptedAll = new Map();
 // 周测子会话 ID 只在首次验收时从历史里找一次。之后只读这几份子会话，
 // 不再每秒把全部历史会话（几百 MB）连同图片重新读一遍。
 const _weeklyRubricChildren = new Map();
+let _lastWeeklyRubricPollAt = 0;
+const RUBRIC_AI_POLL_MS = 500;
+const WEEKLY_RUBRIC_POLL_MS = 500;
+const WEEKLY_RUBRIC_SETTLED_MS = 5000;
 function startRubricAiDaemon() {
   if (rubricAiTimer) return;
   rubricAiTimer = setInterval(() => {
     try {
       const s = currentSession();
-      // 周测父任务：逐题子会话的 rubric.ai.json 也在这个后台周期里自动验收（总控写进各自 offline 目录）。
-      // 只对前台打开的父任务轮询；验收成功会自动建好该题的 p1/batch.json 与 p1/instruction.md。
+      // 周测父任务：老师确认即生效。软件只负责尽快接收子会话的 rubric.ai.json 并生成判分清单。
+      // 逐题独立处理，后台采集不阻塞接收；全部题都接收完成后降到低频，避免无意义地反复读文件。
       if (s && s.config && s.config.weekly && s.config.weekly.enabled === true && !WeeklyMode.weeklyParentOf(s)) {
-        // 还没开始分发时没有周测子会话，绝不能为“空轮询”去读全部历史。
-        const wd = offlinePaths(s).weeklyDir;
-        if (!wd || !fs.existsSync(wd)) return;
-        const w = weeklyRubricSync(s);
-        if (w && w.ok && Array.isArray(w.lanes)) {
-          const fresh = [];
-          for (const x of w.lanes) {
-            if (!x || !x.accepted) continue;
-            const k = String(s.id) + '#' + String(x.no);
-            if (_weeklyRubricNotified.get(k) !== String(x.version || '')) { _weeklyRubricNotified.set(k, String(x.version || '')); fresh.push(x); }
-          }
-          if (fresh.length && mainWindow && !mainWindow.isDestroyed()) {
-            try { mainWindow.webContents.send('rubric-ai-updated', { weekly: true, count: fresh.length, nos: fresh.map(x => x.no) }); } catch (e2) {}
+        const nowRubric = Date.now();
+        const settled = _weeklyRubricAcceptedAll.get(String(s.id || '')) === true;
+        if (nowRubric - _lastWeeklyRubricPollAt >= (settled ? WEEKLY_RUBRIC_SETTLED_MS : WEEKLY_RUBRIC_POLL_MS)) {
+          _lastWeeklyRubricPollAt = nowRubric;
+          const wd = offlinePaths(s).weeklyDir;
+          if (wd && fs.existsSync(wd)) {
+            const w = weeklyRubricSync(s);
+            if (w && w.ok && Array.isArray(w.lanes)) {
+              _weeklyRubricAcceptedAll.set(String(s.id || ''), w.lanes.length > 0 && w.lanes.every(x => x && x.accepted));
+              const fresh = [];
+              for (const x of w.lanes) {
+                if (!x || !x.accepted) continue;
+                const k = String(s.id) + '#' + String(x.no);
+                if (_weeklyRubricNotified.get(k) !== String(x.version || '')) { _weeklyRubricNotified.set(k, String(x.version || '')); fresh.push(x); }
+              }
+              if (fresh.length && mainWindow && !mainWindow.isDestroyed()) {
+                try { mainWindow.webContents.send('rubric-ai-updated', { weekly: true, count: fresh.length, nos: fresh.map(x => x.no) }); } catch (e2) {}
+              }
+            }
           }
         }
       }
+      // 周测父任务是五道子题的汇总器，不自己消费主离线目录的 rubric.ai.json。
+      // rubric 验收由上面的 weeklyRubricSync 在子会话里完成，这里别再每秒重复 ingest 父任务。
+      if (s && s.config && s.config.weekly && s.config.weekly.enabled === true && !WeeklyMode.weeklyParentOf(s)) return;
       if (!s || s.archived || s.phase === 'done' || !offlineEnabled(s.config || {})) return;
       const r = ingestAiRubric(s);
       if (r && r.accepted && mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('rubric-ai-updated', { version: r.version, images: r.images.length, total: r.total });
       }
     } catch (e) { console.error('[AI答案接收]', e && e.message || e); }
-  }, 1000);
+  }, RUBRIC_AI_POLL_MS);
 }
 function offlinePartDir(k) { return path.join(offlinePaths().root, 'p' + Math.max(1, Math.min(LANE_MAX, Number(k) || 1))); } // 接力换路：p1~p32 动态目录
 function offlineResultFile(k) { return path.join(offlinePartDir(k), 'result.jsonl'); }
@@ -1417,7 +1574,8 @@ function writeOfflineClassifyTasks(s) {
     // 作为建议喂给分类子代理，子代理看图确认/修正（归属错了就改），保证每卷都被处理、也更快。
     // 展示层仍以子代理结果为准（见 mergedClassifySections），粗分不直接进分组卡。
     const coarseMap = new Map();
-    const coarseSecs = classifySections(s.records) || [];
+    const sourcePool = (s.records || []).filter(r => isClassifySourceRec(s, r));
+    const coarseSecs = classifySections(sourcePool) || [];
     for (const sec of coarseSecs) {
       for (const g of (sec.groups || [])) {
         for (const c of (g.cells || [])) {
@@ -1433,8 +1591,7 @@ function writeOfflineClassifyTasks(s) {
         }
       }
     }
-    const items = s.records
-      .filter(isClassifyPoolRec)
+    const items = sourcePool
       .map(r => ({
         no: String(r.no),
         score: Number(localFinalScoreOf(r)),
@@ -1482,18 +1639,67 @@ function writeOfflineClassifyTasks(s) {
 function offlineClassifyGroupRows() {
   const rows = readJsonl(offlineClassifyResultFile());
   for (let k = 1; k <= LANE_MAX; k++) rows.push(...readJsonl(offlineLaneClassifyResultFile(k)));
-  return rows.filter(x => x && String(x.kind || '') !== 'recheck' && x.nos && Array.isArray(x.nos));
+  // 真二评/三评也是评分代理：复核后能定分的卷，同样由该路直接交同类分组。
+  // 文件放在复核路自己的目录，并用本路 batch.json 的 createdAt + 卷号绑定，
+  // 避免把上一批复核留下的旧分类误挂到这一批刚转成普通卷的记录上。
+  for (let k = 1; k <= LANE_MAX; k++) {
+    const f = laneFiles('recheck', k);
+    const batch = readJson(f.batch, null);
+    const batchAt = String((batch && batch.createdAt) || '');
+    if (!batch || !batch.second || !batchAt) continue;
+    const allowed = new Set((Array.isArray(batch.items) ? batch.items : [])
+      .map(it => String((it && it.no) || '')).filter(Boolean));
+    if (!allowed.size) continue;
+    let parsed;
+    try {
+      const st = fs.statSync(path.join(f.dir, 'classify.jsonl'));
+      if (!st.isFile() || st.size > 20 * 1024 * 1024) continue;
+      parsed = RecheckResultReader.parseResultRows(fs.readFileSync(path.join(f.dir, 'classify.jsonl'), 'utf8'));
+    } catch (e) { continue; }
+    for (const x of (parsed && parsed.rows) || []) {
+      if (!x || typeof x !== 'object' || String(x.createdAt || '') !== batchAt) continue;
+      const seed = String(x.seedNo || '');
+      const nos = Array.isArray(x.nos) ? x.nos.map(n => String(n || '')).filter(Boolean) : [];
+      if (!allowed.has(seed) || !nos.length || nos.some(n => !allowed.has(n)) || !nos.includes(seed)) continue;
+      rows.push({ ...x, source: 'grading-agent-recheck' });
+    }
+  }
+  return rows.filter(x => x && String(x.kind || '') !== 'recheck' && x.nos && Array.isArray(x.nos)
+    && !['hard', 'tail'].includes(String(x.bucket || '')));
+}
+// 老师 2027-01-01：同类卷不再由软件按分数兜底分组。判分子代理判完后直接交
+// pK/classify.jsonl；难卷、尾卷由软件按任务事实单列，不混进任何普通得分点的同类组。
+function classifyWasSecondReviewed(r) {
+  if (!r) return false;
+  return r.secondReview === true || r.secondReviewed === true
+    || !!(r.pointReview && r.pointReview.second)
+    || /^(二评|三评)/.test(String(r.offlineResolvedBy || ''));
+}
+function classifyIsTailRecord(r) {
+  if (!r) return false;
+  return !!(r.tailDirect === true || r.tailPred === true || r.tailConfirm === true
+    || /^尾卷(?:-|$)/.test(String(r.no || '')));
+}
+function classifySpecialBucket(r) {
+  if (!r || !r.no) return '';
+  if (classifyWasSecondReviewed(r)) return '';
+  if (classifyIsTailRecord(r)) return 'tail';
+  if (isHardPaper(r)) return 'hard';
+  return '';
 }
 // 覆盖按「当前待归类卷号是否已出现在有效结果组」计算。tasksAt 只提示分组新旧，
 // 不把历史已完成的卷清零；只有条目分数/意见改变时由分类路在后台更新分组。
 function classifyCoverageOf(s) {
-  const pool = ((s && s.records) || []).filter(isClassifyPoolRec);
+  const pool = ((s && s.records) || []).filter(r => isClassifySourceRec(s, r));
   const tasks = readJson(offlineClassifyTasksFile(), null);
   const wantedNos = new Set((Array.isArray(tasks && tasks.items) ? tasks.items : [])
     .map(x => String((x && x.no) || '')).filter(Boolean));
   const have = new Set();
   for (const x of offlineClassifyGroupRows()) {
     for (const n of (Array.isArray(x && x.nos) ? x.nos : [])) have.add(String(n));
+  }
+  for (const r of pool) {
+    if (classifySpecialBucket(r)) have.add(String(r.no || ''));
   }
   // 分母用已经写给分类路的任务清单；空白卷、判不了卷由写清单时统一排除。
   // 若尚未落盘清单，才退回当前本地已出分池，避免界面凭空显示 0/0 或满进度。
@@ -1525,14 +1731,42 @@ function classifyAgentGroupFor(seedNo, sess) {
 // 未给分归类视图优先吃子代理看图分组：老师 09:50 指出「软件先分再 AI 复核准确率不够」。
 // 子代理给的是 {seedNo,nos,pointIds,why}；这里按得分点分区、按「同一根因 + 该点得分」拆组，
 // 保证一张卡片里分数一致，同时保留软件本地 classifySections 做兜底。
+function classifyPointsOf(rec) {
+  if (!rec) return [];
+  const pts = recPoints(rec);
+  if (pts.length) return pts;
+  return Array.isArray(rec.offlineRawPoints) ? rec.offlineRawPoints : [];
+}
+// 周测逐点结果可能来自多轮重判，旧子代理未落盘 classify/result.jsonl。
+// 没有正式分组文件时，不冒充 AI 语义分组：按「得分点 + 实得分」建立可回查的同类卷分组，
+// 保证每份卷都能在同类卷视图中被找到，后续有正式分组时仍优先使用正式结果。
+function deriveScoreClassifyRows(s, ungraded) {
+  const secs = new Map();
+  for (const rec of (ungraded || [])) {
+    const pts = classifyPointsOf(rec);
+    for (const p of pts) {
+      if (!p || p.id == null || p.got == null) continue;
+      const id = String(p.id);
+      const got = Number(p.got);
+      if (!Number.isFinite(got)) continue;
+      const max = p.max == null ? '' : String(p.max);
+      const key = id + '|' + max + '|' + got;
+      if (!secs.has(key)) secs.set(key, { pointId: id, max, got, nos: [] });
+      secs.get(key).nos.push(String(rec.no));
+    }
+  }
+  return [...secs.values()].map(x => ({
+    kind: 'classify', seedNo: x.nos[0], nos: x.nos, pointIds: [x.pointId],
+    why: `得${x.got}分${x.max !== '' ? `（满分${x.max}）` : ''}`,
+    source: 'classify-score', tasksAt: new Date().toISOString()
+  }));
+}
 function classifyAgentSections(s, ungraded) {
   const tasks = readJson(offlineClassifyTasksFile(), null);
-  const tasksAt = tasks && tasks.at ? String(tasks.at) : '';
-  if (!tasksAt) return [];
-  // 老师 15:43：快照每录一份就刷新，AI 结果常慢 2~3 分钟。
-  // 旧错了——只要 tasksAt 不一致就整个退回本地；现在用最新 AI 分组并标 stale。
+  let tasksAt = tasks && tasks.at ? String(tasks.at) : '';
+  // 只接收子代理交来的分组。软件不再按分数伪造同类卷；pK/classify.jsonl
+  // 本身就是结果，不要求另有一份独立分类器的 tasks.json。
   const rows = offlineClassifyGroupRows();
-  if (!rows.length) return [];
   const byGroup = new Map();
   for (const x of rows) {
     const seed = String(x.seedNo || '');
@@ -1541,7 +1775,8 @@ function classifyAgentSections(s, ungraded) {
     // 否则只保留最后一组，页面上「得分点1」会消失。按 seed + pointIds + why 归并。
     const pids = (Array.isArray(x.pointIds) ? x.pointIds : []).map(String).join(',');
     const key = seed + '|' + pids + '|' + String(x.why || '');
-    const row = { ...x, stale: !!tasksAt && String(x.tasksAt || '') !== tasksAt };
+    const row = { ...x, stale: !!tasksAt && !['classify-score', 'grading-agent'].includes(String(x.source || ''))
+      && !!x.tasksAt && String(x.tasksAt) !== tasksAt };
     byGroup.set(key, row);   // 同一组以最后一行（最新一轮）为准
   }
   const recByNo = new Map((ungraded || []).map(r => [String(r.no), r]));
@@ -1561,13 +1796,14 @@ function classifyAgentSections(s, ungraded) {
         const no = String(noRaw || '');
         const rec = recByNo.get(no);
         if (!rec) continue;
-        const pt = recPoints(rec).find(p => String(p.id || '') === pid) || null;
+        if (classifySpecialBucket(rec)) continue;
+        const pt = classifyPointsOf(rec).find(p => String(p.id || '') === pid) || null;
         if (!pt || pt.got == null) continue;
         const scoreKey = String(pt.got);
         const groupKey = why + '|s' + scoreKey;
         if (!S.groups.has(groupKey)) S.groups.set(groupKey, {
           key: groupKey, pointScore: scoreKey, label: why,
-          source: x.stale ? 'classify-agent-stale' : 'classify-agent',
+          source: x.source === 'classify-score' ? 'classify-score' : (x.stale ? 'classify-agent-stale' : 'classify-agent'),
           count: 0, scores: {}, zero: 0, done: 0, recheck: 0, full: 0,
           maxSeen: {}, nos: [], _allNos: new Set(), sampleNo: no, sampleText: String(pt.why || '').slice(0, 60)
         });
@@ -1605,7 +1841,59 @@ function classifyAgentSections(s, ungraded) {
     const total = groups.reduce((a, g) => a + g.count, 0);
     if (groups.length) out.push({ k: sec.k, name: sec.name, hint: sec.hint || '', total, groupCount: groups.length, groups });
   });
-  return out;
+  // 难卷、尾卷各自成区。它们不是“某个得分点的同类写法”，不能用软件粗分或
+  // 普通得分点卡代替；同一区内按整卷得分再分卡，方便回查原卷和教师定分。
+  const specialNos = { hard: [], tail: [] };
+  for (const r of (ungraded || [])) {
+    const bucket = classifySpecialBucket(r);
+    if (bucket) specialNos[bucket].push(r);
+  }
+  const specialSec = (bucket, name, hint) => {
+    const recs = specialNos[bucket] || [];
+    if (!recs.length) return null;
+    const buckets = new Map();
+    for (const r of recs) {
+      const score = localFinalScoreOf(r);
+      if (score == null || !Number.isFinite(Number(score))) continue;
+      const scoreKey = String(Number(score));
+      if (!buckets.has(scoreKey)) buckets.set(scoreKey, {
+        key: bucket + '|s' + scoreKey, pointScore: scoreKey, label: name,
+        source: 'grading-agent', bucket, scoreKind: 'paper',
+        count: 0, scores: {}, zero: 0, done: 0, recheck: 0, full: 0,
+        maxSeen: {}, nos: [], _allNos: new Set(), sampleNo: String(r.no || ''),
+        sampleText: String(r.teacherComment || r.teacherReason || r.offlineDoubt || r.offlineWhy || '').slice(0, 80)
+      });
+      const g = buckets.get(scoreKey);
+      g.count++;
+      g.scores[scoreKey] = (g.scores[scoreKey] || 0) + 1;
+      if (Number(score) === 0) g.zero++;
+      if (r.maxScore != null && Number(score) >= Number(r.maxScore)) g.full++;
+      if (r.maxScore != null) g.maxSeen[String(r.maxScore)] = (g.maxSeen[String(r.maxScore)] || 0) + 1;
+      if (r.allReviewed) g.done++;
+      if (r.needsRecheck) g.recheck++;
+      if (g.nos.length < 120) g.nos.push(String(r.no || ''));
+      g._allNos.add(String(r.no || ''));
+    }
+    const groups = [...buckets.values()].map(g => {
+      const maxPoint = Object.entries(g.maxSeen).sort((a, b) => b[1] - a[1])[0];
+      const card = {
+        key: g.key, pointScore: g.pointScore, label: g.label, source: g.source,
+        bucket: g.bucket, scoreKind: g.scoreKind,
+        count: g.count, scores: g.scores, zero: g.zero, done: g.done, recheck: g.recheck,
+        pointMax: maxPoint ? Number(maxPoint[0]) : null,
+        inconsistent: false, minorityScore: null, minority: 0, minorityNos: [], blankScored: 0,
+        sampleNo: g.sampleNo, sampleText: g.sampleText, nos: g.nos
+      };
+      Object.defineProperty(card, '_allNos', { value: g._allNos, enumerable: false });
+      return card;
+    }).sort((a, b) => (b.count - a.count) || (Number(b.pointScore) - Number(a.pointScore)));
+    if (!groups.length) return null;
+    return { k: bucket.toUpperCase(), name, hint, bucket, scoreKind: 'paper',
+      total: groups.reduce((a, g) => a + g.count, 0), groupCount: groups.length, groups };
+  };
+  const hardSec = specialSec('hard', '难卷', '字迹、涂改或评分标准有歧义，需老师定分；不并入普通得分点同类卷');
+  const tailSec = specialSec('tail', '尾卷', '每题保留的尾卷；单独列示，不并入普通得分点同类卷');
+  return [hardSec, tailSec].filter(Boolean).concat(out);
 }
 // 老师 2026-11-30 23:41「到尾卷，改卷子代理可以去接红框子代理的工作」：
 // 进尾卷后评分路没有判分活了，转去接红框。handoff.txt = 转岗信号（不是收工）：
@@ -1622,7 +1910,7 @@ function offlineHardLaneFile(k) { return path.join(offlinePartDir(k), 'hard-queu
 // 否则新一轮同样的卷会被误判成「已经写过卡」而漏派。
 let _hardCardSeen = new Set();
 function resetHardCardSeen() { _hardCardSeen = new Set(); }
-function writeHardCard(r, why, at) {
+function writeHardCard(r, why, at, judgeWhy) {
   try {
     fs.mkdirSync(offlinePaths().hardDir, { recursive: true });
     const pt = (recPoints(r)[0] || {});
@@ -1638,7 +1926,10 @@ function writeHardCard(r, why, at) {
       max: pt.max == null ? null : Number(pt.max),
       got: pt.got == null ? null : Number(pt.got),
       candidates: [0, pt.max == null ? 1 : Number(pt.max)],
-      why: String(why || r.offlineDoubt || '').slice(0, 200),
+      // why 保留给旧读取方，语义仍是“难卷卡点”；judgeWhy 单独保存逐点判分理由，绝不混写。
+      why: String(why || r.offlineHardWhy || r.offlineDoubt || '').slice(0, 200),
+      hardWhy: String(r.offlineHardWhy || why || '').slice(0, 200),
+      judgeWhy: String(judgeWhy || r.offlineJudgeWhy || r.offlineWhy || '').slice(0, 300),
       image: offlineClassifyImagePath(String(r.no)),
       paperTitle: String(r.paperTitle || ''),
       ruleKey: String(r.ruleKey || ''), ruleRev: String(r.ruleRev || ''),
@@ -2014,7 +2305,7 @@ function ensureOfflineRubric(cfg, lanes, sessionOverride) {
       + 'why 不超过 60 字，别复述评分标准原文；'
       + 'points 按评分标准写清每个给分点的 got/max（这是软件归类和找同类卷的依据，别省）。'
       + '红框标注已交给独立的标注子代理：评分结果里不要再写 annotations，也不要为了画框多跑工具。'
-      + '判不了就 decidable=false + doubt 写清卡在哪 —— 软件会把这份交回老师，绝不替你猜。'
+      + '判不了就 decidable=false，同时写 why（判分理由：逐点说明看得清的作答如何给/扣分、哪点受阻）和 doubt（难卷理由：具体写清哪一问答/哪一空因涂改、截断、字迹或标准歧义不能唯一判分）；两项缺一不可、不能相同或互相复制。软件会把这份交回老师，绝不替你猜。'
   };
   const old = readJson(offlinePaths().rubricFile, null);
   const same = old && old.rubric === want.rubric && old.maxScore === want.maxScore
@@ -2557,15 +2848,12 @@ function buildOfflineWakeInstruction(cfg) {
   // F331：红框路 + 分类路加回（老师选"现在就派常驻红框+分类、保留轮询"）——
   // 评分路是静态判完为止；红框/分类是常驻轮询、边判边画/归类，两者并行不冲突。
   const annotationPrompt = buildAnnotationInstruction(cfg);
-  const classifyPrompt = buildClassifyInstruction(cfg);
   const extraPrompts = [
     `### 红框标注子代理（Agent 参数：name="annotate"，subagent_type="general-purpose"，run_in_background=true）`,
-    '```text', annotationPrompt, '```', '',
-    `### 同类卷分类子代理（Agent 参数：name="classify"，subagent_type="general-purpose"，run_in_background=true）`,
-    '```text', classifyPrompt, '```'
+    '```text', annotationPrompt, '```'
   ].join('\n');
   const full = [
-    `你是我的 AI 阅卷助手【离线 ${lanes} 路评分 + 1 红框 + 1 分类 总控】。这是新会话。`,
+    `你是我的 AI 阅卷助手【离线 ${lanes} 路评分 + 1 红框 总控】。这是新会话。`,
     '',
     '【第一步·先核对原始答案，并请老师在 WB 会话里确认】',
     `1. 先读 ${root}/rubric-source.json：里面有当前会话、当前题号、满分，以及老师上传的原始答案材料（rubric/answer）。以 exists=true 的原始 PDF/图片为准，别信软件 OCR 的排版或结论。`,
@@ -2584,17 +2872,17 @@ function buildOfflineWakeInstruction(cfg) {
     '- 每个子代理只读自己那一路的 batch.json，把 items 全判完、写 result.jsonl，然后收工退出。',
     '- 没有派活、换班、接力、wake、relay、stop 这些环节——别去找、别去写、别照旧指令那套等活。',
     '- 软件会每5秒自动读各路 result.jsonl 录入分数，你不用管回评/提交/改分。',
-    '- 另外派 1 路红框标注 + 1 路分类：这两个是常驻轮询、跟着评分结果边判边画/归类，和评分路并行。',
+    '- 另外派 1 路红框标注：常驻轮询、跟着评分结果边判边画，和评分路并行。同类卷由各评分路判完后直接分类并写 pK/classify.jsonl，不再另派分类子代理。',
     '',
     '【老师已确认且 rubric-accepted.json 成功后立刻做】',
     `0. **第一件事：写 ${proxy}/start.flag（内容任意，例如当前时间）**——这是软件启动批改态的信号，软件收到后才开始等结果、录入分数、回评写网站。不写这个软件就不动。写完再派子代理。`,
-    `1. 用 Agent 工具在**同一条消息里并行发起 ${lanes + 2} 个调用**（不要等第一个返回再发第二个，不要只起一路）：`,
+    `1. 用 Agent 工具在**同一条消息里并行发起 ${lanes + 1} 个调用**（不要等第一个返回再发第二个，不要只起一路）：`,
     '   - subagent_type: "general-purpose"',
-    `   - name: "lane-1" ～ "lane-${lanes}" + "annotate" + "classify"，每个名字只用一次`,
+    `   - name: "lane-1" ～ "lane-${lanes}" + "annotate"，每个名字只用一次`,
     '   - run_in_background: true',
     '   - prompt: 下方对应那一路的指令整段原文，一个字不要改（尤其路号和目录）。',
-    `2. 派完回一句「${lanes} 路评分 + 红框 + 分类子代理已启动」，然后结束回合。`,
-    '3. 主会话不判卷、不写 result、不轮询、不找活——评分路判完自己收工，红框/分类常驻跟软件信号收工。',
+    `2. 派完回一句「${lanes} 路评分 + 红框子代理已启动」，然后结束回合。`,
+    '3. 主会话不判卷、不写 result、不轮询、不找活——评分路判完并交完分类后自己收工，红框常驻跟软件信号收工。',
     '',
     '—— 以下是要原样交给各子代理的 prompt ——',
     '',
@@ -2603,9 +2891,9 @@ function buildOfflineWakeInstruction(cfg) {
   // 完整指令（含各路 prompt 原文）落盘：主控读这个文件，派活时直接取第 k 路原文。
   try { fs.writeFileSync(file, full + '\n', 'utf8'); } catch (e) {}
   return [
-    `你是我的 AI 阅卷助手【离线 ${lanes} 路评分 + 红框 + 分类 总控】。请**新建一个 WorkBuddy 会话**执行本任务（不要复用旧会话）。`,
+    `你是我的 AI 阅卷助手【离线 ${lanes} 路评分 + 红框 总控】。请**新建一个 WorkBuddy 会话**执行本任务（不要复用旧会话）。`,
     `先读指令文件：${file}（${Math.max(1, Math.round(full.length / 1024))}KB），严格照做。收到后立刻读 ${root}/rubric-source.json 的原始答案，先在 WB 会话把本题标准答案和评分要点发给老师核对确认。**老师确认前不要写 ${root}/rubric.ai.json、不要派子代理、不要写 start.flag**；软件本身不会再让老师确认。`,
-    `老师确认后，才按文件第一步写 ${root}/rubric.ai.json（仅答案有图形时附 ${root}/rubric-assets/ 的原答案裁图）。看到 ${root}/rubric-accepted.json 成功且 version 对上后，在同一条消息里并行派 ${lanes + 2} 路子代理：${lanes} 路评分（各读 ${root}/pK/batch.json 判完为止）+ 1 路红框 + 1 路分类（常驻轮询）。prompt 取文件里对应那一路的原文。`,
+    `老师确认后，才按文件第一步写 ${root}/rubric.ai.json（仅答案有图形时附 ${root}/rubric-assets/ 的原答案裁图）。看到 ${root}/rubric-accepted.json 成功且 version 对上后，在同一条消息里并行派 ${lanes + 1} 路子代理：${lanes} 路评分（各读 ${root}/pK/batch.json 判完并交完同类分组为止）+ 1 路红框（常驻轮询）。不再另派分类子代理；同类卷由评分路直接写 pK/classify.jsonl 交给软件。prompt 取文件里对应那一路的原文。`,
     `软件自动接收后**第一步先写 ${proxy}/start.flag**（软件启动信号），再派子代理——不写软件不会录结果；其余照文件做。若 rubric-error.json 报错（例如裁图路径/分值/JSON），立即修正重交，不要跳过。`
   ].join('\n');
 }
@@ -2623,7 +2911,8 @@ const GRADE_PRECISION_RULES_LINES = [
   '- 逐字核对否定词、限定词、箭头和因果方向。“不能/无需/减少/防止……”若使结论与标准相反，即使含有关键词也不得分；只把词抄到卷面不能证明理解。',
   '- 涂改、划线、覆盖处只认最终可辨认的作答；划掉的旧答案和看不清的字不能当得分依据。',
   '- 每条 why 必须与 got 一致：正分只写学生实际写出的正确依据；零分只写缺失、未答或错误之处。标准原文只是评分依据，不是学生的答案；不得把标准原句复制成学生答案。',
-  '- 输出前逐点复算：本题号是否对位 → 每个正分是否有卷面依据 → 该点标准要求是否全部满足 → 逐点 got 加总是否等于 score。任一项拿不准就 decidable=false 交老师，不得用“宽松”名义把没有依据的答案算得分。'
+  '- 输出前逐点复算：本题号是否对位 → 每个正分是否有卷面依据 → 该点标准要求是否全部满足 → 逐点 got 加总是否等于 score。任一项拿不准就 decidable=false 交老师，不得用“宽松”名义把没有依据的答案算得分。',
+  '- 凡判不了（decidable=false）必须同时写 why（判分理由：逐点说明能看清的作答、可暂判的分值及卡在哪一点）和 doubt（难卷理由：具体指出哪一问哪一空因涂改、截断、字迹不清或标准歧义不能唯一判分）。两项缺一不可、不能相同或互相复制；只写一句“看不清”不合格。'
 ];
 
 function buildRecheckInstruction(cfg, lane) {
@@ -2655,9 +2944,14 @@ function buildRecheckInstruction(cfg, lane) {
       '3.3 旧版“只报一个 point 的改分”已停用：二评不能输出旧式单点 {"point":{"id":...}} 代替完整票，也不得给裸总分。硬约束仍是新总分必须严格等于修改后全部点 got 的总和；现在更严：报告 score 必须等于完整 points 的 got 合计并通过契约（步长/范围/满点和）。',
       '4. result.json 每份必须一行，createdAt 原样抄 batch.json：',
       '   - 能判：{"no":"卷号","decidable":true,"score":各点got合计,"points":[{"id":"得分点1","max":2,"got":1,"why":"学生该点实际答案简述（不写得几分/不得分）"},...],"why":"整卷40字内","doubt":""}。',
-      '   - 判不了：{"no":"卷号","decidable":false,"score":null,"points":null,"why":"卡点40字内","doubt":"卡在哪"}。',
+      '   - 判不了：必须同时写两份不同理由，格式 {"no":"卷号","decidable":false,"score":null,"points":null,"why":"判分理由：逐点说明看清的作答如何给/扣分、哪点因卡点不能定分","doubt":"难卷理由：具体指出哪一问哪一空是涂改、截断、字迹不清或标准歧义及原因"}。why 和 doubt 缺任何一项、相同或互相复制，软件会拒收。',
       '   - 即使整卷结论与一评总分相同，也必须写完整 points/why，不能只报原分；软件会逐点比较，同向量各点已有两票则直接结案，仅分歧点要三评再投。',
       '5. 每判完几份就整体重写一次完整 result.json（已判的都带上），软件边读边应用。全部判完回「复核完成：可判N份、判不了M份」。',
+      '6. 【同类卷分类｜本批明确是二评，必须由你直接交给软件】每判完一份能定分的卷，就按你这次复核后的完整逐点票，把同一得分点的同类写法归类 append 到 ' + dir + '/classify.jsonl（一行一组），createdAt 原样抄 batch.json：',
+      '   {"kind":"classify","createdAt":"batch.json的createdAt","seedNo":"卷号","nos":["卷号","同组卷号"],"pointIds":["得分点1"],"why":"≤20字说明这一组共同的作答特点"}',
+      '   - 每个可判卷的每个得分点至少交一组，组内必须包含它自己；同一得分点按「学生真实作答+是否得分」重新看图归类，不要按分数一刀切，也不要把不同得分点的卷混在一组。',
+      '   - 只归入本批真实同类卷；本批不足同类就只交含自己的一行。不要读取/拉入旧批次或历史卷来凑组，不写 hard、tail 或 recheck 分类，明确二评的卷全部按普通得分点组交。',
+      '   - 判不了的卷不交分类；不擅自给网站改分、不重跑一评。分类与 result.json 是两份交付，别只写其中一份。',
     ] : [
       '3. 逐份判断，只看老师指出的那个得分点：这份卷在这个点上的写法，是不是和 opinion / cases 说的那种问题一样。',
       '3.1 顺手把这个得分点的状态回填掉（历史卷没有记录，只靠你这一次看原卷补）：',
@@ -2667,7 +2961,7 @@ function buildRecheckInstruction(cfg, lane) {
       '4. 判完把结果写回同目录 result.json（老师 2026-12-06 定：只输出不同意见）：',
       '   - **同判（你复核后认为原分对）**：只写一行极简的 {"no":"卷号","decidable":true,"score":原分,"why":"","doubt":""}——这行只是告诉软件"这份核过了、同判"。',
       '   - **改分**：写 {"no":"卷号","decidable":true,"score":新总分,"why":"40字内","doubt":"","point":{"id":"原判points里的唯一id","max":该点原满分,"got":改后该点得分}}。只改意见针对的那一个点，其他点的 max/got 原样不动；新总分必须严格等于修改后全部点 got 的总和。不得把单点分当整卷总分；没有结构化点或改点后总分不等于逐点合计，软件会退回老师。',
-      '   - **判不了**：写 {"no":"卷号","decidable":false,"score":null,"why":"40字内","doubt":"卡点","point":{...可省略}}。',
+      '   - **判不了**：写 {"no":"卷号","decidable":false,"score":null,"why":"判分理由：逐点说明看清的作答如何给/扣分、哪点因卡点不能定分","doubt":"难卷理由：具体指出哪一问哪一空是涂改、截断、字迹不清或标准歧义及原因","point":{...可省略}}。两份理由必填且不能相同。',
       '   - 每份卷都必须有一行（同判也要写极简行），否则软件会当成"没判"反复补派。createdAt 原样抄 batch.json 的。',
       '5. 每判完几份就整体重写一次 result.json（已判的都要带上，不要漏）。软件会边读边应用，判多少显示多少。',
       '全部判完后再写一次完整结果，然后在对话里回一句「复核完成：可判 N 份、判不了 M 份」。',
@@ -2679,7 +2973,7 @@ function buildRecheckInstruction(cfg, lane) {
     '- 字迹/涂改看不清，无法确认学生到底写了什么；',
     '- 写法正好卡在两种判法之间，老师的口径没覆盖；',
     '- 评分标准本身在这一处有歧义。',
-    '判不了就 score=null，并在 doubt 里写清卡在哪。宁可交回老师，也不要猜一个分。',
+    '判不了就 score=null，同时写 why（判分理由：逐点说明能看清的作答、可暂判的分值及哪点受阻）和 doubt（难卷理由：具体写清哪一问哪一空因涂改、截断、字迹或标准歧义不能唯一判分）。两份理由缺一不可，不能用同一句话互相复制。宁可交回老师，也不要猜一个分。',
     '',
     '【硬约束】',
     '- 只依据 batch.json 里的 rubric、cases 与卷面证据；二评对全卷全部点独立重评，日常复核按老师意见定位。不自拟标准、不改分值和给分点。',
@@ -2698,8 +2992,8 @@ function buildRecheckInstruction(cfg, lane) {
     '   规则：一个得分点一个框、所有框 score 相加等于该卷新分数；标签只写「得分点N·X分」，不写学生原话；看不准写空数组。',
     `   结果 append 到 ${annotDir}/result.jsonl，每行带 redrawAt 或来源标记（说明是复核改分后重画）。`,
     secondMode
-      ? `4. 画完（或本来没有要重画）再做【三评逐点独立票】：凡二评中任一得分点与一评不同的卷（或二评判不了的卷），重新看原卷和 rubric，作为第三评对全部得分点重新给 got/依据，不是给裸总分。注意：三票分别是一评、二评、这次再评；每点取三票中相同值的多数（至少2票），不是三个总分比大小。把再评写到 ${dir}/third.json：{"createdAt":"batch.json的createdAt","items":[{"no":"卷号","score":各点got合计,"points":[完整逐点票，每点id/max/got/why],"why":"20字内","decidable":true}]}。即使会维持一评或二评的结论，也必须完整投票；没有足够依据写 {"no","score":null,"points":null,"decidable":false,"why":"..."}。只写二评有分歧/判不了的卷，不写所有点已一致同判的卷。`
-      : `4. 画完（或本来就没有要重画的）再做【异议卷再评】（老师 2026-12-06 定：三评不独立、在二评内完成）：你这份里凡是「改了分」或「判不了」的卷（和原判 aiScore 不一致的），再评一次——重新看原卷图、按 rubric 独立给一个分，作为第三意见。把再评意见写到 ${dir}/third.json（格式 {"createdAt":"batch.json的createdAt","items":[{"no":"卷号","score":数字,"why":"20字内","decidable":true}]}）：只写异议卷、同判的不写；软件会自动把一评分+二评分+你的再评分凑成 3 个意见取多数。判不了的写 {"no","score":null,"decidable":false} 交老师。`,
+      ? `4. 画完（或本来就没有要重画的）再做【三评逐点独立票】：凡二评中任一得分点与一评不同的卷（或二评判不了的卷），重新看原卷和 rubric，作为第三评对全部得分点重新给 got/依据，不是给裸总分。注意：三票分别是一评、二评、这次再评；每点取三票中相同值的多数（至少2票），不是三个总分比大小。把再评写到 ${dir}/third.json：{"createdAt":"batch.json的createdAt","items":[{"no":"卷号","score":各点got合计,"points":[完整逐点票，每点id/max/got/why],"why":"20字内","decidable":true}]}。即使会维持一评或二评的结论，也必须完整投票；没有足够依据写 {"no","score":null,"points":null,"decidable":false,"why":"判分理由：逐点说明能确认的作答及暂判依据","doubt":"难卷理由：具体指出卡在哪一空、什么妨碍唯一判分"}，两份理由必填且不可相同。只写二评有分歧/判不了的卷，不写所有点已一致同判的卷。`
+      : `4. 画完（或本来就没有要重画的）再做【异议卷再评】（老师 2026-12-06 定：三评不独立、在二评内完成）：你这份里凡是「改了分」或「判不了」的卷（和原判 aiScore 不一致的），再评一次——重新看原卷图、按 rubric 独立给一个分，作为第三意见。把再评意见写到 ${dir}/third.json（格式 {"createdAt":"batch.json的createdAt","items":[{"no":"卷号","score":数字,"why":"20字内","decidable":true}]}）：只写异议卷、同判的不写；软件会自动把一评分+二评分+你的再评分凑成 3 个意见取多数。判不了的写 {"no":"卷号","score":null,"decidable":false,"why":"判分理由：逐点说明能确认的作答及暂判依据","doubt":"难卷理由：具体指出卡在哪一空、什么妨碍唯一判分"} 交老师。两份理由必填、不可相同或互相复制。`,
     `5. 再评写完再回一句「复核+红框+再评收尾完成」并结束回合，不要轮询 batch.json 等下一批。`,
     '5. 不要自己去跑批改、不要读 task.json：后面怎么走由你所属的总控会话决定，不归你管。',
     '   收工信号：软件若写了 stop.txt/redraw 收工标记就停；不要因为「我判完了」 while 别的复核路还在干就提前退场。'
@@ -3180,6 +3474,9 @@ function startSessionAliveDaemon() {
       const s = currentSession();
       if (!s || s.archived || s.phase === 'done') return;
       if (!offlineEnabled(s.config || readConfig())) return;
+      // 周测父任务只负责汇总五道子题；逐题评分池与收分由周测子会话周期处理。
+      // 父任务没有主离线目录的活，不能每 15 秒 buildView/收分/补卷空转。
+      if (s.config && s.config.weekly && s.config.weekly.enabled === true && !WeeklyMode.weeklyParentOf(s)) return;
       const now = Date.now();
       // 三核解耦·补卷核：每 15 秒主动补卷。判池恒 32、路不空转（第0号标准）。
       // 只在有活跃评分路、非尾卷、无在途派活时跑；无新卷可派时函数直接返回、不写盘。
@@ -3637,6 +3934,32 @@ ipcMain.handle('collect-set-phase', (e, phase) => {
 });
 
 ipcMain.handle('write-config', (e, cfg) => {
+  // 周测后台采集子窗口：只改它自己绑定的会话，不写全局配置，也不动可见主窗口的当前会话。
+  const scopedCfg = scopedRequestSession();
+  if (scopedCfg && scopedCfg.id) {
+    try {
+      const cur = currentSession();
+      if (!cur) return { ok: false, error: '没有进行中的会话' };
+      const norm = normalizeConfig(cfg);
+      delete norm.totalAuthority;
+      const keep = Number(cur.config && cur.config.totalPapers);
+      const pinned = !!(cur.config && cur.config.totalPinned === true);
+      const taskListTotalScope = cfg && cfg.totalAuthority === 'task-list-distributed'
+        ? Math.floor(Number(cfg.totalPapers)) : 0;
+      if (((cur.records || []).length > 0 || pinned) && keep > 0 && Number(norm.totalPapers) !== keep
+        && !(taskListTotalScope > 0 && Number(norm.totalPapers) === taskListTotalScope)) {
+        norm.totalPapers = keep;
+        if (pinned) norm.totalPinned = true; else delete norm.totalPinned;
+      }
+      if ((cur.records || []).length === 0 && Number(cur.config && cur.config.siteReadCount) === 0
+        && Number(norm.siteReadCount) > 0) norm.siteReadCount = 0;
+      cur.config = norm;
+      saveSession(cur);
+      return { ok: true, scoped: true };
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err) };
+    }
+  }
   // 任务列表「分发阅卷量」是总份数的唯一权威。正常的配置保存仍保留本轮开始时的份数，
   // 但由 syncSiteTaskList 在刚读到有效任务列表后发来的权威更新，必须能同时修正 config 和当前会话；
   // 否则一轮一旦先按陈旧值落盘/收了一份卷，之后读到的新分发量会被下面的 keep 闸静默吞掉。
@@ -4323,7 +4646,7 @@ function gradingSiteKey() {
   catch (e) { return ''; }
 }
 
-ipcMain.handle('site-autofill-login', async () => {
+async function autofillGradingLoginInternal() {
   const win = gradingWin;
   if (gradingAuthResetInProgress || !win || win.isDestroyed()) return { ok: false, error: '受控窗口未打开' };
   const epoch = gradingAuthEpoch;
@@ -4377,7 +4700,8 @@ ipcMain.handle('site-autofill-login', async () => {
     try { const sd = sessionDataDir(); writeJson(sd ? path.join(sd, 'autofill-diag.json') : AUTOFILL_DIAG_FILE, { at: new Date().toISOString(), ok: false, error: err.message }); } catch (e) {}
     return { ok: false, error: err.message };
   }
-});
+}
+ipcMain.handle('site-autofill-login', async () => autofillGradingLoginInternal());
 
 ipcMain.handle('sites-remember', (e, url, subject) => {
   let u = String(url || '').trim();
@@ -5503,14 +5827,25 @@ function pointStateOf(r, seedIds) {
 //   「0 分卷也是优先按他的答案分类，不是同类的 0 分卷，不参与复核。」
 // 也就是说：**同类与否只看答案**，分数不再作为排除理由。真正的收窄交给答案分类
 // （applyTeacherFeedback 只给同一答案簇打待复核标记），所以这里恒返回空。
-function planRecheckSkips() {
-  return [];
+function planRecheckSkips(s, nos, seedNo) {
+  // 周测子会话：已经定为 0 分的旧卷不再送去复核（老师明确要求）；其他类型会话保持原口径。
+  if (!s || !WeeklyMode.weeklyParentOf(s)) return [];
+  const wanted = new Set((Array.isArray(nos) ? nos : []).map(x => String(x)));
+  const out = [];
+  for (const r of (s.records || [])) {
+    if (!r || !wanted.has(String(r.no))) continue;
+    const score = localFinalScoreOf(r);
+    if (score != null && Number(score) === 0) out.push({ no: String(r.no), point: '整卷 0 分' });
+  }
+  return out;
 }
 
 
 // no 为空时按「最近一条有教师意见的卷」当种子
 function buildSimilar(no, p) {
-  const s = currentSession();
+  const ownerId = String((p && p.ownerId) || '').trim();
+  const scoped = ownerId ? readJson(sessionPath(ownerId), null) : null;
+  const s = scoped || currentSession();
   if (!s) return { ok: false, error: '没有进行中的会话' };
   const recs = (s.records || []).filter(r => r && r.no);
   if (!recs.length) return { ok: false, error: '本次还没有批改记录' };
@@ -5711,7 +6046,14 @@ function buildSimilar(no, p) {
   };
 }
 
-ipcMain.handle('session-similar', (e, p) => buildSimilar(p && p.no, p || {}));
+ipcMain.handle('session-similar', (e, p) => {
+  const ownerId = String((p && p.ownerId) || '').trim();
+  if (!ownerId || String((currentSession() || {}).id || '') === ownerId) return buildSimilar(p && p.no, p || {});
+  const owner = readJson(sessionPath(ownerId), null);
+  if (!owner) return { ok: false, error: '找不到这份卷所属的批阅记录' };
+  try { return withOfflinePaths(owner, () => buildSimilar(p && p.no, Object.assign({}, p, { ownerId }))); }
+  catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+});
 
 // 「标为待复核」：只做标记，不改任何分数，让这些卷进辅助批阅模式逐份看原卷
 ipcMain.handle('session-feedback-mark', (e, p) => {
@@ -7763,6 +8105,19 @@ function consumeBindingRecheckResults(s) {
 }
 let _offlineBindingByNo = null;
 function byNo_get(x) { return _offlineBindingByNo && _offlineBindingByNo.get(String(x && x.no || '')) || null; }
+function rejectHardResultReasons(s, x, parsed) {
+  try {
+    appendRotatingJsonl(path.join(offlinePaths(s).root, 'hard-reason-reject.jsonl'), {
+      at: new Date().toISOString(),
+      no: String((x && x.no) || ''),
+      code: parsed.code,
+      error: parsed.error,
+      judgeWhyLen: String(parsed.judge || '').length,
+      hardWhyLen: String(parsed.hard || '').length
+    });
+  } catch (e) {}
+  return 0;
+}
 function applyOfflineResult(s, byNo, x, max) {
   const OFFLINE_ROOT = offlinePaths(s).root;
   const no = String((x && x.no) || '');
@@ -7781,6 +8136,9 @@ function applyOfflineResult(s, byNo, x, max) {
         || /^教师/.test(String(r.source || ''))) return 0;
     const hs = x.score == null ? NaN : Number(x.score);
     if (x.decidable === false || !Number.isFinite(hs)) {
+      // 难卷不是只写一句“看不清”：必须同时留下逐点判分理由（why）和具体难卷原因（doubt）。
+      const hardReasons = HardReasons.parse(x);
+      if (!hardReasons.ok) return rejectHardResultReasons(s, x, hardReasons);
       // 复评也判不了：以前这里只把 hardRoutedAt 清空、attempts 不 +1 ——
       // 既没有次数上限也没有退避，下一个 poll 立刻重派，同一份可以无限复评，永远不收敛。
       // 现在：计数 +1、按 10→20→40 分钟退避；满 3 次就交回老师（不再进难卷路）。
@@ -7789,12 +8147,17 @@ function applyOfflineResult(s, byNo, x, max) {
       r.hardRoutedAt = null;
       // F116：难卷路复评仍判不了 → 这时才正式算难卷（进难卷数/列表、等老师定分）。
       // 一评判不了时的 hard-review 独立池不算难卷，只有走到这里才标 hard+undecided。
-      GradingMachine.apply(r, { type: 'ai-undecidable', state: OFFLINE_UNDECIDED, at: new Date().toISOString() });
+      const hardAtNow = new Date().toISOString();
+      GradingMachine.apply(r, { type: 'ai-undecidable', state: OFFLINE_UNDECIDED, at: hardAtNow });
       r.hard = true;
       r.pendingReview = true;
       r.source = '待教师批改';
       r.recheckState = 'undecided';
-      r.recheckWhy = r.offlineDoubt || r.offlineWhy || '难卷路复评仍判不了';
+      r.offlineJudgeWhy = hardReasons.judgeWhy;
+      r.offlineHardWhy = hardReasons.hardWhy;
+      r.offlineWhy = hardReasons.judge;
+      r.offlineDoubt = hardReasons.hard;
+      r.recheckWhy = hardReasons.hard;
       r.needsRecheck = false;
       if (tries >= 3) {
         // 出口：老师定分是唯一能走完这一步的人，别再让子代理空转
@@ -7804,7 +8167,7 @@ function applyOfflineResult(s, byNo, x, max) {
         r.needsRecheck = false;
         r.recheckState = 'undecided';
         if (!r.source || /^AI|离线/.test(String(r.source))) r.source = '待教师批改';
-        if (!r.offlineWhy) r.offlineWhy = '难卷复评 3 次仍判不了，等老师定分';
+        // 判分理由与难卷理由已经分别写入；这里不再把它们拼成一句占位话覆盖原字段。
         return 0;
       }
       const backoffMin = Math.pow(2, tries - 1) * 10;   // 10 → 20
@@ -7817,6 +8180,9 @@ function applyOfflineResult(s, byNo, x, max) {
     const hardAt = new Date().toISOString();
     GradingMachine.apply(r, { type: 'ai-scored', score, at: hardAt });
     r.offlineWhy = String(x.why || '难卷单点快判').slice(0, 300);
+    r.offlineJudgeWhy = r.offlineWhy;
+    r.offlineDoubt = '';
+    r.offlineHardWhy = '';
     r.offlineRawPoints = normPoints(x && x.points);
     r.ruleKey = String(x.ruleKey || '').slice(0, 200);
     r.ruleRev = String(x.ruleRev || '').slice(0, 40);
@@ -7840,13 +8206,14 @@ function applyOfflineResult(s, byNo, x, max) {
         hasRec: !!r,
         state: r ? String(r.offlineState || '') : '',
         by: r ? String(r.offlineResolvedBy || '') : '',
-        whyLen: String((x && (x.why || x.doubt)) || '').length,
+        whyLen: String((x && x.why) || '').length,
         lane: String((x && x.__lane) || '')
       });
     } catch (e) {}
     if (!r || r.offlineResolvedBy === '教师' || r.offlineState === OFFLINE_UNDECIDED) return 0;
     let changed = 0;
-    const why = String((x.why || x.doubt || '')).slice(0, 300);
+    // kind=reason 只补判分理由；doubt 是难卷原因，不能拿来冒充判分理由。
+    const why = String(x.why || '').slice(0, 300);
     let pts = [];
     // kind=reason 绝不能携带 score；带分就是绕开上面的评分校验。整行拒绝，连 why 也不采用。
     if (x && x.score !== undefined && x.score !== null) {
@@ -7868,7 +8235,11 @@ function applyOfflineResult(s, byNo, x, max) {
     const canonicalWhy = pts.length && pts.every(p => String(p.why || '').trim())
       ? GradingPointVote.formatPointReason(pts) : '';
     const shownWhy = canonicalWhy || why;
-    if (shownWhy && shownWhy !== String(r.offlineWhy || '')) { r.offlineWhy = shownWhy; changed++; }
+    if (shownWhy && shownWhy !== String(r.offlineWhy || '')) {
+      r.offlineWhy = shownWhy;
+      if (!/^教师/.test(String(r.source || '')) && !r.offlineResolvedBy?.startsWith('教师')) r.offlineJudgeWhy = shownWhy;
+      changed++;
+    }
     if (pts.length && JSON.stringify(pts) !== JSON.stringify(r.offlineRawPoints || [])) {
       r.offlineRawPoints = pts;
       r.offlinePoint = null;
@@ -8020,6 +8391,11 @@ function applyOfflineResult(s, byNo, x, max) {
   if (!r || r.offlineState === OFFLINE_RESCORED) return 0;
   // 旧版 F121 用 siteSubmitState==='submitted' + offlineScore 强行判成事实上的 rescored。
   // 那只是旧提交痕迹，新分改判后同样为真，会把待回写的卷误认成已写回；已交给状态机，不再恢复。
+  const sNum = x && x.score == null ? NaN : Number(x.score);
+  const bad = (x && x.decidable === false) || !Number.isFinite(sNum);
+  const hardReasons = bad ? HardReasons.parse(x) : null;
+  // 新难卷结果必须同时带判分理由与难卷理由；不合规整行拒收，不能先写一半状态再等下次重放。
+  if (bad && !hardReasons.ok) return rejectHardResultReasons(s, x, hardReasons);
   const at = new Date().toISOString();
   r.offlineAt = at;
   r.offlineWhy = String((x && x.why) || '').slice(0, 300);
@@ -8040,14 +8416,15 @@ function applyOfflineResult(s, byNo, x, max) {
     const sc0 = x && x.score != null ? Number(x.score) : 0;
     r.reason = bits.length ? `AI 已判分：${bits.join('；')}` : 'AI 已判分（子代理理由未落库，请点开原卷核对）';
   }
-  const sNum = x && x.score == null ? NaN : Number(x.score);
-  const bad = (x && x.decidable === false) || !Number.isFinite(sNum);
   if (bad) {
     // F116（2026-12-07 21:21，老师定口径）：一评价子判不了 ≠ 难卷。
     // 只写快判卡交给难卷路复评，卷进独立池 hard-review——不算难卷数、不进难卷列表、不等老师定分。
     // 只有难卷路复评后仍判不了（hard-result 的 decidable=false 分支），才标 hard+undecided 进难卷列表。
     GradingMachine.apply(r, { type: 'ai-undecidable', state: OFFLINE_HARD_REVIEW, at });
-    r.offlineDoubt = String((x && (x.doubt || x.why)) || '离线子代理判不了').slice(0, 200);
+    r.offlineJudgeWhy = hardReasons.judgeWhy;
+    r.offlineHardWhy = hardReasons.hardWhy;
+    r.offlineWhy = hardReasons.judge;
+    r.offlineDoubt = hardReasons.hard;
     r.offlinePlaceholder = true;
     r.hard = false;                 // 一评不算难卷
     r.score = null;
@@ -8070,7 +8447,7 @@ function applyOfflineResult(s, byNo, x, max) {
       return 0;
     }
     // 动态模式仍走原难卷路复评（F116）
-    writeHardCard(r, r.offlineDoubt, at);
+    writeHardCard(r, hardReasons.hard, at, hardReasons.judge);
     return 0;
   }
   // 分数行必须同时带全逐得分点；原先“先来一个光杆总分、理由稍后补”的窄通道
@@ -8097,6 +8474,7 @@ function applyOfflineResult(s, byNo, x, max) {
   const resultLane = Number(x && x.__lane);
   if (Number.isFinite(resultLane) && resultLane > 0) r.offlineLane = resultLane;
   r.offlineDoubt = '';
+  r.offlineHardWhy = '';
   // 本地已出分立即供辅助批阅显示；score 的 0 分占位和待回写状态保持不变。
   r.aiScore = score;
   r.offlineRawPoints = normPoints(x && x.points);
@@ -8105,6 +8483,9 @@ function applyOfflineResult(s, byNo, x, max) {
   if (canonicalFirstWhy && !/^教师/.test(String(r.source || ''))) {
     r.reason = canonicalFirstWhy;
     r.offlineWhy = canonicalFirstWhy;
+    r.offlineJudgeWhy = canonicalFirstWhy;
+  } else if (r.offlineWhy) {
+    r.offlineJudgeWhy = r.offlineWhy;
   }
   // 记住这份用了哪张口径卡：老师后面改口径时只重判受影响的卷。
   r.ruleKey = String((x && (x.ruleKey || x.cardKey)) || '').slice(0, 200);
@@ -9021,7 +9402,21 @@ for (const r of offlineRecs(s)) {
   if (lanesTouched.length || annotationApplied || rescued || recovered || queuesFixed || redrawFlagsCleared) saveSession(s);
   return { ok: true, applied, bindingRecovered, annotationApplied, tailQueued, redrawQueued, redrawFlagsCleared, rescued, recovered, queuesFixed, relayRequests, lanes: lanesTouched, counts: offlineCounts(s) };
 }
-ipcMain.handle('offline-poll', () => runOfflinePoll());
+ipcMain.handle('offline-poll', async () => {
+  const s = currentSession();
+  // 同一个子会话的评分结果落库与自动入账串行；不同子会话、站点写回和分类互不阻塞。
+  return await withWeeklyChildLock(s && s.id, async () => {
+    const sid = String((s && s.id) || '');
+    if (!sid) return runOfflinePoll();
+    let fresh = null;
+    try { fresh = readJson(sessionPath(sid), null); } catch (e) {}
+    if (fresh && String(fresh.id || '') === sid) {
+      try { hydrateSessionImages(fresh); } catch (e) {}
+      return await withSessionScope(fresh, () => withOfflinePaths(fresh, () => runOfflinePoll()));
+    }
+    return await withSessionScope(s, () => withOfflinePaths(s, () => runOfflinePoll()));
+  });
+});
 
 // ===== F132 API 判分模块（集成自 v408 / 1.9.267，老师 2026-12-07 23:40 集成指令）=====
 // 只替换「判分岗位」：内置 8 路并发 AI 顶替 WorkBuddy 子代理判分，宿主引擎一行不改。
@@ -9653,11 +10048,42 @@ ipcMain.handle('session-drop-record', (e, p) => {
   // 留一条删除痕迹，方便以后对账（记录本身已删，原图只在会话备份里）
   try {
     fs.appendFileSync(path.join(USER_DIR, 'dropped-records.jsonl'), JSON.stringify({
-      at: new Date().toISOString(), no: rec.no, paperSecret: rec.paperSecret || '',
+      at: new Date().toISOString(), sessionId: s.id, no: rec.no, paperSecret: rec.paperSecret || '',
       score: rec.score == null ? null : rec.score, offlineScore: rec.offlineScore == null ? null : rec.offlineScore,
-      reason: note.slice(0, 200), by: force ? 'force' : 'auto-no-row'
+      reason: (String((p && p.reason) || note)).slice(0, 200), dedupe: !!(p && p.dedupe),
+      by: force ? 'force' : 'auto-no-row'
     }) + '\n', 'utf-8');
   } catch (e) {}
+  // 周测：被人工确认的重影记录不再是本题应收集的一份。在父任务上单独记 dedupeDrops，
+  // 让 collectionState 的有效目标减一；保留 totalPapers 原值，便于审计网站原始任务量。
+  let dedupeLedgerDrop = null;
+  if (p && p.dedupe) {
+    const link = WeeklyMode.weeklyParentOf(s);
+    const parentId = link && String(link.parentId || '').trim();
+    const parent = parentId ? readJson(sessionPath(parentId), null) : null;
+    const questions = parent && parent.config && parent.config.weekly && Array.isArray(parent.config.weekly.questions)
+      ? parent.config.weekly.questions : null;
+    const qKey = WeeklyMode.questionKey((link && (link.questionKey || link.questionNo)) || (s.config && s.config.weeklyParent && (s.config.weeklyParent.questionKey || s.config.weeklyParent.questionNo)) || '');
+    const q = questions && qKey ? questions.find(x => x && WeeklyMode.questionKey(x.key || x.no || '') === qKey) : null;
+    if (q) {
+      const total = Math.max(0, Math.floor(Number(q.totalPapers) || 0));
+      const keepTail = Math.min(total, Math.max(0, Math.floor(Number(q.keepTail) || 0)));
+      q.dedupeDrops = Math.min(Math.max(0, total - keepTail), Math.max(0, Math.floor(Number(q.dedupeDrops) || 0)) + 1);
+      parent.updatedAt = new Date().toISOString();
+      writeJson(sessionPath(parent.id), sessionForDisk(parent));
+      // 重影记录已经移出本地卷单，账本也必须撤下同一卷号；否则会留下一条永远
+      // 没有本地身份可绑定的 pending，主按钮一直显示“待写回 1”。
+      try {
+        const ledgerFile = path.join(SESSIONS_DIR, parent.id, 'weekly', 'ledger.json');
+        if (fs.existsSync(ledgerFile)) {
+          const ledger = WeeklyLedger.createWeeklyLedger({ file: ledgerFile, raw: parent.config.weekly, parentId: parent.id });
+          if (ledger && ledger.ok && typeof ledger.dropPendingRecord === 'function') {
+            dedupeLedgerDrop = ledger.dropPendingRecord(qKey, rec.no, 'record-deduped');
+          }
+        }
+      } catch (e) { dedupeLedgerDrop = { ok: false, error: String((e && e.message) || e) }; }
+    }
+  }
   // 闸门、抽检池里如果还引用它，一并清掉
   if (s.gate) {
     s.gate.items = (s.gate.items || []).filter(x => String(x) !== String(rec.no));
@@ -9674,7 +10100,7 @@ ipcMain.handle('session-drop-record', (e, p) => {
   // config 脱节、待批改数字来回跳（2026-12-01 老师截图 289 对应的 998 = 1000-2）。
   s.updatedAt = new Date().toISOString();
   saveSession(s);
-  return { ok: true, dropped: { no: rec.no, secret: rec.paperSecret || '' }, view: buildView(s), counts: offlineCounts(s) };
+  return { ok: true, dropped: { no: rec.no, secret: rec.paperSecret || '' }, dedupeLedgerDrop, view: buildView(s), counts: offlineCounts(s) };
 });
 
 // 放弃离线队列：这些卷在网站上是 0 分，不能就这么撂着。
@@ -9790,7 +10216,15 @@ function buildStaticGradeBatches(s) {
   if (!s) return { ok: false, error: '没有会话' };
   const cfg = s.config || {};
   const lanes = activeLanes(s, cfg);
-  const approved = readAcceptedRubric(s.id, cfg);
+  const acceptedRubric = readAcceptedRubric(s.id, cfg);
+  // 周测总控与评分子代理在老师确认后直接衔接，软件只负责接收结果：
+  // 这里在初始分发时就先写好只含卷号的清单；rubric 由子代理直接读老师确认的 rubric.ai.json。
+  // 软件随后自动接收 rubric 时会把同一份清单补成完整 rubric 副本，不需要也不得阻塞子代理开判。
+  const directRubric = cfg.weeklyDirectRubric === true;
+  const approved = acceptedRubric || (directRubric ? {
+    rubric: '【老师确认后的标准答案以本题目录下 rubric.ai.json 的 text 与 images 为准；软件只负责自动接收，不审批、不阻塞开判。】',
+    images: [], aiRubricVersion: 'teacher-direct-pending'
+  } : null);
   if (!approved) return { ok: false, waitingRubric: true, error: '等待 AI 主控提交本题标准答案（rubric.ai.json）后自动重建判分清单' };
   const idxFile = path.join(offlinePaths().root, 'pool', 'index.jsonl');
   // 清单只能以「当前会话的有效记录」为准；index.jsonl 可能因旧进程并发追加/旧卷号迁移
@@ -9833,6 +10267,8 @@ function buildStaticGradeBatches(s) {
     rubricSource: 'workbuddy-ai',
     rubricVersion: approved.aiRubricVersion,
     rubricImages: approved.images,
+    directRubric,
+    directRubricFile: directRubric ? path.join(offlinePaths().root, 'rubric.ai.json') : '',
     rules: null,
     lanes
   };
@@ -9859,13 +10295,21 @@ function buildStaticGradeInstruction(cfg, lane, sessionOverride) {
   const part = offlinePartDir(k).replace(/\\/g, '/');
   const root = offlinePaths().root.replace(/\\/g, '/');
   const lanes = offlineLanes(cfg);
+  const directRubric = !!(sessionOverride && sessionOverride.config && sessionOverride.config.weeklyDirectRubric === true);
   ensureOfflineRubric(cfg, lanes, sessionOverride);
   try { fs.mkdirSync(part, { recursive: true }); } catch (e) {}
   const lines = [
     `你是【离线批改子代理·第 ${k} 路】。你不碰阅卷网站、不登录、不提交分数；只读本地文件判分。`,
-    `本任务静态分区（二评那套）：本路全部要判的卷已一次性写在 ${part}/batch.json，判完就收工。`,
+    directRubric
+      ? `本任务静态分区：本路全部要判的卷已由总控预先写在 ${part}/batch.json，判完就收工。软件只负责后台接收 rubric 与结果，不审批、不派发、不出许可。`
+      : `本任务静态分区（二评那套）：本路全部要判的卷已一次性写在 ${part}/batch.json，判完就收工。`,
+    directRubric
+      ? `【评分标准·直接读取老师确认版】直接读 ${path.join(root, 'rubric.ai.json').replace(/\\/g, '/')} 的 text 与 images（rubric-assets 下的图片同等权威），不要等软件生成或确认任何清单；若 batch.json 的 rubric 还是占位，忽略占位，以该文件为准。`
+      : `【先确认清单就绪】若 ${part}/batch.json 暂时不存在，每 0.5 秒重读一次，最多等 10 秒。文件出现后立即按下面流程判分；不要自行重写标准答案、改题号或另建清单。`,
     '',
-    '【最高优先·评分标准的唯一来源】本题标准答案与评分要点由 AI 主控直接核对原始答案后写入。只依据 batch.json 的 rubric、以及 rubricImages 中从原答案裁出的图片判分；text 与图片表达不一致时以 AI 主控核对版具体文字为准，图片用于看图中的答案文字/曲线等。',
+    directRubric
+      ? `【最高优先·评分标准的唯一来源】只依据老师确认后由总控直接写入的 ${path.join(root, 'rubric.ai.json').replace(/\\/g, '/')} 中 text 与 images（含 rubric-assets 下的图）；batch.json 中 rubric/rubricImages 只是软件自动接收后的同版副本。文字与图片不一致时以确认版具体文字为准；绝不等待软件验收。`
+      : '【最高优先·评分标准的唯一来源】本题标准答案与评分要点由 AI 主控直接核对原始答案后写入。只依据 batch.json 的 rubric、以及 rubricImages 中从原答案裁出的图片判分；text 与图片表达不一致时以 AI 主控核对版具体文字为准，图片用于看图中的答案文字/曲线等。',
     '- 本轮 rules=null：软件旧 OCR、旧规则、规则文件、本地粗分卡全部停用，不要读取或采用 rules.json。不要寻找或引用任何“口径卡/规则卡”。',
     `【第一步·读清单】读 ${part}/batch.json：rubric（AI主控核对版标准答案与评分要点）、rubricImages、items[]（每项含 no/image/imageSha256/points）。写任何结果前，必须逐项核对 no、打开本项的 image，并从本项原样复制 image 与 imageSha256；三者必须属于同一个 item，绝不能用相邻行的结论或图片。软件会按图片内容 SHA-256 拒绝任何不匹配的结果。`,
     `【第二步·读已判】读 ${part}/result.jsonl（可能不存在）得到已判卷号集合；items 里已在集合中的卷跳过，绝不重判。`,
@@ -9903,11 +10347,11 @@ function buildStaticGradeInstruction(cfg, lane, sessionOverride) {
     // judged 一直 0、心跳停 6 分钟，8 路只剩 6 路干活，把「派出→判完」从 44 秒判分拖到 122 秒。
     // 判不清就交回老师，别把整路堵死——这是这轮变慢的最大原因。
     '- 一份卷最多看 2 次原图（原图和一次放大）就出结论：**严禁**生成 _view/_enh/_review/_line 之类裁剪图、增强图、对照图反复放大死磕，不要做与判分无关的事。',
-    '- 看不清、字迹糊、表述卡在两种判法之间：不要试图靠切图放大看清，直接 decidable=false、score=null、doubt 写清卡在哪一处，立刻交回老师定分，然后判下一份。宁可多交回一份，也不许把这一路堵住。',
+    '- 看不清、字迹糊、表述卡在两种判法之间：不要试图靠切图放大看清，直接 decidable=false、score=null，同时写 why（判分理由：逐点说明看清的作答如何给/扣分、哪点因卡点不能唯一给分）和 doubt（难卷理由：具体写清哪一问哪一空是涂改、截断、字迹不清或标准歧义）；缺一项、两项相同或互相复制都视为不合格结果。然后立刻交回老师定分，再判下一份。',
     '- 先按评分标准逐个定每个得分点的 got/max，再汇总成 score；不要反复推敲整卷总分。',
     // 老师 23:10 复盘：这轮 p90 判分 95 秒、最长 170 秒，长尾把均分拖高。给单份设一个软上限，
     // 到点仍定不下来就交回老师，比让这一路占住、软件误判掉线再转派更稳。
-    '- 单份卷最多 90 秒：超过 90 秒还在两种判法之间摇摆，就写 decidable=false、score=null、doubt 说清卡在哪，立刻交回老师，不要继续钻。',
+    '- 单份卷最多 90 秒：超过 90 秒还在两种判法之间摇摆，就写 decidable=false、score=null，并同时写 why（判分理由）与 doubt（具体难卷理由），立刻交回老师，不要继续钻。',
     '',
     '【空白卷快判（老师 2026-11-30 定的快速通道）】',
     '- 只有**整张答题卡完全没有作答痕迹**（真正空白，不是字迹淡、拍照糊、涂改覆盖、只写了一个符号）才走这条：直接 decidable=true、score=0、points 每个点 got=0、why 写「未作答（空白卷）」、judgeMs 如实写，立刻回到轮询，不列难卷。',
@@ -9918,12 +10362,20 @@ function buildStaticGradeInstruction(cfg, lane, sessionOverride) {
     '- 字迹/涂改看不清，无法确认学生写了什么；',
     '- 写法正好卡在两种判法之间；',
     '- 评分标准本身在这一处有歧义。',
-    '判不了就 score=null 并在 doubt 里写清卡在哪。软件会把这份原样交回老师，宁可交回去，也不要猜一个分。',
+    '判不了就 score=null，必须同时写 why（判分理由：逐点说明看清的作答如何给/扣分、哪点因卡点不能唯一给分）和 doubt（难卷理由：具体指出哪一问哪一空因涂改、截断、字迹不清或标准歧义不能判）。两项都要有、不能相同或互相复制；软件会把这份交回老师，宁可交回去，也不要猜一个分。',
     '注意：看不清就马上判不了交回，**不要靠生成裁剪图/增强图去硬看清**——那样会把整路堵住、拖慢全轮（老师 23:33 定的规矩）。',
     '',
     ...GRADE_PRECISION_RULES_LINES,
     '',
-    `【静态模式收工】items 里所有卷都判完（每份都有分数行+理由行）→ 写一次 ${part}/heartbeat.json（{"at":"UTC ISO结尾Z","judged":本路份数}）→ 回一句「第 ${k} 路已判 N 份，收工退出」→ 结束回合。`,
+    ...[
+      '【判完后的必做步骤｜同类卷由评分路直接分类给软件】',
+      '所有卷判完（每份已有分数行+理由行）后，必须自己按得分点整理同类卷，直接写 JSONL 到 ' + part + '/classify.jsonl；不要再等、不要另派分类子代理、不要只写在回复里，也绝不让软件按分数猜分组。文件每行一个 JSON 对象，写完整最新一轮分组；可脚本生成并覆盖自己的 classify.jsonl。',
+      '普通卷：{"kind":"classify","bucket":"point","source":"grading-agent","seedNo":"组内任一卷号","nos":["同组卷号"],"pointIds":["得分点1"],"why":"同得分点下相同答案或错因的短标签（例如：只答气孔未答CO2供应）"}。一行只放一个 pointIds；同一份卷有多个得分点呈现同类写法时，可在多个得分点各放一次。给分条件：同一个得分点的实际学生写法/错因相同且该点 got 相同；why 只写写法特征、不写分数，尽量20字内。每份普通卷每个有有效 got 的得分点至少归入一个组；找不到同类的用单成员组，不能漏卷。每组 nos 是该组精确成员，seedNo 必须是其中一份；pointIds 必须用 batch.json 的原始得分点 id。',
+      '难卷：{"kind":"classify","bucket":"hard","source":"grading-agent","seedNo":"任一卷号","nos":["同为难卷的卷号"],"pointIds":[],"why":"难卷"}。尾卷：{"kind":"classify","bucket":"tail","source":"grading-agent","seedNo":"任一卷号","nos":["同为尾卷的卷号"],"pointIds":[],"why":"尾卷"}。难卷和尾卷各写一行即可（不混进普通得分点组）；软件会结合卷面的难卷/尾卷事实单列。',
+      '只有本轮 batch.json 或本轮指令明确标明是二评/第2评/复核轮次时，原先的难卷、尾卷也按普通卷的得分点分组写入 bucket:"point"；本路若只是第一次判分，不要擅自把首评的难卷或尾卷当二评。',
+      '写完 classify.jsonl 再刷最后一次 heartbeat.json。若本轮后面又补判/改判了卷，必须同步更新本文件的完整分组。'
+    ],
+    `【静态模式收工】items 里所有卷都判完（每份都有分数行+理由行）、且已写完本轮 ${part}/classify.jsonl → 写一次 ${part}/heartbeat.json（{"at":"UTC ISO结尾Z","judged":本路份数}）→ 回一句「第 ${k} 路已判 N 份，收工退出」→ 结束回合。`,
     '  这是正常收工：不写 stop.txt、不写 relay-request、不等人派活。本路没判完绝不结束回合。',
     '全程不做：读 dispatch.json、等 wake、换班接力、转岗、读 wbproxy/task.json。这些旧派活机制本轮作废。',
     '【红框说明】上面③要求每份写 annotations 到 ' + part + '/annotate.jsonl（红框路也读它去重接着画，不冲突：同一卷只画一次）。'
@@ -9958,7 +10410,7 @@ function buildOfflineInstruction(cfg, lane) {
     `  ${root}/pool/index.jsonl   兜底清单：只有 dispatch.json 不存在或读不出来时才读它（queue.json 已废弃、不再作为派活来源）。`,
     '  口径卡优先：先看当前卷号在不在某张卡的 nos 里；在就直接按该卡的 pointId/got 写结果，why 写「按口径卡：<卡 why>」。',
     '  卷号没命中再看 match：学生写法和卡里 match 是同一写法/同一根因时，也按卡给分；看不出明显同一写法才按 rubric 自己判。',
-    `  每轮先看 ${part}/hard-queue.json：有难卷快判卡就逐张处理。card.pointId 非空时只判断这一空；**为空说明整份都在两个候选分之间**（points 没法定到某一空），按整份在两个候选里选一个。只在 card.candidates 里选，结果写 {"no","kind":"hard-result","decidable":true,"score":候选分,"points":[...],"why":"40字内","ruleKey","ruleRev"}；绝不反复切图。card.image 是完整绝对路径，直接 Read，不要去拼 ${part} 前缀。`,
+    `  每轮先看 ${part}/hard-queue.json：有难卷快判卡就逐张处理。card.pointId 非空时只判断这一空；**为空说明整份都在两个候选分之间**（points 没法定到某一空），按整份在两个候选里选一个。只在 card.candidates 里选，结果写 {"no","kind":"hard-result","decidable":true,"score":候选分,"points":[...],"why":"40字内","ruleKey","ruleRev"}；绝不反复切图。若复评后仍无法在候选间确定，必须写 {"no","kind":"hard-result","decidable":false,"score":null,"why":"判分理由：逐点说明能确认的作答和暂判依据","doubt":"难卷理由：具体写清卡在哪一空/哪个得分点及原因"}，两份理由缺一不可且不能相同。card.image 是完整绝对路径，直接 Read，不要去拼 ${part} 前缀。`,
     '  口径卡优先级：老师卡 > AI 暂定卡 > 软件本地粗分卡。老师卡和 AI 暂定卡可按卡给分；本地粗分卡只是候选，必须看原卷确认同一写法后再用。',
     '  不能用「等价/存疑」改写卡口径；命中后不要再反复推敲整卷分。',
     '  命中口径卡时，结果行必须带 ruleKey（卡的 key）和 ruleRev（卡的 rev）；老师后面改口径时软件按这两个字段只重判受影响的卷。',
@@ -10061,11 +10513,11 @@ function buildOfflineInstruction(cfg, lane) {
     // judged 一直 0、心跳停 6 分钟，8 路只剩 6 路干活，把「派出→判完」从 44 秒判分拖到 122 秒。
     // 判不清就交回老师，别把整路堵死——这是这轮变慢的最大原因。
     '- 一份卷最多看 2 次原图（原图和一次放大）就出结论：**严禁**生成 _view/_enh/_review/_line 之类裁剪图、增强图、对照图反复放大死磕，不要做与判分无关的事。',
-    '- 看不清、字迹糊、表述卡在两种判法之间：不要试图靠切图放大看清，直接 decidable=false、score=null、doubt 写清卡在哪一处，立刻交回老师定分，然后判下一份。宁可多交回一份，也不许把这一路堵住。',
+    '- 看不清、字迹糊、表述卡在两种判法之间：不要试图靠切图放大看清，直接 decidable=false、score=null，同时写 why（判分理由：逐点说明看清的作答如何给/扣分、哪点因卡点不能唯一给分）和 doubt（难卷理由：具体写清哪一问哪一空是涂改、截断、字迹不清或标准歧义）；两项都必须有、不能相同或互相复制。然后立刻交回老师定分，再判下一份。',
     '- 先按评分标准逐个定每个得分点的 got/max，再汇总成 score；不要反复推敲整卷总分。',
     // 老师 23:10 复盘：这轮 p90 判分 95 秒、最长 170 秒，长尾把均分拖高。给单份设一个软上限，
     // 到点仍定不下来就交回老师，比让这一路占住、软件误判掉线再转派更稳。
-    '- 单份卷最多 90 秒：超过 90 秒还在两种判法之间摇摆，就写 decidable=false、score=null、doubt 说清卡在哪，立刻交回老师，不要继续钻。',
+    '- 单份卷最多 90 秒：超过 90 秒还在两种判法之间摇摆，就写 decidable=false、score=null，并同时写 why（判分理由）与 doubt（具体难卷理由），立刻交回老师，不要继续钻。',
     '',
     '【空白卷快判（老师 2026-11-30 定的快速通道）】',
     '- 只有**整张答题卡完全没有作答痕迹**（真正空白，不是字迹淡、拍照糊、涂改覆盖、只写了一个符号）才走这条：直接 decidable=true、score=0、points 每个点 got=0、why 写「未作答（空白卷）」、judgeMs 如实写，立刻回到轮询，不列难卷。',
@@ -10076,7 +10528,7 @@ function buildOfflineInstruction(cfg, lane) {
     '- 字迹/涂改看不清，无法确认学生写了什么；',
     '- 写法正好卡在两种判法之间；',
     '- 评分标准本身在这一处有歧义。',
-    '判不了就 score=null 并在 doubt 里写清卡在哪。软件会把这份原样交回老师，宁可交回去，也不要猜一个分。',
+    '判不了就 score=null，必须同时写 why（判分理由：逐点说明看清的作答如何给/扣分、哪点因卡点不能唯一给分）和 doubt（难卷理由：具体指出哪一问哪一空因涂改、截断、字迹不清或标准歧义不能判）。两项都要有、不能相同或互相复制；软件会把这份交回老师，宁可交回去，也不要猜一个分。',
     '注意：看不清就马上判不了交回，**不要靠生成裁剪图/增强图去硬看清**——那样会把整路堵住、拖慢全轮（老师 23:33 定的规矩）。',
     '',
     // ===== 波次换班（老师 2026-12-02 21:52 定稿）=====
@@ -10643,6 +11095,9 @@ function sessionPath(id) {
 // 老师 18:23：原图 base64 不再反复写进 44MB 的 session.json。
 // 每张图只落一次 sessions/<id>/images/<卷号>.<ext>，会话 JSON 只记 imageFile。
 const SESSION_IMAGE_CACHE = new Map();
+// 历史卡片摘要按文件 mtime/size 缓存：切回历史页时没变过的旧会话不必重新解析整份 JSON
+// （含原图 base64）和 buildView；文件一旦变化，下一轮自动重算。
+const SESSION_LIST_CACHE = new Map();
 function sessionImagesDirFor(id) { return path.join(SESSIONS_DIR, safeName(id), 'images'); }
 function sessionImageExt(dataURL) {
   const m = String(dataURL || '').match(/^data:image\/([\w+.-]+);base64,/i);
@@ -10650,9 +11105,26 @@ function sessionImageExt(dataURL) {
   const e = m[1].toLowerCase();
   return e === 'jpeg' ? 'jpg' : e;
 }
+// 原卷图片已经单独落盘，paperUrl 如果还是 data:image/base64 就是把整张图写进了
+// session.json 第二遍。列表页每多一份卷，下一次保存就要反复字符串化/写回这几万字节，
+// 同题后面的卷会越来越慢。保留一个短且稳定的图片指纹：既能让旧记录与新抓图对得上身份，
+// 又不把像素塞进每次保存的 JSON。data: 前缀仍让 tailUrlCore 把它当“本地图片而非网页身份”。
+function paperUrlFingerprint(value) {
+  const s = String(value || '').trim();
+  if (!s || !/^data:image\//i.test(s)) return s;
+  if (/^data:image\/[\w+.-]+;fingerprint,/i.test(s)) return s;
+  const m = s.match(/^data:image\/([\w+.-]+);base64,([\s\S]+)$/i);
+  if (!m) return s;
+  const ext = m[1].toLowerCase();
+  const b64 = m[2];
+  return `data:image/${ext};fingerprint,${b64.length}:${b64.slice(0, 32)}:${b64.slice(-32)}`;
+}
 function storeSessionImages(s) {
   if (!s || !Array.isArray(s.records)) return;
   for (const r of s.records) {
+    if (!r) continue;
+    if (r.paperUrl) r.paperUrl = paperUrlFingerprint(r.paperUrl);
+    if (r.imageUrl) r.imageUrl = paperUrlFingerprint(r.imageUrl);
     if (!r || !r.no || !r.image) continue;
     const m = String(r.image).match(/^data:image\/[\w+.-]+;base64,([\s\S]+)$/i);
     if (!m) continue;
@@ -10672,6 +11144,9 @@ function storeSessionImages(s) {
 function hydrateSessionImages(s) {
   if (!s || !Array.isArray(s.records)) return s;
   for (const r of s.records) {
+    if (!r) continue;
+    if (r.paperUrl) r.paperUrl = paperUrlFingerprint(r.paperUrl);
+    if (r.imageUrl) r.imageUrl = paperUrlFingerprint(r.imageUrl);
     if (!r || r.image || !r.imageFile) continue;
     const file = path.join(sessionImagesDirFor(s.id), path.basename(r.imageFile));
     let data = SESSION_IMAGE_CACHE.get(file);
@@ -10692,6 +11167,8 @@ function sessionForDisk(s) {
     if (!r) return r;
     const o = { ...r };
     delete o.image;
+    if (o.paperUrl) o.paperUrl = paperUrlFingerprint(o.paperUrl);
+    if (o.imageUrl) o.imageUrl = paperUrlFingerprint(o.imageUrl);
     return o;
   }) };
   return out;
@@ -10848,6 +11325,21 @@ function backupSessionBeforeSave(s) {
 // 自动入账会把正在写回的条目误改成 unknown。进程每次启动都会重新生成。
 const WEEKLY_LEDGER_OWNER = 'main-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + '-' + Math.random().toString(36).slice(2);
 const WEEKLY_LEDGER_SYNC_MEMO = new Map();
+// 同一主进程内所有入口共用账本实例：收结果轮询、保存子会话自动入账、写回与对账都改同一份内存状态，
+// 避免各自 create 一份快照后最后保存者把刚写回的状态覆盖掉。不同父任务的账本按文件路径隔离。
+const WEEKLY_LEDGER_INSTANCES = new Map();
+function weeklyLedgerForParent(parent, rawWeekly, file) {
+  const raw = rawWeekly || (parent && parent.config && parent.config.weekly) || {};
+  const parentId = String((parent && parent.id) || '');
+  const resolved = path.resolve(String(file || ''));
+  const rawSig = JSON.stringify(raw);
+  const hit = WEEKLY_LEDGER_INSTANCES.get(resolved);
+  if (hit && hit.parentId === parentId && hit.rawSig === rawSig) return hit.ledger;
+  const ledger = WeeklyLedger.createWeeklyLedger({ raw, file, parentId, owner: (typeof WEEKLY_LEDGER_OWNER !== 'undefined' ? WEEKLY_LEDGER_OWNER : '') });
+  if (ledger && ledger.ok && ledger.enabled) WEEKLY_LEDGER_INSTANCES.set(resolved, { parentId, rawSig, ledger });
+  else WEEKLY_LEDGER_INSTANCES.delete(resolved);
+  return ledger;
+}
 function autoSyncParentWeeklyLedger(s) {
   if (!s || s.archived === true) return false;
   const link = WeeklyMode.weeklyParentOf(s);
@@ -10858,16 +11350,23 @@ function autoSyncParentWeeklyLedger(s) {
   const graded = (Array.isArray(s.records) ? s.records : []).filter(r => r && r.no != null && String(r.no) !== ''
     && String(r.offlineState || '') === 'graded' && r.offlineScore != null && r.offlineScore !== ''
     && Number.isFinite(Number(r.offlineScore)));
-  if (!graded.length) return false;
-  const sig = graded.map(r => [String(r.no || ''), Number(r.offlineScore), WeeklyMode.questionKey(r.paperKey || '')].join(':')).sort().join(',');
+  // 签名必须覆盖“从 graded 改成 undecided/hard-review/rescored”的状态变化：否则最后一次保存
+  // 不会触发同步，账本里旧的 pending AI 分数就会一直残留，甚至被误当成待写回成绩。
+  const writeStates = new Set(['graded', 'rescored', 'undecided', 'hard-review']);
+  const relevant = (Array.isArray(s.records) ? s.records : []).filter(r => r && r.no != null && String(r.no) !== ''
+    && writeStates.has(String(r.offlineState || '')));
+  if (!relevant.length) return false;
+  const sig = relevant.map(r => [String(r.no || ''), String(r.offlineState || ''), Number.isFinite(Number(r.offlineScore)) ? Number(r.offlineScore) : '', WeeklyMode.questionKey(r.paperKey || '')].join(':')).sort().join(',');
   if (WEEKLY_LEDGER_SYNC_MEMO.get(childId) === sig) return false;
   const parent = readJson(sessionPath(parentId), null);
   if (!parent || parent.archived === true) return false;
   if (!(parent.config && parent.config.weekly && parent.config.weekly.enabled === true)) return false;
   const file = offlinePaths(parent).weeklyLedgerFile;
   if (!file) return false;
+  // 还没有账本且这份子会话没有 graded 结果时，不必为了清理而新建空账本。
+  if (!graded.length && !fs.existsSync(file)) return false;
   const owner = String(parent.id || parentId);
-  const led = WeeklyLedger.createWeeklyLedger({ raw: parent.config.weekly, file, parentId: owner, owner: (typeof WEEKLY_LEDGER_OWNER !== 'undefined' ? WEEKLY_LEDGER_OWNER : '') });
+  const led = weeklyLedgerForParent(parent, parent.config.weekly, file);
   if (!led.ok || !led.enabled) return false;
   const out = WeeklyLedger.syncGradedResults(led, { raw: parent.config.weekly, parentId: owner, sessions: [s] });
   if (out && out.ok) WEEKLY_LEDGER_SYNC_MEMO.set(childId, sig);
@@ -10971,6 +11470,15 @@ function isClassifyPoolRec(r) {
   if (localFinalScoreOf(r) == null) return false;
   return !isBlankPaper(r);
 }
+// 周测子会话里已定为 0 分的旧卷不再进分类/复核队列；普通单题会话保持原口径。
+function isClassifySourceRec(s, r) {
+  if (!isClassifyPoolRec(r)) return false;
+  if (s && WeeklyMode.weeklyParentOf(s)) {
+    const score = localFinalScoreOf(r);
+    if (score != null && Number(score) === 0) return false;
+  }
+  return true;
+}
 function localFinalReasonOf(r) {
   if (!r) return '';
   return String(r.offlineWhy || r.recheckWhy || r.teacherReason || r.reason || '');
@@ -11052,7 +11560,7 @@ let classifyGroupCache = { key: '', groups: 0 };
 
 function ungradedGroupCount(s) {
   const recs = (s && s.records) || [];
-  const pool = recs.filter(isClassifyPoolRec);
+  const pool = recs.filter(r => isClassifySourceRec(s, r));
   if (!pool.length) return 0;
   // 导入的历史记录用导出时的分类快照，本机当前任务的全局分类文件不属于它。
   if (s && s.imported && s.classificationSnapshot && Array.isArray(s.classificationSnapshot.sections)) {
@@ -11810,6 +12318,8 @@ function mergeAbandonedSameQuestionSessions(s) {
 }
 
 ipcMain.handle('session-new', (e, payload) => {
+  // 周测后台采集子窗口：在父任务作用域内新建子会话。不得改写全局配置/任务信息，也不得切换可见主窗口的当前会话。
+  const bgScopedNew = !!scopedRequestSession();
   const cfg = normalizeConfig((payload && payload.config) || readConfig());
   // 新任务必须从「网站已阅 0」开始：配置里可能带着上一轮的 siteReadCount，
   // 不清掉的话新建完进度条立刻显示 37/40、甚至 30/30，主循环看着像已经批完了。
@@ -11817,16 +12327,16 @@ ipcMain.handle('session-new', (e, payload) => {
   // F255b（老师 22:51「没修好」）：session-new 原来只把 0 写进新 session 内存，没同步磁盘 config.json。
   // 后续向导/接管 collectConfig 从磁盘读到旧的 826，再 writeConfig 覆盖回 session.config → 假完成复发。
   // 这里把清零后的 cfg 同步落盘，从源头断掉 826 的回流。
-  try { writeJson(CONFIG_FILE, cfg); } catch (e) {}
+  if (!bgScopedNew) try { writeJson(CONFIG_FILE, cfg); } catch (e) {}
   // F257（老师 23:11「还是826」真凶）：task-info.json 里存着旧任务的 readCount=826，
   // 接管时前端从它读回 siteReadCountHint=826（app.js 8961 行），之后每交一份 +1 → 827/828，
   // 而网站真实已阅3被"暴跌保护"挡住写不进去。新任务必须把这个残留也清0。
-  try {
+  if (!bgScopedNew) try {
     const tiPath = path.join(USER_DIR, 'task-info.json');
     const ti = readJson(tiPath, null) || {};
     writeJson(tiPath, { ...ti, readCount: 0, at: new Date().toISOString() });
   } catch (e) {}
-  try { fs.appendFileSync(path.join(USER_DIR, 'newtask-log.jsonl'), JSON.stringify({ at: new Date().toISOString(), evt: 'session-new', files: ((cfg.materials || {}).all || {}).files?.length || 0, subject: cfg.subject, siteReadCount: cfg.siteReadCount }) + '\n', 'utf-8'); } catch (e) {}
+  if (!bgScopedNew) try { fs.appendFileSync(path.join(USER_DIR, 'newtask-log.jsonl'), JSON.stringify({ at: new Date().toISOString(), evt: 'session-new', files: ((cfg.materials || {}).all || {}).files?.length || 0, subject: cfg.subject, siteReadCount: cfg.siteReadCount }) + '\n', 'utf-8'); } catch (e) {}
   const now = new Date();
   const stamp = now.getFullYear().toString()
     + String(now.getMonth() + 1).padStart(2, '0')
@@ -11854,6 +12364,20 @@ ipcMain.handle('session-new', (e, payload) => {
     gate: null,
     counters: { trialDone: 0, totalDone: 0, sinceAudit: 0, auditRound: 0 }
   };
+  if (bgScopedNew) {
+    // 只读后台作用域里新建并落盘：不合并旧会话、不碰全局 current-session.json。
+    return withSessionScope(s, () => withOfflinePaths(s, () => {
+      try {
+        saveSession(s);
+        clearRecheckTaskFiles('session-new');
+        try { fs.rmSync(path.join(offlinePaths().root, 'pause-state.json'), { force: true }); } catch (e) {}
+        try { writeAdvisorPhase('trial', { at: now.toISOString() }); } catch (e) {}
+        return { ok: true, session: s, view: buildView(s), background: true };
+      } catch (err) {
+        return { ok: false, error: String((err && err.message) || err) };
+      }
+    }));
+  }
   // v390（2026-12-05）：一评开始就写 advisor phase=trial——
   // 原来只有 tail/recheck/third/finish 写 phase，一评期间 phase.json 不存在，
   // advisor 挂 wait_phase.sh 永远只能 SAME 空挂，会话一断哨兵就永久停。
@@ -12080,7 +12604,7 @@ ipcMain.handle('session-audit-level', (e, p) => {
 // 带标记只清一次，不反复写盘；绝不碰有分数的真成绩。
 function cleanupDuplicateTailRecs(s) {
   if (!s || !Array.isArray(s.records) || s.tailDupCleanAt) return 0;
-  const core = u => String(u || '').split('?')[0].trim();
+  const core = u => paperUrlFingerprint(String(u || '').trim()).split('?')[0].trim();
   const tailRecs = s.records.filter(r => r && r.tailDirect);
   if (!tailRecs.length) return 0;
   const scoredCores = new Set(tailRecs.filter(r => r.score != null && core(r.paperUrl || r.imageUrl)).map(r => core(r.paperUrl || r.imageUrl)));
@@ -12131,6 +12655,19 @@ ipcMain.handle('tail-clean-unscored', (e, p) => {
   return { ok: true, removed };
 });
 
+// 周测采集进度轮询只需要每份记录的轻量状态；不把整份原图 base64 每秒跨 IPC 传一遍。
+ipcMain.handle('session-collect-progress', () => {
+  const s = currentSession();
+  if (!s) return { ok: false, error: '没有进行中的会话' };
+  const records = (s.records || []).filter(Boolean).map(r => ({
+    no: r.no,
+    paperKey: r.paperKey,
+    collectCount: r.collectCount,
+    siteSubmitted: r.siteSubmitted,
+    siteSubmitState: r.siteSubmitState
+  }));
+  return { ok: true, id: s.id, records };
+});
 ipcMain.handle('session-summary', () => {
   const s = currentSession();
   if (s) { try { repairScoreBoxes(s); } catch (e) {} }
@@ -12142,16 +12679,61 @@ ipcMain.handle('session-summary', () => {
 });
 // 周测父任务的账本只从 sessions/<parentId>/weekly/ledger.json 读（按会话隔离），
 // 子会话/旧单题会话没有账本路径，直接拒绝，不能落回旧公共目录。
-function readWeeklyLedger(s) {
+// 给父任务主按钮看的“可行动账本视图”：账本里可能残留记录改为待老师定分之前的旧 pending，
+// 它们不是可写回成绩，不能计入主按钮/写回份数。只做内存过滤，不改账本文件；真正的清理
+// 由 autoSyncParentWeeklyLedger（保存子会话）和写回前同步（withdrawPending）完成。
+function weeklyLedgerActionableSnapshot(ledger, parentId, sessions) {
+  try {
+    if (!ledger || !ledger.ok || !ledger.enabled || typeof ledger.snapshot !== 'function' || typeof ledger.pending !== 'function') return null;
+    const snap = ledger.snapshot();
+    if (!snap || !Array.isArray(snap.lanes)) return snap || null;
+    const owner = String(parentId || '');
+    const byKey = new Map();
+    for (const child of (Array.isArray(sessions) ? sessions : [])) {
+      if (!child || child.archived === true) continue;
+      const link = WeeklyMode.weeklyParentOf(child);
+      if (!link || String(link.parentId || '').trim() !== owner) continue;
+      const key = WeeklyMode.questionKey(link.questionKey || link.questionNo || '');
+      if (!byKey.has(key)) byKey.set(key, new Map());
+      const states = byKey.get(key);
+      for (const r of (Array.isArray(child.records) ? child.records : [])) {
+        if (!r || r.no == null || String(r.no) === '') continue;
+        states.set(String(r.no), String(r.offlineState || ''));
+      }
+    }
+    const lanes = snap.lanes.map(lane => {
+      if (!lane || typeof lane !== 'object') return lane;
+      const key = WeeklyMode.questionKey(lane.key || '');
+      const list = ledger.pending(key);
+      if (!list || !list.ok || !Array.isArray(list.list)) return lane;
+      const states = byKey.get(key) || new Map();
+      let pending = 0, writing = 0, unknown = 0;
+      for (const item of list.list) {
+        if (!item) continue;
+        const state = String(states.get(String(item.no == null ? '' : item.no)) || '');
+        const gradable = state === 'graded' || state === 'rescored';
+        if (item.status === 'pending') { if (gradable) pending += 1; }
+        else if (item.status === 'writing') writing += 1;
+        else if (item.status === 'unknown') unknown += 1;
+      }
+      return { ...lane, pending, writing, unknown, written: Math.max(0, Number(lane.written) || 0) };
+    });
+    return { ...snap, lanes };
+  } catch (e) { return null; }
+}
+function readWeeklyLedger(s, sessions) {
   if (!s || !(s.config && s.config.weekly && s.config.weekly.enabled === true)) {
     return { ok: false, code: 'not-weekly-parent', error: '当前会话不是周测父任务' };
   }
   const file = offlinePaths(s).weeklyLedgerFile;
   if (!file) return { ok: false, code: 'ledger-path-missing', error: '周测父任务缺少账本路径' };
-  const led = WeeklyLedger.createWeeklyLedger({ raw: s.config.weekly, file, parentId: s.id, owner: (typeof WEEKLY_LEDGER_OWNER !== 'undefined' ? WEEKLY_LEDGER_OWNER : '') });
+  const led = weeklyLedgerForParent(s, s.config.weekly, file);
   if (!led.ok) return led;
   if (!led.enabled) return { ok: true, enabled: false };
-  return { ok: true, enabled: true, exists: fs.existsSync(file), file, snapshot: led.snapshot() };
+  const snapshot = Array.isArray(sessions)
+    ? (weeklyLedgerActionableSnapshot(led, String(s.id || ''), sessions) || led.snapshot())
+    : led.snapshot();
+  return { ok: true, enabled: true, exists: fs.existsSync(file), file, snapshot };
 }
 // 周测每题的评分标准验收状态：只读子会话自己的评分池（rubric.json 是否已被软件验收为 ai-ready）。
 // 未验收时再报出草稿/错误提示，父任务界面据此告诉老师「哪题标准答案还没过」。
@@ -12171,6 +12753,58 @@ function weeklyLaneRubricStatus(child) {
     }) || none;
   } catch (e) { return none; }
 }
+// 修复旧周测子会话的题目满分：子会话必须跟随父任务中该题的 fullScore，
+// 不能沿用父配置当前选中题的 maxScore（历史缺陷会把所有子题都写成12分）。
+// 分值变化时同步重写 rubric-source.json，并让旧的验收缓存失效，等待按正确满分重新生成标准。
+function repairWeeklyChildQuestionScales(parent, sessions) {
+  const changed = [];
+  if (!parent || !parent.config || !parent.config.weekly || parent.config.weekly.enabled !== true) return changed;
+  if (WeeklyMode.weeklyParentOf(parent)) return changed;
+  for (const child of (Array.isArray(sessions) ? sessions : [])) {
+    const link = WeeklyMode.weeklyParentOf(child);
+    if (!link || String(link.parentId || '') !== String(parent.id || '')) continue;
+    const res = WeeklyMode.applyChildQuestionScale(parent.config, child);
+    if (!res.ok || !res.changed) continue;
+    try {
+      withOfflinePaths(child, () => { writeOfflineRubricSource(child.config, child); });
+      saveWeeklyChildScoped(child);
+      changed.push({ childId: child.id, no: res.no, maxScore: res.maxScore, previousMaxScore: res.previousMaxScore });
+    } catch (e) {
+      changed.push({ childId: child.id, no: res.no, maxScore: res.maxScore, error: String((e && e.message) || e) });
+    }
+  }
+  return changed;
+}
+
+// 周测计划/核对快照共用同一份按文件 mtime+size 失效的会话缓存：只重读发生变化的文件，
+// 避免每次打开/刷新统一核对页都重新解析 sessions 目录里几十份历史大 JSON（含历史图片）。
+function loadWeeklySessionsCached() {
+  const sessions = [];
+  if (!fs.existsSync(SESSIONS_DIR)) return sessions;
+  const seenFiles = new Set();
+  for (const fn of fs.readdirSync(SESSIONS_DIR)) {
+    if (!fn.endsWith('.json')) continue;
+    const fp = path.join(SESSIONS_DIR, fn);
+    seenFiles.add(fn);
+    let child = null;
+    try {
+      const st = fs.statSync(fp);
+      const hit = _weeklyPlanSessionCache.get(fn);
+      if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+        child = hit.data;
+      } else {
+        child = readJson(fp, null);
+        _weeklyPlanSessionCache.set(fn, { mtimeMs: st.mtimeMs, size: st.size, data: child });
+      }
+    } catch (err) { _weeklyPlanSessionCache.delete(fn); continue; }
+    if (child) { backfillWeeklyIdentity(child); sessions.push(child); }
+  }
+  for (const fn of [..._weeklyPlanSessionCache.keys()]) {
+    if (!seenFiles.has(fn)) _weeklyPlanSessionCache.delete(fn);
+  }
+  return sessions;
+}
+
 ipcMain.handle('weekly-plan', (e, payload) => {
   // 只读预检：按题返回独立的收集目标/当前进度。周测主循环尚未接管前绝不返回可启动状态。
   let s = currentSession();
@@ -12185,27 +12819,27 @@ ipcMain.handle('weekly-plan', (e, payload) => {
   }
   const raw = payload && payload.weekly ? payload.weekly : (s && s.config && s.config.weekly) || readConfig().weekly;
   let sessions = [];
-  try {
-    if (fs.existsSync(SESSIONS_DIR)) {
-      for (const fn of fs.readdirSync(SESSIONS_DIR)) {
-        if (fn.endsWith('.json')) { const child = readJson(path.join(SESSIONS_DIR, fn), null); if (child) { backfillWeeklyIdentity(child); sessions.push(child); } }
-      }
-    }
-  } catch (e) {}
+  try { sessions = loadWeeklySessionsCached(); } catch (e) {}
+  try { repairWeeklyChildQuestionScales(s, sessions); } catch (e) {}
   const plan = s && s.config && s.config.weekly && s.config.weekly.enabled
     ? WeeklyMode.aggregateWeeklyProgress(raw, s.id, sessions)
     : WeeklyMode.summarizeWeekly(raw, s ? s.records : []);
   if (!plan.ok) return plan;
   if (!plan.enabled) return { ok: true, enabled: false, questions: [], lanes: [] };
   const ledger = (s && s.config && s.config.weekly && s.config.weekly.enabled)
-    ? readWeeklyLedger(s)
+    ? readWeeklyLedger(s, sessions)
     : { ok: true, enabled: false };
   // 老师待办跨题汇总成一张清单（难卷/二评/抽检/尾卷）；只透出计数，完整记录按需走只读快照。
   const review = WeeklyReviewQueue.buildSnapshot({ parentId: s.id, children: sessions });
+  // 过卷收齐即后台预热周测分发材料；主按钮只复制口令，不启动 WB、不影响软件只接收的边界。
+  try { prewarmWeeklyDispatchWhenCollected(s, plan); } catch (e) {}
+  let classifyGroups = 0;
+  try { classifyGroups = weeklyParentClassifyPayload(s, sessions).groupCount || 0; } catch (e) {}
   return {
     // 周测的逐题过卷、分发、账本、写回与回读链路都已接入；该预检仅确认配置可汇总，
     // 不再返回旧的开发期占位拒绝码，否则第4步永远无法创建周测任务。
     ok: true, enabled: true, ready: true,
+    classifyGroups,
     ledger,
     review: { counts: review.counts, byQuestion: review.byQuestion },
     overall: { ...plan.overall, allCollected: plan.allCollected },
@@ -12219,7 +12853,7 @@ ipcMain.handle('weekly-plan', (e, payload) => {
         ? child.records.filter(r => r && r.offlineState === 'undecided').length : 0;
       return {
         lane: x.lane, key: x.key, no: x.no, title: x.title, fullScore: x.fullScore,
-        totalPapers: x.total, keepTail: x.keepTail, target: x.target, collected: x.collected,
+        totalPapers: x.total, keepTail: x.keepTail, dedupeDrops: Number(x.dedupeDrops) || 0, target: x.target, collected: x.collected,
         read: x.read, ready: x.ready, scored: x.scored, pending: x.pending, written: x.written, undecided, tailReserved: x.tailReserved,
         children,
         ...rubric,
@@ -12230,7 +12864,59 @@ ipcMain.handle('weekly-plan', (e, payload) => {
     })
   };
 });
-// 周测统一核对页的只读快照：只挑待老师处理的记录，并标记归属子会话。
+// 辅助批阅（全部记录）的周测投影：纳入每道题的全部记录（含已写回、已核对、零分和留尾），
+// 并把逐点理由与红框补到投影副本上；不改子会话原始记录。没有正式 AI 分类结果时，
+// 同一接口仍把卷完整返回，分数、原因和标注必须与单题辅助批阅一致。
+function weeklyReviewAllProjection(parent, sessions, questionNo) {
+  const snap = WeeklyReviewQueue.buildSnapshot({
+    parentId: parent.id, children: sessions, allRecords: true,
+    ...(questionNo ? { questionNo: String(questionNo) } : {})
+  });
+  const children = new Map((sessions || []).map(s => [String(s.id || ''), s]));
+  const pointsCache = new Map();
+  const rowsOf = childId => {
+    if (pointsCache.has(childId)) return pointsCache.get(childId);
+    const child = children.get(childId);
+    const map = new Map();
+    if (child) {
+      try {
+        withOfflinePaths(child, () => {
+          for (let k = 1; k <= LANE_MAX; k++) {
+            for (const row of readJsonl(offlineResultFile(k))) {
+              if (!row || !row.no || !Array.isArray(row.points)) continue;
+              map.set(String(row.no), row);
+            }
+          }
+        });
+      } catch (e) {}
+    }
+    pointsCache.set(childId, map);
+    return map;
+  };
+  for (const r of (snap.records || [])) {
+    const fromResult = rowsOf(String(r.weeklyOwnerId || ''));
+    const row = fromResult.get(String(r.no || '')) || null;
+    const pts = classifyPointsOf(r).map(p => {
+      const q = row && Array.isArray(row.points) ? row.points.find(x => String(x.id || '') === String(p.id || '')) : null;
+      const sameScore = q && q.got != null && Number(q.got) === Number(p.got);
+      return { ...p, why: String(p.why || (sameScore ? q.why || '' : '')) };
+    });
+    r.points = pts;
+    const anns = Array.isArray(r.annotations) && r.annotations.length
+      ? r.annotations : (Array.isArray(r.offlineAnnotations) ? r.offlineAnnotations : []);
+    r.annotations = anns.map(a => ({ ...a }));
+    if (r.aiScore == null) r.aiScore = row && row.score != null ? Number(row.score) : (r.offlineScore != null ? Number(r.offlineScore) : null);
+    if (r.score == null && r.offlineScore != null) r.score = Number(r.offlineScore);
+    const teacherWhy = String(r.teacherReason || r.offlineWhy || '').trim();
+    const pointText = pts.filter(p => p.why).map(p => `${String(p.id || '得分点')}：${p.why}`).join('；');
+    if (!teacherWhy && pointText) r.offlineWhy = pointText;
+    const scoreText = pts.filter(p => p.got != null).map(p => `${String(p.id || '')}${Number(p.got)}${p.max != null ? '/' + Number(p.max) : ''}`).join('，');
+    r.reviewReason = [teacherWhy || pointText || String(r.reason || ''), scoreText ? `逐点得分：${scoreText}` : '']
+      .filter(Boolean).join('\n');
+  }
+  return snap;
+}
+// 周测统一核对页的只读快照：待办清单只挑待老师处理的记录；辅助批阅走 weekly-review-all。
 // 父任务始终是当前会话；真实写回仍落各子会话自己的记录/账本，不汇总改写到父任务。
 ipcMain.handle('weekly-review-snapshot', (e, payload) => {
   try {
@@ -12242,18 +12928,41 @@ ipcMain.handle('weekly-review-snapshot', (e, payload) => {
         || WeeklyMode.weeklyParentOf(parent) || parent.archived === true) {
       return { ok: false, code: 'weekly-parent-required', error: '当前不是可用的周测父任务' };
     }
-    const sessions = [];
-    if (fs.existsSync(SESSIONS_DIR)) {
-      for (const fn of fs.readdirSync(SESSIONS_DIR)) {
-        if (!fn.endsWith('.json')) continue;
-        const child = readJson(path.join(SESSIONS_DIR, fn), null);
-        if (child) { backfillWeeklyIdentity(child); sessions.push(child); }
-      }
-    }
+    const sessions = loadWeeklySessionsCached();
     const snap = WeeklyReviewQueue.buildSnapshot({ parentId: parent.id, children: sessions });
     return { ...snap, sessionId: parent.id, sessionUpdatedAt: parent.updatedAt || '' };
   } catch (err) {
     return { ok: false, code: 'weekly-review-snapshot-failed', error: String((err && err.message) || err) };
+  }
+});
+ipcMain.handle('weekly-review-all', (e, payload) => {
+  try {
+    const want = String((payload && payload.parentId) || '').trim();
+    const parent = want ? readJson(sessionPath(want), null) : currentSession();
+    if (!parent || !(parent.config && parent.config.weekly && parent.config.weekly.enabled === true)
+        || WeeklyMode.weeklyParentOf(parent) || parent.archived === true) {
+      return { ok: false, code: 'weekly-parent-required', error: '当前不是可用的周测父任务' };
+    }
+    const sessions = loadWeeklySessionsCached();
+    const questionNo = String((payload && payload.questionNo) || '').trim();
+    // 辅助批阅按题懒加载：先只返回题目份数，再只投影当前题。
+    // 不在打开时复制/补全全部 434 份记录，更不把全部理由、得分点和红框送进渲染进程。
+    if ((payload && payload.metaOnly === true) || !questionNo) {
+      const index = WeeklyReviewQueue.buildSnapshot({ parentId: parent.id, children: sessions, allRecords: true });
+      const counts = new Map();
+      for (const r of (index.records || [])) {
+        const q = String(r.weeklyOwnerQuestionNo || '').trim();
+        if (q) counts.set(q, (counts.get(q) || 0) + 1);
+      }
+      const questions = [...counts.entries()].map(([no, count]) => ({ no, count }))
+        .sort((a, b) => (Number(a.no) - Number(b.no)) || String(a.no).localeCompare(String(b.no), undefined, { numeric: true }));
+      return { ok: true, parentId: parent.id, sessionId: parent.id, sessionUpdatedAt: parent.updatedAt || '',
+        mode: 'all', metaOnly: true, total: (index.records || []).length, questions, records: [] };
+    }
+    const snap = weeklyReviewAllProjection(parent, sessions, questionNo);
+    return { ...snap, sessionId: parent.id, sessionUpdatedAt: parent.updatedAt || '', mode: 'all', questionNo };
+  } catch (err) {
+    return { ok: false, code: 'weekly-review-all-failed', error: String((err && err.message) || err) };
   }
 });
 // ===== 周测 WB proxy 外部主控目录约定 =====
@@ -12294,7 +13003,7 @@ async function weeklyWbproxyManifestForCurrentSession(payload) {
     return { ok: false, code: 'weekly-wbproxy-manifest-failed', error: String((err && err.message) || err) };
   }
 }
-ipcMain.handle('weekly-wbproxy-manifest', (e, payload) => weeklyLedgerExclusive(() => weeklyWbproxyManifestForCurrentSession(payload)));
+ipcMain.handle('weekly-wbproxy-manifest', (e, payload) => weeklyWbproxyManifestForCurrentSession(payload));
 // ===== 周测主按钮→分发 N 路子代理（每题一个子代理）=====
 // 老师点周测父任务的主按钮后：校验每题都已过卷收齐、每题恰有一个子会话；在子会话自己的隔离
 // offline 目录里备好静态判分清单（每题固定 1 路 = 一个子代理，整题所有卷在这 1 路的 batch.json 里）；
@@ -12336,6 +13045,10 @@ function prepareWeeklyChildStaticBatch(child) {
   const off0 = (cfg0.offline && typeof cfg0.offline === 'object') ? cfg0.offline : {};
   let changed = false;
   if (Number(off0.lanes) !== 1) { child.config = { ...cfg0, offline: { ...off0, lanes: 1 } }; changed = true; }
+  if (!(child.config && child.config.weeklyDirectRubric === true)) {
+    child.config = { ...(child.config || {}), weeklyDirectRubric: true };
+    changed = true;
+  }
   // 总控的【标准答案核对指令】要读子会话 offline/rubric-source.json 的 text 字段才能整理本题标准答案；
   // 此前只有旧单题 buildOfflineWakeInstruction 才写这份投影，周测分发路径漏了，实际生成指令会指向不存在的文件。
   // 这里在子会话自己的 offline 作用域内补写（调用方 withOfflinePaths(child, ...)）；已验收的 rubric 不会被清。
@@ -12365,7 +13078,36 @@ function prepareWeeklyChildStaticBatch(child) {
     return { ok: false, code: 'weekly-batch-failed', error: (bb && bb.error) || '生成本题静态清单失败' };
   }
   const prompt = buildStaticGradeInstruction(child.config, 1, child);
-  return { ok: true, prompt, total: bb.total, part: offlinePartDir(1) };
+  return {
+    ok: true, prompt, total: bb.total, part: offlinePartDir(1),
+    root: offlinePaths().root.replace(/\\/g, '/'),
+    // 这个字段只用来告诉总控“本题是否还需要请老师确认标准答案”，不是给子代理的派发许可：
+    // 老师确认、总控写出 rubric.ai.json 后直接派，软件在后台自动接收 rubric 与结果。
+    rubricPending: !readAcceptedRubric(child.id, child.config)
+  };
+}
+
+// 过卷收齐后立即在后台预生成各评分子代理的 p1 清单/指令和周测分发文件。
+// 这只是准备本地材料，不启动 WB、不派子代理；老师点主按钮时直接复制已备好的总控口令。
+// 每个父任务每个进程只预热一次，失败后10秒才重试，避免进度轮询反复建清单。
+const _weeklyDispatchPrewarmDone = new Set();
+const _weeklyDispatchPrewarmBusy = new Set();
+const _weeklyDispatchPrewarmNextAt = new Map();
+function prewarmWeeklyDispatchWhenCollected(s, plan) {
+  if (!s || !plan || !plan.ok || !plan.enabled || plan.allCollected !== true) return;
+  const key = String(s.id || '').trim();
+  if (!key || _weeklyDispatchPrewarmDone.has(key) || _weeklyDispatchPrewarmBusy.has(key)) return;
+  const now = Date.now();
+  if (now < (_weeklyDispatchPrewarmNextAt.get(key) || 0)) return;
+  _weeklyDispatchPrewarmNextAt.set(key, now + 10000);
+  _weeklyDispatchPrewarmBusy.add(key);
+  setTimeout(async () => {
+    try {
+      const out = await weeklyDispatchForCurrentSession({ parentId: key });
+      if (out && out.ok) _weeklyDispatchPrewarmDone.add(key);
+    } catch (e) {}
+    finally { _weeklyDispatchPrewarmBusy.delete(key); }
+  }, 30);
 }
 
 async function weeklyDispatchForCurrentSession(payload) {
@@ -12379,8 +13121,9 @@ async function weeklyDispatchForCurrentSession(payload) {
     }
     const weeklyDir = offlinePaths(s).weeklyDir;
     if (!weeklyDir) return { ok: false, code: 'weekly-dir-missing', error: '周测父任务缺少 weekly 目录' };
-    const sessions = loadWeeklySessionsForDispatch();
-    const plan = WeeklyMode.aggregateWeeklyProgress(s.config.weekly, s.id, sessions);
+  const sessions = loadWeeklySessionsForDispatch();
+  try { repairWeeklyChildQuestionScales(s, sessions); } catch (e) {}
+  const plan = WeeklyMode.aggregateWeeklyProgress(s.config.weekly, s.id, sessions);
     if (!plan.ok) return { ok: false, code: 'weekly-plan-failed', error: plan.error || '周测进度读取失败' };
     if (!plan.enabled) return { ok: false, code: 'weekly-disabled', error: '周测配置未启用' };
     const lanes = Array.isArray(plan.lanes) ? plan.lanes : [];
@@ -12400,6 +13143,7 @@ async function weeklyDispatchForCurrentSession(payload) {
       const childId = String(lane.children[0] || '');
       const child = sessions.find(x => String(x.id || '') === childId);
       if (!child) return { ok: false, code: 'weekly-child-missing', error: `第${lane.no}题的子会话不存在` };
+      const childOfflineRoot = path.join(SESSIONS_DIR, childId, 'offline').replace(/\\/g, '/');
       let res = null;
       try { res = withOfflinePaths(child, () => prepareWeeklyChildStaticBatch(child)); } catch (err) { res = { ok: false, error: String((err && err.message) || err) }; }
       if (!res || !res.ok) {
@@ -12410,7 +13154,8 @@ async function weeklyDispatchForCurrentSession(payload) {
             .find(x => x && String(x.key) === String(lane.key)) || {};
           const rp = WeeklyDispatch.buildWeeklyRubricPrompt({
             no: lane.no, title: lane.title || q.title || '', childId: child.id,
-            fullScore: q.fullScore, scoreStep: (child.config && child.config.scoreStep), root: res.root
+            fullScore: q.fullScore, scoreStep: (child.config && child.config.scoreStep),
+            root: childOfflineRoot
           });
           if (!rp.ok) return { ok: false, code: 'weekly-rubric-prompt-failed', error: `第${lane.no}题：${rp.error}` };
           items.push({
@@ -12423,7 +13168,40 @@ async function weeklyDispatchForCurrentSession(payload) {
         }
         return { ok: false, code: (res && res.code) || 'weekly-prepare-failed', error: `第${lane.no}题：${(res && res.error) || '准备静态清单失败'}` };
       }
-      items.push({ no: lane.no, title: lane.title || '', childId: child.id, prompt: res.prompt });
+      if (res.rubricPending) {
+        // 软件只接收，不阻塞：清单和评分子代理指令此时已经生成好；
+        // 总控负责在收到老师确认、写完 rubric.ai.json 后立即派该题子代理，不等软件落任何回执。
+        const q = ((s.config.weekly && Array.isArray(s.config.weekly.questions)) ? s.config.weekly.questions : [])
+          .find(x => x && String(x.key) === String(lane.key)) || {};
+        const rp = WeeklyDispatch.buildWeeklyRubricPrompt({
+          no: lane.no, title: lane.title || q.title || '', childId: child.id,
+          fullScore: q.fullScore, scoreStep: (child.config && child.config.scoreStep),
+          root: childOfflineRoot
+        });
+        if (!rp || !rp.ok) return { ok: false, code: 'weekly-rubric-prompt-failed', error: `第${lane.no}题：${(rp && rp.error) || '生成标准答案核对指令失败'}` };
+        items.push({
+          no: lane.no, title: lane.title || '', childId: child.id,
+          prompt: rp.text, rubricFirst: true, gradePrompt: res.prompt || ''
+        });
+        rubricFirstNos.push(lane.no);
+        missingRubric.push(lane.no);
+        continue;
+      }
+      // 软件已收到 rubric 不代表老师在本次 WB 会话确认过标准答案：
+      // 一律附上核对指令，由 WB 先展示给老师，收到明确确认后立即派子代理；不等软件验收。
+      const qAccepted = ((s.config.weekly && Array.isArray(s.config.weekly.questions)) ? s.config.weekly.questions : [])
+        .find(x => x && String(x.key) === String(lane.key)) || {};
+      const rpAccepted = WeeklyDispatch.buildWeeklyRubricPrompt({
+        no: lane.no, title: lane.title || qAccepted.title || '', childId: child.id,
+        fullScore: qAccepted.fullScore, scoreStep: (child.config && child.config.scoreStep),
+        root: childOfflineRoot
+      });
+      if (!rpAccepted || !rpAccepted.ok) return { ok: false, code: 'weekly-rubric-prompt-failed', error: `第${lane.no}题：${(rpAccepted && rpAccepted.error) || '生成标准答案核对指令失败'}` };
+      items.push({
+        no: lane.no, title: lane.title || '', childId: child.id,
+        prompt: rpAccepted.text, rubricFirst: true, gradePrompt: res.prompt || ''
+      });
+      rubricFirstNos.push(lane.no);
     }
     fs.mkdirSync(weeklyDir, { recursive: true });
     try { _weeklyRubricChildren.set(String(s.id || ''), [...new Set(lanes.flatMap(l => l.children || []).map(String))]); } catch (e) {}
@@ -12435,7 +13213,7 @@ async function weeklyDispatchForCurrentSession(payload) {
     fs.renameSync(tmp, file);
     return {
       ok: true, laneCount: out.laneCount, names: out.names, lanes: out.lanes, file, clipboard: out.clipboard,
-      rubricFirst: out.rubricFirst, // 这些题还没有验收 rubric：总控先核对标准答案、等软件验收后才派评分子代理
+      rubricFirst: out.rubricFirst, // 这些题还需老师确认标准答案：WB确认并写完 rubric 后直接派；软件只后台接收
       missingRubric
     };
   } catch (err) {
@@ -12466,6 +13244,7 @@ function weeklyRubricSync(parent) {
       }
     }
     if (!sessions) sessions = loadWeeklySessionsForDispatch();
+    try { repairWeeklyChildQuestionScales(s, sessions); } catch (e) {}
     const plan = WeeklyMode.aggregateWeeklyProgress(s.config.weekly, s.id, sessions);
     if (!plan.ok || !plan.enabled) return { ok: false, error: (plan && plan.error) || '周测配置未启用' };
     const lanes = Array.isArray(plan.lanes) ? plan.lanes : [];
@@ -12481,6 +13260,29 @@ function weeklyRubricSync(parent) {
       let r = null;
       try {
         r = withOfflinePaths(child, () => {
+          const expectedRubric = offlinePaths().rubricAiFile;
+          // WorkBuddy 偶发把"老师确认后的标准答案"写到子会话下的 weekly-qN/rubric.ai.json。
+          // 老师确认不因落盘目录不同而失效：兼容读取这个位置，并原子复制到软件约定的 offline 位置再走同一套校验。
+          // 只认该子会话自己的题目录，绝不跨子会话扫描；内容仍由 ingestAiRubric 按 sessionId/questionNo/分值硬校验。
+          const misplaced = [
+            path.join(path.dirname(offlinePaths().root), 'weekly-q' + String(lane.no), 'rubric.ai.json'),
+            path.join(path.dirname(offlinePaths().root), 'weekly-q' + String(lane.no), 'offline', 'rubric.ai.json')
+          ];
+          for (const src of misplaced) {
+            try {
+              if (!fs.existsSync(src)) continue;
+              let shouldCopy = !fs.existsSync(expectedRubric);
+              if (!shouldCopy) {
+                try { shouldCopy = fs.statSync(src).mtimeMs > fs.statSync(expectedRubric).mtimeMs + 1; } catch (eStat) { shouldCopy = true; }
+              }
+              if (!shouldCopy) break;
+              fs.mkdirSync(path.dirname(expectedRubric), { recursive: true });
+              const tmp = expectedRubric + '.adopt-' + process.pid + '.tmp';
+              fs.copyFileSync(src, tmp);
+              fs.renameSync(tmp, expectedRubric);
+              break;
+            } catch (eCopy) {}
+          }
           if (!fs.existsSync(offlinePaths().rubricAiFile)) return { ok: false, pending: true };
           const cf = child.config || {};
           const off0 = (cf.offline && typeof cf.offline === 'object') ? cf.offline : {};
@@ -12508,7 +13310,7 @@ function weeklyRubricSync(parent) {
     return { ok: false, code: 'weekly-rubric-sync-failed', error: String((e && e.message) || e) };
   }
 }
-ipcMain.handle('weekly-dispatch', (e, payload) => weeklyLedgerExclusive(() => weeklyDispatchForCurrentSession(payload)));
+ipcMain.handle('weekly-dispatch', (e, payload) => weeklyDispatchForCurrentSession(payload));
 ipcMain.handle('weekly-rubric-sync', (e, payload) => {
   try {
     const s = currentSession();
@@ -12543,17 +13345,12 @@ ipcMain.handle('weekly-ledger-sync', (e, payload) => {
     }
     const file = offlinePaths(s).weeklyLedgerFile;
     if (!file) return { ok: false, code: 'ledger-path-missing', error: '周测父任务缺少账本路径' };
-    const led = WeeklyLedger.createWeeklyLedger({ raw: s.config.weekly, file, parentId: s.id, owner: (typeof WEEKLY_LEDGER_OWNER !== 'undefined' ? WEEKLY_LEDGER_OWNER : '') });
+    const led = weeklyLedgerForParent(s, s.config.weekly, file);
     if (!led.ok) return led;
     if (!led.enabled) return { ok: true, enabled: false };
-    const sessions = [];
-    try {
-      if (fs.existsSync(SESSIONS_DIR)) {
-        for (const fn of fs.readdirSync(SESSIONS_DIR)) {
-          if (fn.endsWith('.json')) { const child = readJson(path.join(SESSIONS_DIR, fn), null); if (child) { backfillWeeklyIdentity(child); sessions.push(child); } }
-        }
-      }
-    } catch (err) {}
+    // 与周测计划/核对页共用 mtime+size 会话缓存；不能再每个轮询都重读历史大 JSON。
+    let sessions = [];
+    try { sessions = loadWeeklySessionsCached(); } catch (err) {}
     const out = WeeklyLedger.syncGradedResults(led, { raw: s.config.weekly, parentId: s.id, sessions });
     if (!out.ok) return { ...out, snapshot: led.snapshot(), file };
     return { ...out, snapshot: led.snapshot(), file };
@@ -12568,17 +13365,14 @@ function collectWeeklyChildSessionsForWriteback(parentId, rawWeekly) {
   const cfg = WeeklyMode.normalizeWeeklyConfig(rawWeekly);
   const questionByKey = new Map(cfg.ok && cfg.enabled ? cfg.questions.map(q => [q.key, q]) : []);
   try {
-    if (fs.existsSync(SESSIONS_DIR)) {
-      for (const fn of fs.readdirSync(SESSIONS_DIR)) {
-        if (!fn.endsWith('.json')) continue;
-        const child = readJson(path.join(SESSIONS_DIR, fn), null);
-        if (!child || !child.id) continue;
-        const link = WeeklyMode.weeklyParentOf(child);
-        if (!link || String(link.parentId || '') !== String(parentId || '')) continue;
-        const q = questionByKey.get(WeeklyMode.questionKey(link.questionKey || link.questionNo || ''));
-        if (q && WeeklyMode.weeklyVersionConflict(q, link)) continue;
-        out.push(child);
-      }
+    // 评分池轮询每 5 秒会调用这里；按 mtime+size 复用已解析会话，避免反复解析几十份历史大 JSON。
+    for (const child of loadWeeklySessionsCached()) {
+      if (!child || !child.id) continue;
+      const link = WeeklyMode.weeklyParentOf(child);
+      if (!link || String(link.parentId || '') !== String(parentId || '')) continue;
+      const q = questionByKey.get(WeeklyMode.questionKey(link.questionKey || link.questionNo || ''));
+      if (q && WeeklyMode.weeklyVersionConflict(q, link)) continue;
+      out.push(child);
     }
   } catch (err) {}
   return out;
@@ -12586,7 +13380,7 @@ function collectWeeklyChildSessionsForWriteback(parentId, rawWeekly) {
 // 站点回执→账本→子会话的记录闭环：账本 written 只代表网站已确认；子会话的 graded 仍是「待写回」。
 // 这里只把「本父任务、同分、带站点验证证据」的 written 结果用状态机幂等回填为 rescored 并落盘，
 // 不做任何网络提交；落盘用当前磁盘上的子会话快照，避免覆盖评分轮询刚写入的新结果。
-function syncVerifiedWeeklyChildRecords(parentId, rawWeekly, led, at) {
+async function syncVerifiedWeeklyChildRecords(parentId, rawWeekly, led, at) {
   const stampAt = (typeof at === 'string' && at && Number.isFinite(Date.parse(at))) ? at : new Date().toISOString();
   let first;
   try {
@@ -12605,25 +13399,28 @@ function syncVerifiedWeeklyChildRecords(parentId, rawWeekly, led, at) {
   const changedChildren = [];
   const failures = [];
   for (const childId of (first.changedChildren || [])) {
-    try {
-      const child = readJson(sessionPath(childId), null);
-      if (!child || String(child.id) !== String(childId)) throw new Error('周测子会话不存在或已损坏');
-      if (child.archived === true) continue;
-      const second = WeeklyResultSync.syncWeeklyChildRecordsFromLedger({ ledger: led, children: [child], parentId, at: stampAt });
-      if (!second || !second.ok) {
-        failures.push({ childId, code: (second && second.code) || 'child-record-sync-failed', error: (second && second.error) || '子会话记录回填失败' });
-        continue;
+    // 收结果轮询可能正持有该子会话锁；等它落完新记录再回填，避免旧快照覆盖新结果。
+    await withWeeklyChildLock(childId, async () => {
+      try {
+        const child = readJson(sessionPath(childId), null);
+        if (!child || String(child.id) !== String(childId)) throw new Error('周测子会话不存在或已损坏');
+        if (child.archived === true) return;
+        const second = WeeklyResultSync.syncWeeklyChildRecordsFromLedger({ ledger: led, children: [child], parentId, at: stampAt });
+        if (!second || !second.ok) {
+          failures.push({ childId, code: (second && second.code) || 'child-record-sync-failed', error: (second && second.error) || '子会话记录回填失败' });
+          return;
+        }
+        if (second.changed > 0) {
+          child.updatedAt = stampAt;
+          backupSessionBeforeSave(child);
+          writeJson(sessionPath(child.id), sessionForDisk(child));
+          changedChildren.push(String(childId));
+          saved.push(...(second.synced || []));
+        }
+      } catch (err) {
+        failures.push({ childId: String(childId), code: 'child-record-save-failed', error: String((err && err.message) || err) });
       }
-      if (second.changed > 0) {
-        child.updatedAt = stampAt;
-        backupSessionBeforeSave(child);
-        writeJson(sessionPath(child.id), sessionForDisk(child));
-        changedChildren.push(String(childId));
-        saved.push(...(second.synced || []));
-      }
-    } catch (err) {
-      failures.push({ childId: String(childId), code: 'child-record-save-failed', error: String((err && err.message) || err) });
-    }
+    });
   }
   return {
     ok: failures.length === 0,
@@ -12637,13 +13434,136 @@ function syncVerifiedWeeklyChildRecords(parentId, rawWeekly, led, at) {
     unverified: first.unverified || []
   };
 }
-// 周测账本的写回、回读对账、维护周期共用一把进程内单飞锁：同一时刻只允许一轮在跑，
-// 避免两次 IPC 同时切子会话/读写同一份 ledger，导致写回与对账互相踩现场。
+// 智学网受控窗口的写回、回读对账、维护周期共用站点单飞锁：同一时刻只允许一轮操作网站。
+// 收结果轮询与分类不碰站点，走各自的通道/按子会话串行，不再被站点写回阻塞。
 let weeklyLedgerOpBusy = false;
 async function weeklyLedgerExclusive(fn) {
-  if (weeklyLedgerOpBusy) return { ok: false, code: 'weekly-ledger-busy', error: '已有周测写回、对账或评分池轮询任务在运行，请等待本轮结束' };
+  if (weeklyLedgerOpBusy) return { ok: false, code: 'weekly-ledger-busy', error: '已有周测站点写回或对账任务在运行，请等待本轮结束' };
   weeklyLedgerOpBusy = true;
   try { return await fn(); } finally { weeklyLedgerOpBusy = false; }
+}
+// 收结果轮询的独立单飞锁：与站点写回、分类互不阻塞；同拍重入才跳过。
+let weeklyPoolOpBusy = false;
+async function weeklyPoolExclusive(fn) {
+  if (weeklyPoolOpBusy) return { ok: false, code: 'weekly-pool-busy', error: '已有周测评分池轮询任务在运行，请等待本轮结束' };
+  weeklyPoolOpBusy = true;
+  try { return await fn(); } finally { weeklyPoolOpBusy = false; }
+}
+// 同一子会话的异步操作（评分结果落盘 / 站点回写 / 回填账本回执）只串行该子会话本身。
+const weeklyChildLockTails = new Map();
+// 同一次周测运行中，阅卷记录的身份→行号映射可跨批次短时复用；每份定位仍以绑定身份
+// 在页面当前页复核行号，若名单/行序变化会拒绝提交并强制重新盘点，绝不据旧行号盲写。
+const WEEKLY_REVIEW_INVENTORY_TTL_MS = 300000;
+let weeklyWritebackBatchRuntime = null;
+function acquireWeeklyChildLock(childId) {
+  const key = String(childId || '');
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const prev = weeklyChildLockTails.get(key) || Promise.resolve();
+  const tail = prev.then(() => gate);
+  weeklyChildLockTails.set(key, tail);
+  return prev.then(() => () => {
+    try { release(); } catch (e) {}
+    if (weeklyChildLockTails.get(key) === tail) weeklyChildLockTails.delete(key);
+  });
+}
+async function withWeeklyChildLock(childId, fn) {
+  const release = await acquireWeeklyChildLock(childId);
+  try { return await fn(); } finally { release(); }
+}
+// 周测回写批次在同一道题内复用回评面板与已核对的阅卷记录行序。每次切换题目或批次结束
+// 都回到普通阅卷页；任何写回失败也退出回评表，下一份会先重新盘点/定位，绝不复用未知现场。
+async function closeWeeklyReviewBatchPanel(runtime, questionNo) {
+  if (!runtime || typeof runtime !== 'object') return { ok: true, already: true };
+  if (!gradingWin || gradingWin.isDestroyed()) {
+    runtime.panelQuestionNo = '';
+    return { ok: false, error: '受控窗口未打开' };
+  }
+  let closed;
+  try { closed = await siteAdapterEval('reviewClose', {}, 20000); }
+  catch (err) { closed = { ok: false, error: String((err && err.message) || err) }; }
+  if (closed && closed.ok && (!questionNo || !runtime.panelQuestionNo || runtime.panelQuestionNo === questionNo)) {
+    runtime.panelQuestionNo = '';
+  }
+  return closed;
+}
+// 先按网站当前绑定身份找到真实行号，再按网站行号从大到小写同一道题：倒序与逐页往回翻一致，
+// 盘点直接停在末页开始处理，相邻卷通常可留在一页。行号来自盘点结果而不是本地卷号推测。
+async function orderWeeklyReviewWritebackItems(questionKey, items, runtime, getChildren) {
+  const list = Array.isArray(items) ? items.slice() : [];
+  const natural = list.slice().sort((a, b) => String((a && a.no) == null ? '' : a.no)
+    .localeCompare(String((b && b.no) == null ? '' : b.no), 'zh-CN', { numeric: true }));
+  if (!runtime || !(runtime.inventory instanceof Map) || list.length < 2) return natural;
+  const diag = (step, extra) => {
+    try {
+      appendJsonl(path.join(USER_DIR, 'weekly-order-diag.jsonl'), {
+        at: new Date().toISOString(), step, questionKey, pending: list.length, ...(extra || {})
+      });
+    } catch (err) {}
+  };
+  let children = [];
+  try { const fresh = getChildren(); if (Array.isArray(fresh)) children = fresh; } catch (err) {}
+  let probe = null;
+  let probeTarget = null;
+  for (const item of list) {
+    // 账本待写项只有 no/score，questionKey 在使用方这里；桥接匹配要求两者齐全。
+    const target = WeeklySiteBridge.pickWeeklyChildForItem(children, Object.assign({}, item, { questionKey }));
+    if (!target.ok) continue;
+    const child = children.find(c => c && String(c.id) === String(target.childId));
+    if (child) { probe = child; probeTarget = target; break; }
+  }
+  if (!probe || !probeTarget) { diag('no-probe', { children: children.length }); return natural; }
+  const questionNo = expectedQuestionNoOf(probe) || String(probeTarget.questionNo || questionKey);
+  if (runtime.panelQuestionNo && runtime.panelQuestionNo !== questionNo) {
+    const closed = await closeWeeklyReviewBatchPanel(runtime);
+    if (!closed || !closed.ok) { diag('close-failed', { questionNo, closed }); return natural; }
+  }
+  let inv = null;
+  let invError = '';
+  const cachedInv = runtime.inventory.get(questionNo);
+  if (cachedInv && cachedInv.inv && cachedInv.inv.ok && cachedInv.at && (Date.now() - cachedInv.at) <= WEEKLY_REVIEW_INVENTORY_TTL_MS) {
+    inv = cachedInv.inv;
+  }
+  // 登录/接管刚完成时站点可能还在首次打开阅卷页；短暂重试，避免一次瞬时盘点失败就整题退回卷号乱序。
+  for (let attempt = 0; !inv && attempt < 3; attempt++) {
+    try {
+      inv = await withWeeklyChildLock(probe.id, () => withSessionScope(probe, () =>
+        readZhixueReviewInventory({ ensureMs: 25000, inventoryMs: 60000, keepPanelOpen: true, endPage: 'last' })));
+    } catch (err) { inv = null; invError = String((err && err.message) || err); }
+    if (inv && inv.ok) break;
+    invError = invError || String((inv && (inv.error || inv.code)) || 'inventory-failed');
+    if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 1200));
+  }
+  if (inv && inv.ok) runtime.inventory.set(questionNo, { inv, at: Date.now() });
+  else runtime.inventory.delete(questionNo);
+  if (!inv || !inv.ok) {
+    diag('inventory-failed', { questionNo, probeId: probe.id, code: inv && inv.code, error: invError || (inv && inv.error) });
+    return natural;
+  }
+  const rowByNo = new Map();
+  for (const item of list) {
+    const target = WeeklySiteBridge.pickWeeklyChildForItem(children, Object.assign({}, item, { questionKey }));
+    if (!target.ok) continue;
+    const child = children.find(c => c && String(c.id) === String(target.childId));
+    const rec = child && (child.records || []).find(r => r && String(r.no || '') === String(item.no || ''));
+    const bound = SiteReviewIdentity.identityOf(rec && rec.siteIdentity);
+    if (!bound) continue;
+    const proof = SiteReviewIdentity.verifyBoundRow(inv.rows, bound);
+    if (proof && proof.ok && proof.rowNo > 0) rowByNo.set(String(item.no), proof.rowNo);
+  }
+  const sorted = list.slice().sort((a, b) => {
+    const ra = rowByNo.get(String(a && a.no));
+    const rb = rowByNo.get(String(b && b.no));
+    if (Number.isFinite(ra) && Number.isFinite(rb) && ra !== rb) return rb - ra;
+    if (Number.isFinite(ra) && !Number.isFinite(rb)) return -1;
+    if (!Number.isFinite(ra) && Number.isFinite(rb)) return 1;
+    return String(a && a.no).localeCompare(String(b && b.no), 'zh-CN', { numeric: true });
+  });
+  diag('ordered', {
+    questionNo, probeId: probe.id, inventoryRows: inv.rows.length, mapped: rowByNo.size,
+    first: sorted.slice(0, 8).map(x => ({ no: x.no, row: rowByNo.get(String(x.no)) || null }))
+  });
+  return sorted;
 }
 async function weeklyLedgerWritebackForCurrentSession(payload) {
   // 把父任务账本里 pending 的结果逐题经现有单题回评通道写回网站；只处理智学网回评通道。
@@ -12659,7 +13579,7 @@ async function weeklyLedgerWritebackForCurrentSession(payload) {
     }
     const file = offlinePaths(s).weeklyLedgerFile;
     if (!file) return { ok: false, code: 'ledger-path-missing', error: '周测父任务缺少账本路径' };
-    const led = WeeklyLedger.createWeeklyLedger({ raw: s.config.weekly, file, parentId: s.id, owner: (typeof WEEKLY_LEDGER_OWNER !== 'undefined' ? WEEKLY_LEDGER_OWNER : '') });
+    const led = weeklyLedgerForParent(s, s.config.weekly, file);
     if (!led.ok) return led;
     if (!led.enabled) return { ok: true, enabled: false };
     if (!fs.existsSync(file)) return { ok: false, code: 'ledger-not-found', error: '还没有周测结果账本，没有可写回的结果' };
@@ -12669,7 +13589,13 @@ async function weeklyLedgerWritebackForCurrentSession(payload) {
       return { ok: false, code: 'weekly-site-unsupported', error: '当前站点不支持周测按题写回（仅智学网回评通道），未写回' };
     }
     const children = collectWeeklyChildSessionsForWriteback(s.id, s.config.weekly);
+    // 写回前先按子会话最新记录同步/清理账本：已改成待老师定分（undecided/hard-review）的卷
+    // 若还残留旧 AI pending，必须在这里撤下；旧分绝不能因为用户点了主按钮而再次发到网站。
+    try {
+      WeeklyLedger.syncGradedResults(led, { raw: s.config.weekly, parentId: String(s.id || ''), sessions: children });
+    } catch (e) {}
     let activeChild = null;
+    let activeChildRelease = null;
     // 逐份回写期间已实时投影进子会话的结果也要汇总进最终 recordSync，界面汇总提示才能报出整轮实际同步份数。
     const liveSync = { ok: true, changed: 0, changedChildren: [], saved: [], failures: [] };
     const mergeLiveRecordSync = (step) => {
@@ -12680,9 +13606,24 @@ async function weeklyLedgerWritebackForCurrentSession(payload) {
       liveSync.saved.push(...(step.saved || []));
       liveSync.failures.push(...(step.failures || []));
     };
-    const out = await WeeklySiteBridge.runWeeklySiteWriteback({
+    const readChildren = () => collectWeeklyChildSessionsForWriteback(s.id, s.config.weekly);
+    const parentKey = String(s.id || '');
+    if (!weeklyWritebackBatchRuntime || weeklyWritebackBatchRuntime.parentId !== parentKey) {
+      weeklyWritebackBatchRuntime = { parentId: parentKey, inventory: new Map(), panelQuestionNo: '' };
+    }
+    const writebackBatch = weeklyWritebackBatchRuntime;
+    let out;
+    try {
+    out = await WeeklySiteBridge.runWeeklySiteWriteback({
       ledger: led, children,
+      // 每写入一份前重读子会话清单：收结果轮询可能刚新增了待写回记录。
+      getChildren: readChildren,
+      orderItems: async ({ questionKey, items }) => orderWeeklyReviewWritebackItems(questionKey, items, writebackBatch, readChildren),
       openChild: async (childId) => {
+        // 写回跨多次网站等待，必须锁住该子会话直到 rescore 保存完成；
+        // 只锁这一份，其他题的收结果轮询仍可并行。
+        if (activeChildRelease) { const old = activeChildRelease; activeChildRelease = null; old(); }
+        activeChildRelease = await acquireWeeklyChildLock(childId);
         const child = readJson(sessionPath(childId), null);
         if (!child || String(child.id) !== String(childId)) throw new Error('周测子会话不存在或已损坏');
         const link = WeeklyMode.weeklyParentOf(child);
@@ -12691,17 +13632,37 @@ async function weeklyLedgerWritebackForCurrentSession(payload) {
       },
       rescore: async (item) => {
         if (!activeChild) return { ok: false, code: 'session-scope-missing', error: '写回缺少子会话上下文，未提交分数' };
-        return await withSessionScope(activeChild, () => zhixueReviewRescore({ no: String(item.no), score: item.score }));
+        return await withSessionScope(activeChild, () => zhixueReviewRescore({ no: String(item.no), score: item.score }, writebackBatch));
+      },
+      restore: async () => {
+        if (activeChildRelease) { const rel = activeChildRelease; activeChildRelease = null; try { rel(); } catch (e) {} }
+        activeChild = null;
       },
       // 每份回执确认后立即把账本里的已写回证明投影进对应子会话记录；界面 1.5 秒轮询读到的就是最新进度。
       // 只写各子会话自己的文件，不走 saveSession，不切 CURRENT_FILE/CONFIG_FILE；若此处偶发失败，本轮结束还会再同步一次。
-      onProgress: async () => { mergeLiveRecordSync(syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led)); },
+      onProgress: async () => { mergeLiveRecordSync(await syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led)); },
       questionKeys: payload && Array.isArray(payload.questionKeys) ? payload.questionKeys : undefined,
       maxAttempts: payload && payload.maxAttempts
     });
+    } finally {
+      // 判分仍在持续产出时，两批写回之间通常只隔几秒：若账本里还有待写项，
+      // 保留当前回评面板可省去关掉再重开；真正清空待写、切题或本轮有错误时一律收起。
+      let keepPanelForNextBatch = false;
+      if (out && out.ok === true && writebackBatch.panelQuestionNo) {
+        try {
+          const latest = led.snapshot();
+          const lanes = latest && Array.isArray(latest.lanes) ? latest.lanes : [];
+          keepPanelForNextBatch = lanes.some(lane => {
+            const rest = led.pending(lane.key);
+            return !!(rest && rest.ok && Array.isArray(rest.list) && rest.list.some(x => x && x.status === 'pending'));
+          });
+        } catch (err) {}
+      }
+      if (!keepPanelForNextBatch) await closeWeeklyReviewBatchPanel(writebackBatch);
+    }
     let snapshot = null;
     try { snapshot = led.snapshot(); } catch (err) {}
-    const finalRecordSync = syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);
+    const finalRecordSync = await syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);
     const recordSync = {
       ...finalRecordSync,
       ok: finalRecordSync.ok === true && liveSync.ok === true,
@@ -12728,7 +13689,7 @@ async function weeklyLedgerReconcileForCurrentSession(payload) {
     }
     const file = offlinePaths(s).weeklyLedgerFile;
     if (!file) return { ok: false, code: 'ledger-path-missing', error: '周测父任务缺少账本路径' };
-    const led = WeeklyLedger.createWeeklyLedger({ raw: s.config.weekly, file, parentId: s.id, owner: (typeof WEEKLY_LEDGER_OWNER !== 'undefined' ? WEEKLY_LEDGER_OWNER : '') });
+    const led = weeklyLedgerForParent(s, s.config.weekly, file);
     if (!led.ok) return led;
     if (!led.enabled) return { ok: true, enabled: false };
     if (!fs.existsSync(file)) return { ok: false, code: 'ledger-not-found', error: '还没有周测结果账本，没有可对账的结果' };
@@ -12772,13 +13733,16 @@ async function weeklyLedgerReconcileForCurrentSession(payload) {
         if (!proof || !proof.ok) return { ok: false, code: (proof && proof.code) || 'identity-invalid-row', error: (proof && proof.error) || '绑定身份核对失败' };
         const score = Number(proof.row && proof.row.score);
         if (!Number.isFinite(score)) return { ok: false, code: 'readback-score-unavailable', error: '回读到的阅卷记录没有有效分数' };
-        return { ok: true, present: true, score, row: proof.rowNo, note: 'zhixue-review-inventory' };
+        // 普通 AI 已判且没有老师人工复核标记的卷：无需老师判分。网站仍是旧分时
+        // 允许重新排队并直接写回 AI 分；需要老师定分的难卷、待复核或带人工标记的记录绝不自动覆盖。
+        const aiOnly = String(rec.offlineState || '') === 'graded' && !rec.writebackManualReview;
+        return { ok: true, present: true, score, row: proof.rowNo, note: 'zhixue-review-inventory', requeueOnMismatch: aiOnly };
       },
       questionKeys: payload && Array.isArray(payload.questionKeys) ? payload.questionKeys : undefined
     });
     let snapshot = null;
     try { snapshot = led.snapshot(); } catch (err) {}
-    const recordSync = syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);
+    const recordSync = await syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);
     return { ...out, snapshot, file, recordSync };
   } catch (err) {
     return { ok: false, code: 'weekly-ledger-reconcile-failed', error: String((err && err.message) || err) };
@@ -12829,8 +13793,15 @@ async function weeklyLedgerPoolPollForCurrentSession(payload) {
     for (const child of children) {
       const link = WeeklyMode.weeklyParentOf(child) || {};
       let out = null;
+      // 只锁当前子会话读最新磁盘快照再轮询；与站点写回持有的锁互不阻塞，其他题的轮询也不受影响。
       try {
-        out = await withSessionScope(child, () => withOfflinePaths(child, () => runOfflinePoll()));
+        out = await withWeeklyChildLock(child.id, async () => {
+          // child 来自上面刚按 mtime+size 取出的会话缓存；图片池在内存中补齐即可，
+          // 不再每轮从磁盘重读并解析 20~30MB 的会话 JSON。
+          const fresh = child;
+          try { hydrateSessionImages(fresh); } catch (e) {}
+          return await withSessionScope(fresh, () => withOfflinePaths(fresh, () => runOfflinePoll()));
+        });
       } catch (err) {
         out = { ok: false, error: String((err && err.message) || err) };
       }
@@ -12870,7 +13841,7 @@ async function weeklyLedgerPoolPollForCurrentSession(payload) {
     return { ok: false, code: 'weekly-pool-poll-failed', error: String((err && err.message) || err) };
   }
 }
-ipcMain.handle('weekly-pool-poll', (e, payload) => weeklyLedgerExclusive(() => weeklyLedgerPoolPollForCurrentSession(payload)));
+ipcMain.handle('weekly-pool-poll', (e, payload) => weeklyPoolExclusive(() => weeklyLedgerPoolPollForCurrentSession(payload)));
 // ===== 周测评分池轮询节拍器：显式 start 后按固定间隔驱动评分池轮询（逐题切子会话跑离线轮询） =====
 // 每拍与手工 IPC/维护节拍器共用同一把单飞锁，调用 weeklyLedgerPoolPollForCurrentSession({})；
 // 上一拍未结束时由 WeeklyLedgerTicker 直接跳过本次节拍（不排队、不并发）；当前会话不再是周测父任务时自动停表。
@@ -12902,7 +13873,7 @@ function weeklyPoolTickerStart(payload) {
   }
   const created = WeeklyLedgerTicker.createWeeklyTicker({
     intervalMs,
-    run: () => weeklyLedgerExclusive(() => weeklyLedgerPoolPollForCurrentSession({}))
+    run: () => weeklyPoolExclusive(() => weeklyLedgerPoolPollForCurrentSession({}))
   });
   if (!created || created.ok !== true) return { ok: false, code: 'weekly-pool-ticker-unavailable', error: (created && created.error) || '周测评分池轮询节拍器不可用' };
   weeklyPoolTicker = created;
@@ -13002,6 +13973,7 @@ ipcMain.handle('session-image', (e, p) => {
 
 ipcMain.handle('session-list', () => {
   const rows = [];
+  const nextCache = new Map();
   // 历史记录摆三类：当前任务、归档过的任务、**还没结束被中断的任务**（老师 2026-11-30 补充）。
   // 只隐藏早期试点/修坑/真卷回放那些已经完成的过程会话；文件都留着，只是不在历史页显示。
   let currentId = '';
@@ -13009,7 +13981,18 @@ ipcMain.handle('session-list', () => {
   if (fs.existsSync(SESSIONS_DIR)) {
     for (const fn of fs.readdirSync(SESSIONS_DIR)) {
       if (!fn.endsWith('.json')) continue;
-      const s = readJson(path.join(SESSIONS_DIR, fn), null);
+      const fp = path.join(SESSIONS_DIR, fn);
+      let st;
+      try { st = fs.statSync(fp); } catch (e) { continue; }
+      const stamp = String(st.mtimeMs) + ':' + String(st.size);
+      const cached = SESSION_LIST_CACHE.get(fn);
+      if (cached && cached.stamp === stamp) {
+        nextCache.set(fn, cached);
+        if (!cached.hasRecords && cached.id !== currentId) continue;
+        if (cached.row) rows.push(cached.row);
+        continue;
+      }
+      const s = readJson(fp, null);
       if (!s || !s.id) continue;
       // 'batch' 是早期开发留下的回放会话，不是老师要接着批的任务，别混进来
       const unfinished = !!s.phase && !['done', 'batch', 'archived'].includes(s.phase) && !s.archived;
@@ -13019,10 +14002,13 @@ ipcMain.handle('session-list', () => {
       // ②一堆 recs=0 的空任务占满前端前12条，把真有数据的挤掉。
       // 改：**有记录的会话一律显示**（不管done与否），0记录且非当前的空任务不显示。
       const hasRecords = recN > 0;
-      if (!hasRecords && s.id !== currentId) continue;   // 空任务不占历史位
-      if (!(s.archived || unfinished || hasRecords || s.id === currentId)) continue;
+      if (!hasRecords && s.id !== currentId) { nextCache.set(fn, { stamp, id: s.id, hasRecords: false, row: null }); continue; }   // 空任务不占历史位
+      if (!(s.archived || unfinished || hasRecords || s.id === currentId)) {
+        nextCache.set(fn, { stamp, id: s.id, hasRecords: false, row: null });
+        continue;
+      }
       const v = buildView(s);
-      rows.push({
+      const row = {
         id: s.id,
         createdAt: s.createdAt,
         updatedAt: s.updatedAt,
@@ -13036,9 +14022,13 @@ ipcMain.handle('session-list', () => {
         hard: v.hard,
         archived: !!s.archived,   // F296：历史卡片「再次二评」按钮要据此隐藏归档任务
         imported: !!s.imported   // 导入的分享包：历史里仍按只读记录打开
-      });
+      };
+      nextCache.set(fn, { stamp, id: s.id, hasRecords, row });
+      rows.push(row);
     }
   }
+  SESSION_LIST_CACHE.clear();
+  for (const [fn, entry] of nextCache) SESSION_LIST_CACHE.set(fn, entry);
   return rows.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
 });
 
@@ -13255,7 +14245,7 @@ ipcMain.handle('session-record', (e, p) => {
       const dup = (s.records || []).find(r => String(r.paperSecret || '') === sec);
       if (dup) {
         dup.image = String(p.image || dup.image || '');
-        dup.paperUrl = String(p.paperUrl || dup.paperUrl || '');
+        dup.paperUrl = paperUrlFingerprint(String(p.paperUrl || dup.paperUrl || ''));
         dup.paperTitle = String(p.paperTitle || dup.paperTitle || '');
         const dupAt = new Date().toISOString();
         dup.siteSubmitted = false;
@@ -13287,7 +14277,7 @@ ipcMain.handle('session-record', (e, p) => {
     confidence: Number.isFinite(Number(p.confidence)) ? Number(p.confidence) : null,
     reason: String(p.reason || ''),
     image: String(p.image || ''),
-    paperUrl: String(p.paperUrl || ''),
+    paperUrl: paperUrlFingerprint(String(p.paperUrl || '')),
     paperTitle: String(p.paperTitle || ''),
     paperSecret: String(p.paperSecret || ''),
     annotations: Array.isArray(p.annotations) ? p.annotations.slice(0, 20) : [],
@@ -13383,7 +14373,10 @@ function tailPaperKey(url, dataURL) {
 }
 
 function tailUrlCore(u) {
-  return String(u || '').split('?')[0].trim();
+  const s = String(u || '').trim();
+  // 本地截图/短指纹不是阅卷页上的卷标识，和 renderer 的 tailUrlCoreLocal 保持同口径。
+  if (!s || /^(data|blob):/i.test(s)) return '';
+  return s.split('?')[0].trim();
 }
 
 // 读网站当前答题卡身份（不取图，速度快），用于尾卷提交前确认“网站当前卷就是软件展示的这份”。
@@ -13561,9 +14554,9 @@ ipcMain.handle('tail-direct-fetch', async (e, p) => withWeeklyOwnerScope(p || {}
     // ——老记录"第455份"score=1已交、新hash记录"尾卷-XQDX0D"score=null，改过的分被空壳盖住）：
     // 查重必须按「图片核心URL」认同一份卷，不管旧记录卷号是"第N份"还是hash。
     // 命中就复用那条（哪怕已有成绩），绝不再建第二条空记录。不同图=新卷直接建。
-    const paperCore = paperUrl.split('?')[0].trim();
+    const paperCore = paperUrlFingerprint(paperUrl.split('?')[0].trim());
     const exist = (s.records || []).find(x => {
-      const u = String((x && (x.paperUrl || x.imageUrl)) || '').split('?')[0].trim();
+      const u = paperUrlFingerprint(String((x && (x.paperUrl || x.imageUrl)) || '').trim()).split('?')[0].trim();
       return (paperCore && u === paperCore) || String(x && x.no) === no || String(x && x.no) === legacyNo;
     });
     if (exist) {
@@ -14238,41 +15231,10 @@ function classifySections(recs) {
   return out;
 }
 
-// 老师 19:15：软件本地分类也要显示；有子代理结果时保留子代理结果，
-// 本地分组只补子代理没覆盖到的卷，不覆盖/不重复 AI 分组。
+// 老师 2027-01-01：同类卷由判分子代理判完后直接给；软件不按分数本地兜底。
+// 难卷/尾卷是任务事实单列，其余普通卷只用子代理交来的正式分组。
 function mergedClassifySections(s, ungraded) {
-  const ai = classifyAgentSections(s, ungraded) || [];
-  // 代理看图分组是正式结果；本地粗分只给代理尚未覆盖的卷做临时兜底。
-  // 同一份卷一旦已有代理分组，就绝不再并列显示它的粗分卡，否则界面会像有两套结果。
-  const byK = new Map();
-  for (const sec of ai) byK.set(sec.k, { k: sec.k, name: sec.name, hint: sec.hint || '', groups: (sec.groups || []).slice() });
-  const agentNos = new Set();
-  for (const sec of ai) for (const g of (sec.groups || [])) for (const n of (g._allNos || g.nos || [])) agentNos.add(String(n));
-  const uncoveredForLocal = (ungraded || []).filter(r => r && !agentNos.has(String(r.no)));
-  const local = uncoveredForLocal.length ? (classifySections(uncoveredForLocal) || []) : [];
-  for (const sec of local) {
-    const target = byK.get(sec.k) || { k: sec.k, name: sec.name, hint: sec.hint || '', groups: [] };
-    for (const g of (sec.groups || [])) {
-      // classifySections 只收到代理未覆盖的卷，所以这里得到的全是待补位的临时粗分组。
-      const nos = ((g && g.nos || []).map(n => String(n || '')).filter(Boolean));
-      target.groups.push({ ...g, source: 'local', provisional: true, advisory: true });
-    }
-    byK.set(sec.k, target);
-  }
-  const SEC_ORDER = { A1: 1, A2: 2, A0: 3, B: 4, C: 5 };
-  const rank = k => (SEC_ORDER[k] != null ? SEC_ORDER[k] : 9);
-  const out = [];
-  for (const sec of byK.values()) {
-    const groups = (sec.groups || []).sort((a, b) => {
-      if (!!a.source && a.source !== 'local' && b.source === 'local') return -1;
-      if (!!b.source && b.source !== 'local' && a.source === 'local') return 1;
-      return (Number(b.count) || 0) - (Number(a.count) || 0);
-    });
-    if (!groups.length) continue;
-    const total = groups.reduce((n, g) => n + (Number(g.count) || 0), 0);
-    out.push({ k: sec.k, name: sec.name, hint: sec.hint || '', total, groupCount: groups.length, groups });
-  }
-  return out.sort((a, b) => rank(a.k) - rank(b.k));
+  return classifyAgentSections(s, ungraded) || [];
 }
 
 // 同类判定：和这份卷在**同一个得分点、同一个写法**上的卷，才算同类
@@ -14304,14 +15266,16 @@ function sameAnswerNos(seed, pool) {
 
 function classifyPayloadFromSections(s, sections) {
   sections = Array.isArray(sections) ? sections : [];
-  const ungraded = (s.records || []).filter(isClassifyPoolRec);
+  const ungraded = (s.records || []).filter(r => isClassifySourceRec(s, r));
   const groupCount = sections.reduce((a, x) => a + x.groupCount, 0);
   const hasAgent = sections.some(sec => (sec.groups || []).some(g => g.source && g.source !== 'local'));
   const hasLocal = sections.some(sec => (sec.groups || []).some(g => g.source === 'local'));
   // 老师 2026-12-03 23:54：粗分不再补位后，子代理漏掉的卷会悄悄消失——显式算覆盖率。
   // 只报数量和卷号，不放错误粗分（符合"归属不对就不显示粗分"）。
   const covered = new Set();
-  for (const sec of sections) for (const g of (sec.groups || [])) for (const n of (g.nos || [])) covered.add(String(n));
+  for (const sec of sections) for (const g of (sec.groups || [])) {
+    for (const n of (g._allNos || g.nos || [])) covered.add(String(n));
+  }
   const uncoveredNos = ungraded.map(r => String(r.no)).filter(n => !covered.has(n));
   return {
     total: ungraded.length,
@@ -14330,7 +15294,7 @@ function classificationSnapshotFor(s) {
   if (s && s.imported && s.classificationSnapshot && Array.isArray(s.classificationSnapshot.sections)) {
     return JSON.parse(JSON.stringify(s.classificationSnapshot));
   }
-  const ungraded = ((s && s.records) || []).filter(isClassifyPoolRec);
+  const ungraded = ((s && s.records) || []).filter(r => isClassifySourceRec(s, r));
   let sections = [];
   try { if (ungraded.length) sections = mergedClassifySections(s, ungraded); } catch (e) { sections = []; }
   let agentGroups = [];
@@ -14358,16 +15322,114 @@ function classificationSnapshotFor(s) {
   return snap;
 }
 
+function weeklyPaperNoCompare(a, b) {
+  const sa = String(a == null ? '' : a), sb = String(b == null ? '' : b);
+  const na = Number(sa), nb = Number(sb);
+  if (sa !== '' && sb !== '' && Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
+  return sa.localeCompare(sb, undefined, { numeric: true });
+}
+function weeklyCloneClassifySections(sections, prefix, qno, childId) {
+  return (Array.isArray(sections) ? sections : []).map(sec => {
+    const groups = (sec.groups || []).map(g => {
+      const allNos = (g._allNos ? Array.from(g._allNos) : (g.nos || [])).map(String).filter(Boolean).sort(weeklyPaperNoCompare);
+      const nos = (Array.isArray(g.nos) ? g.nos : []).map(String).filter(Boolean).sort(weeklyPaperNoCompare);
+      const minorityNos = (g.minorityNos || []).map(String).filter(Boolean).sort(weeklyPaperNoCompare);
+      const sampleNo = nos[0] || String(g.sampleNo || '');
+      const cloned = { ...g, nos, minorityNos, sampleNo, childId: String(childId || ''), _weeklyOrder: allNos.length ? allNos[0] : sampleNo };
+      Object.defineProperty(cloned, '_allNos', { value: new Set(allNos), enumerable: false });
+      return cloned;
+    }).sort((a, b) => weeklyPaperNoCompare(a._weeklyOrder, b._weeklyOrder));
+    for (const g of groups) delete g._weeklyOrder;
+    return {
+      k: String(prefix) + '|' + String(sec.k || ''),
+      pointKey: String(sec.k || ''),
+      name: qno != null && qno !== '' ? `第${qno}题 · ${String(sec.name || '')}` : String(sec.name || ''),
+      hint: String(sec.hint || ''),
+      total: groups.reduce((n, g) => n + (Number(g.count) || 0), 0),
+      groupCount: groups.length,
+      groups
+    };
+  }).filter(sec => sec.groups.length);
+}
+// 周测父任务的分类：按题自然顺序汇总子会话各自离线分类结果；卷号按自然顺序排列，
+// 让老师抽看/录入时按题目与卷号顺序走。父任务本身不复制 records。
+function weeklyParentClassifyPayload(parent, sessions) {
+  const parentId = String((parent && parent.id) || '');
+  const children = (Array.isArray(sessions) ? sessions : []).filter(child => {
+    if (!child || child.archived === true) return false;
+    const link = WeeklyMode.weeklyParentOf(child);
+    return !!(link && String(link.parentId || '') === parentId);
+  }).sort((a, b) => {
+    const la = WeeklyMode.weeklyParentOf(a) || {}, lb = WeeklyMode.weeklyParentOf(b) || {};
+    return weeklyPaperNoCompare(la.questionNo != null ? la.questionNo : '', lb.questionNo != null ? lb.questionNo : '')
+      || String(la.questionKey || '').localeCompare(String(lb.questionKey || ''))
+      || String(a.id || '').localeCompare(String(b.id || ''));
+  });
+  const sections = [];
+  const uncoveredNos = [];
+  let total = 0, uncovered = 0, teacherScored = 0;
+  let anyAgent = false, anyLocal = false, anyStale = false;
+  for (const child of children) {
+    const link = WeeklyMode.weeklyParentOf(child) || {};
+    let snap = null;
+    try {
+      snap = withOfflinePaths(child, () => classificationSnapshotFor(child));
+    } catch (e) { snap = null; }
+    if (!snap) continue;
+    total += Number(snap.total) || 0;
+    uncovered += Number(snap.uncovered) || 0;
+    teacherScored += Number(snap.teacherScored) || 0;
+    for (const no of (snap.uncoveredNos || [])) {
+      if (uncoveredNos.length < 60) uncoveredNos.push(`第${link.questionNo != null ? link.questionNo : '?'}题:${no}`);
+    }
+    for (const sec of (snap.sections || [])) {
+      for (const g of (sec.groups || [])) {
+        if (!g.source || g.source === 'local') anyLocal = true;
+        else {
+          anyAgent = true;
+          if (g.source === 'classify-agent-stale') anyStale = true;
+        }
+      }
+    }
+    const prefix = 'q' + String(link.questionKey || link.questionNo || link.parentId || '');
+    sections.push(...weeklyCloneClassifySections(snap.sections || [], prefix, link.questionNo != null ? link.questionNo : '', child.id));
+  }
+  return {
+    ok: true,
+    total,
+    groupCount: sections.reduce((n, sec) => n + (Number(sec.groupCount) || 0), 0),
+    uncovered,
+    uncoveredNos,
+    source: anyAgent && anyLocal ? 'mixed' : (anyAgent ? (anyStale ? 'classify-agent-stale' : 'classify-agent') : 'local'),
+    teacherScored,
+    sections,
+    weekly: true
+  };
+}
+
 // 按答案归类（给界面看的）。导入的历史记录优先用随包保存的分类快照，保证同类卷与本机当前任务隔离。
 ipcMain.handle('session-classify', () => {
   const s = currentSession();
   if (!s) return { ok: false, error: '没有进行中的会话' };
+  if (s.config && s.config.weekly && s.config.weekly.enabled === true && !WeeklyMode.weeklyParentOf(s)) {
+    let sessions = [];
+    try {
+      if (fs.existsSync(SESSIONS_DIR)) {
+        for (const fn of fs.readdirSync(SESSIONS_DIR)) {
+          if (!fn.endsWith('.json')) continue;
+          const child = readJson(path.join(SESSIONS_DIR, fn), null);
+          if (child) { backfillWeeklyIdentity(child); sessions.push(child); }
+        }
+      }
+    } catch (e) {}
+    return weeklyParentClassifyPayload(s, sessions);
+  }
   const snap = s.imported ? s.classificationSnapshot : null;
   if (snap && Array.isArray(snap.sections)) {
     const payload = classifyPayloadFromSections(s, snap.sections);
     return { ok: true, ...payload, source: snap.source || payload.source, restored: true };
   }
-  const ungraded = (s.records || []).filter(isClassifyPoolRec);
+  const ungraded = (s.records || []).filter(r => isClassifySourceRec(s, r));
   if (!ungraded.length) return { ok: true, total: 0, groupCount: 0, sections: [], source: 'local' };
   // 老师 19:15：软件本地分类也显示；有子代理结果时保留子代理结果，本地只补没覆盖到的卷。
   const sections = mergedClassifySections(s, ungraded);
@@ -14488,6 +15550,9 @@ ipcMain.handle('session-confirm', (e, p) => withWeeklyOwnerScope(p, () => {
   if (!s) return { ok: false, error: '没有进行中的会话' };
   const no = String((p && p.no) || '');
   const rec = s.records.find(r => r.no === no);
+  if (rec && (rec.offlineState === 'undecided' || rec.offlineState === 'hard-review')) {
+    return { ok: false, error: '这是待老师定分的难卷，请填写教师分数并点「按此分通过」后加入写回队列' };
+  }
   if (!rec || rec.score == null) return { ok: false, error: '找不到这份答卷，或这是难卷，请填写教师分数后确认' };
   const before = snapshotForUndo(rec);
   if (p && p.teacherComment) rec.teacherComment = String(p.teacherComment);
@@ -15518,6 +16583,16 @@ function onGradingNavigate(url, sourceWin) {
     const logFile = path.join(USER_DIR, 'nav-log.jsonl');
     fs.appendFileSync(logFile, JSON.stringify({ at: new Date().toISOString(), url: u }) + '\n', 'utf-8');
   } catch (e) {}
+  // 智学网登录页一出现就按当前网站自动填入已保存的账号密码；验证码仍由老师完成。
+  if (/\/login(?:\.html)?(?:[?#]|\/|$)/i.test(u)) {
+    setTimeout(() => {
+      try {
+        if (!gradingWin || gradingWin.isDestroyed() || gradingWin !== sourceWin) return;
+        if (!/\/login(?:\.html)?(?:[?#]|\/|$)/i.test(gradingWin.webContents.getURL() || '')) return;
+        autofillGradingLoginInternal().catch(() => {});
+      } catch (e) {}
+    }, 1500);
+  }
   const isView = /\/mark\/v\d+\/view\//i.test(u);
   const isTaskList = /\/mark\//i.test(u) && !isView;
   try { fs.appendFileSync(path.join(USER_DIR, 'nav-log.jsonl'), JSON.stringify({ at: new Date().toISOString(), evt: 'judge', isView, isTaskList, navTaskShown, navTakeoverSent }) + '\n', 'utf-8'); } catch (e) {}
@@ -16392,6 +17467,66 @@ ipcMain.handle('site-sync-tasklist', async () => {
   }
 });
 
+// 周测后台过卷：每道子题开跑前强制把受控阅卷窗口切到当前子会话的题号。
+// 不能依赖 site-sync-tasklist 的 2 分钟节流：首轮若网站尚未就绪/被锁定，后续两分钟都不会再切，
+// 整题会拿着上一题页面空跑并把 0 分占位写到错题上。这里每次开跑都核对并切题，失败即拒绝过卷。
+ipcMain.handle('site-ensure-task-question', async () => {
+  if (gradingAuthResetInProgress) return { ok: false, code: 'auth-reset', error: '正在重新登录阅卷网站，暂不能开始过卷' };
+  const adapter = gradingSiteAdapter();
+  if (!adapter) return { ok: true, skipped: true, reason: 'legacy-site' };
+  if (!gradingWin || gradingWin.isDestroyed()) return { ok: false, code: 'window-closed', error: '受控阅卷窗口未打开，无法核对网站题号' };
+  const wantedNo = expectedQuestionNoOf(currentSession());
+  if (!wantedNo) return { ok: false, code: 'question-unreadable', error: '当前任务缺少题号，无法核对网站题号' };
+  const readSt = async () => {
+    try { return await siteAdapterEval('status', null, 10000); }
+    catch (err) { return { ok: false, error: '读取网站题号失败：' + ((err && err.message) || String(err)) }; }
+  };
+  let st = await readSt();
+  // 智学网适配器的 status 在教师首页/微应用过渡页也会返回 ok:true，但 ready、taskList 都是 false；
+  // 只判断 ok:false 会把首页当成“已就绪但没有题号”，随后 ensureQuestion 直接报“不在阅卷页”。
+  if (!st || st.ok === false || (adapter.id === 'zhixue' && !st.ready && !st.taskList && !st.loginPage)) {
+    if (adapter.id !== 'zhixue') return { ok: false, code: 'status-failed', error: (st && st.error) || '读取网站题号失败' };
+    if (st && st.loginPage) return { ok: false, code: 'login-required', error: '智学网尚未登录，无法开始过卷' };
+    // 老师登录后通常停在教师首页；首页既不是任务列表也不是阅卷页。
+    // 先点左侧「考试阅卷」进入任务列表，再按目标题号点进阅卷页。
+    let nav = null;
+    try { nav = await siteAdapterEval('goTaskList', null, 15000); }
+    catch (err) { return { ok: false, code: 'tasklist-failed', error: '进入智学网考试阅卷异常：' + ((err && err.message) || String(err)) }; }
+    if (nav && nav.loginPage) return { ok: false, code: 'login-required', error: '智学网尚未登录，无法开始过卷' };
+    if (!nav || !nav.ok) return { ok: false, code: 'tasklist-failed', error: (nav && nav.error) || '未能进入智学网考试阅卷' };
+    for (let i = 0; i < 30; i++) {
+      await new Promise(r => setTimeout(r, 500));
+      st = await readSt();
+      if (st && st.ok && (st.taskList || st.ready || st.hasPaper || st.hasEditor)) break;
+    }
+  }
+  if (!st || st.ok === false) return { ok: false, code: 'status-failed', error: (st && st.error) || '读取网站题号失败' };
+  if (adapter.id === 'zhixue' && !st.taskList && !st.ready && !st.hasPaper && !st.hasEditor) {
+    return { ok: false, code: 'tasklist-timeout', error: '未能进入智学网考试阅卷任务列表，未开始过卷' };
+  }
+  // 智学网登录后可能停在任务列表页，先按题号点进阅卷页，再交给适配器稳定校验/切题。
+  if (adapter.id === 'zhixue' && st.taskList === true) {
+    let opened = null;
+    try { opened = await siteAdapterEval('clickTask', { targetNo: wantedNo }, 30000); }
+    catch (err) { return { ok: false, code: 'question-switch-failed', error: '从智学网任务列表进入第' + wantedNo + '题异常：' + ((err && err.message) || String(err)) }; }
+    if (!opened) return { ok: false, code: 'question-switch-timeout', error: '从智学网任务列表进入第' + wantedNo + '题超时，未开始过卷' };
+    if (!opened.ok) return { ok: false, code: opened.code || 'question-switch-failed', error: opened.error || ('未能从智学网任务列表进入第' + wantedNo + '题') };
+  }
+  let ensured = null;
+  try { ensured = await siteAdapterEval('ensureQuestion', { expectedQuestionNo: wantedNo }, 30000); }
+  catch (err) { return { ok: false, code: 'question-switch-failed', error: '切换网站第' + wantedNo + '题异常：' + ((err && err.message) || String(err)) }; }
+  if (!ensured) return { ok: false, code: 'question-switch-timeout', error: '切换网站第' + wantedNo + '题超时，未开始过卷' };
+  if (!ensured.ok) return { ok: false, code: ensured.code || 'question-switch-failed', error: ensured.error || ('未能切换到任务第' + wantedNo + '题') };
+  let st2 = null;
+  try { st2 = await siteAdapterEval('status', null, 10000); }
+  catch (err) { st2 = null; }
+  const siteNo = TaskSelection.cleanNo(st2 && st2.currentQuestionNo);
+  if (siteNo && siteNo !== wantedNo) {
+    return { ok: false, code: 'question-mismatch', error: `网站当前第${siteNo}题，任务要求第${wantedNo}题；未开始过卷` };
+  }
+  return { ok: true, questionNo: siteNo || wantedNo, source: adapter.id };
+});
+
 // F180：把取图逻辑抽成函数，供 site-image IPC 和 tail-direct-fetch 共用。
 // 跨域答题卡会污染 canvas → SITE_IMAGE_CODE 的 toDataURL 抛 "Tainted canvases may not be exported"，
 // 这里统一处理：优先下载原图 URL、再截图兜底。
@@ -16667,7 +17802,12 @@ async function readZhixueReviewInventory(limits) {
     if (!ensured) return { ok: false, code: 'question-switch-timeout', error: '切换智学网第' + expectedQuestionNo + '题超时，未读写任何回评分数' };
     if (!ensured.ok) return ensured;
   }
-  try { got = await siteAdapterEval('reviewInventory', { expectedQuestionNo }, inventoryMs); }
+  const inventoryExtras = {};
+  if (limits && limits.keepPanelOpen === true) {
+    inventoryExtras.keepPanelOpen = true;
+    if (limits.endPage === 'last' || limits.endPage === 'first') inventoryExtras.endPage = limits.endPage;
+  }
+  try { got = await siteAdapterEval('reviewInventory', { expectedQuestionNo, ...inventoryExtras }, inventoryMs); }
   catch (err) { return { ok: false, error: (err && err.message) || String(err) }; }
   if (!got) return { ok: false, error: '盘点智学网阅卷记录超时，未改动任何分数' };
   if (!got.ok) return got;
@@ -16827,7 +17967,7 @@ ipcMain.handle('session-writeback-manual-requeue', (e, p) => {
   return { ok: true, no, maxAutoAttempts: WritebackRetryPolicy.MAX_AUTO_ATTEMPTS };
 });
 
-async function zhixueReviewRescore(payload) {
+async function zhixueReviewRescore(payload, runtime) {
   if (!gradingWin || gradingWin.isDestroyed()) return { handled: true, ok: false, error: '受控窗口未打开' };
   const adapter = gradingSiteAdapter();
   if (!adapter || adapter.id !== 'zhixue') return { handled: false };
@@ -16859,14 +17999,33 @@ async function zhixueReviewRescore(payload) {
     return { handled: true, ok: false, code: 'site-review-identity-unbound',
       error: '这份记录没有绑定网站阅卷行的学生身份，无法证明该改哪一份。已停止自动回写，未改动网站分数；请先在网站核对成绩和名单。' };
   }
-  const inventory = () => readZhixueReviewInventory();
+  const batch = runtime && runtime.inventory instanceof Map ? runtime : null;
+  const questionNo = expectedQuestionNoOf(session);
+  // 同题同一写回批次里复用一遍已核对的阅卷记录身份/行号与回评面板；
+  // 在途提交、隔离复查以及任何界面定位失败都强制重新盘点，绝不沿用可能过期的行号。
+  const inventory = async (force) => {
+    if (batch && !force) {
+      const cached = batch.inventory.get(questionNo);
+      if (cached && cached.inv && cached.inv.ok && cached.at && (Date.now() - cached.at) <= WEEKLY_REVIEW_INVENTORY_TTL_MS) return cached.inv;
+    }
+    const inv = await readZhixueReviewInventory();
+    if (batch) {
+      batch.panelQuestionNo = '';
+      if (inv && inv.ok) batch.inventory.set(questionNo, { inv, at: Date.now() });
+      else batch.inventory.delete(questionNo);
+    }
+    return inv;
+  };
+  if (batch && batch.panelQuestionNo && batch.panelQuestionNo !== questionNo) {
+    await closeWeeklyReviewBatchPanel(batch);
+  }
   if (rec.writebackQuarantine) {
     // 旧版把“分数已经落库、全表差异也确认只改了目标学生，仅第二次打开记录表看UI失败”
     // 也当成未知副作用锁死。这里只做只读复核，不提交：新鲜全表能证明绑定学生分数=目标，
     // 就解除这条误锁；任何盘点/身份/分数不符仍然保持锁定。
     const held = rec.writebackQuarantine;
     if (held && held.code === 'review-reread-failed') {
-      const fresh = await inventory();
+      const fresh = await inventory(true);
       const proof = fresh && fresh.ok ? SiteReviewIdentity.verifyBoundRow(fresh.rows, bound) : null;
       if (proof && proof.ok && proof.rowNo > 0 && Math.abs(Number(proof.row.score) - score) < 0.001) {
         const closed = await siteAdapterEval('reviewClose', {}, 20000);
@@ -16881,24 +18040,35 @@ async function zhixueReviewRescore(payload) {
     return { handled: true, ok: false, quarantined: true, code: 'writeback-quarantined',
       error: '该记录上次提交后的全表核对未通过，已锁定自动回写；请先在网站核对成绩，不能自动重试或猜分结账。', row: rec.writebackQuarantine };
   }
+  let batchKeepOpen = false;
   try {
     let inv = await inventory();
     if (!inv.ok) return { handled: true, ok: false, code: inv.code || 'review-inventory-failed', error: inv.error || '无法核对阅卷记录身份，未提交' };
     let target = SiteReviewIdentity.verifyBoundRow(inv.rows, bound);
     if (!target.ok || !(target.rowNo > 0)) {
+      if (batch) batch.inventory.delete(questionNo);
       return { handled: true, ok: false, code: target.code || 'identity-invalid-row', error: target.error || '绑定身份没有有效行号，未提交' };
     }
     let row = target.rowNo;
     let sel = await siteAdapterEval('reviewSelect', { row, identity: bound, expectedQuestionNo: expectedQuestionNoOf(currentSession()) }, 60000);
-    if (!sel) return { handled: true, ok: false, error: '智学网回评定位超时' };
-    if (!sel.ok) return { handled: true, ok: false, code: sel.code || 'review-select-failed', error: sel.error || '定位智学网回评记录失败' };
+    if (!sel) { if (batch) batch.inventory.delete(questionNo); return { handled: true, ok: false, error: '智学网回评定位超时' }; }
+    if (!sel.ok) {
+      if (batch) batch.inventory.delete(questionNo);
+      return { handled: true, ok: false, code: sel.code || 'review-select-failed', error: sel.error || '定位智学网回评记录失败' };
+    }
     if (sel.scoreStable !== true) {
+      if (batch) batch.inventory.delete(questionNo);
       return { handled: true, ok: false, error: '智学网回评定位未确认稳定，已取消提交（未写任何分数）', row, currentScore: sel.currentScore };
     }
     if (sel.currentScore != null && Math.abs(Number(sel.currentScore) - score) < 0.001) {
-      const closed = await siteAdapterEval('reviewClose', {}, 20000);
-      if (!closed || !closed.ok) {
-        return { handled: true, ok: false, error: '目标分已一致，但退出阅卷记录表失败：' + ((closed && closed.error) || '未知错误'), row };
+      if (batch) {
+        batch.panelQuestionNo = questionNo;
+        batchKeepOpen = true;
+      } else {
+        const closed = await siteAdapterEval('reviewClose', {}, 20000);
+        if (!closed || !closed.ok) {
+          return { handled: true, ok: false, error: '目标分已一致，但退出阅卷记录表失败：' + ((closed && closed.error) || '未知错误'), row };
+        }
       }
       if (rec.writebackPending) { delete rec.writebackPending; saveSession(session); }
       return { handled: true, ok: true, reviewed: true, skipped: true, verifiedScore: Number(sel.currentScore), row, verifiedBy: 'bound-identity-stable' };
@@ -16909,7 +18079,7 @@ async function zhixueReviewRescore(payload) {
       const pendingAt = Date.parse(rec.writebackPending.at || '') || 0;
       const remaining = Math.max(0, 30000 - (Date.now() - pendingAt));
       if (remaining) await new Promise(r => setTimeout(r, remaining));
-      const fresh = await inventory();
+      const fresh = await inventory(true);
       const settled = fresh && fresh.ok ? SiteReviewIdentity.verifyBoundRow(fresh.rows, bound) : null;
       if (!settled || !settled.ok || !(settled.rowNo > 0)) {
         await new Promise(r => setTimeout(r, 2000));
@@ -16918,20 +18088,29 @@ async function zhixueReviewRescore(payload) {
       delete rec.writebackPending;
       saveSession(session);
       if (Math.abs(Number(settled.row.score) - score) < 0.001) {
-        await siteAdapterEval('reviewClose', {}, 20000);
+        if (!batch) await siteAdapterEval('reviewClose', {}, 20000);
         return { handled: true, ok: true, reviewed: true, skipped: true, verifiedScore: Number(settled.row.score), row: settled.rowNo, verifiedBy: 'bound-identity-pending-settled' };
       }
       row = settled.rowNo;
       // 新鲜盘点会翻遍所有页并收起回评表；不能沿用盘点前的选中行直接提交。
       // 必须按同一绑定身份重新定位、等界面稳定后再进入提交，否则网站高亮行已不是目标考生。
       const reselected = await siteAdapterEval('reviewSelect', { row, identity: bound, expectedQuestionNo: expectedQuestionNoOf(currentSession()) }, 60000);
-      if (!reselected) return { handled: true, ok: false, error: '智学网回评重新定位超时' };
-      if (!reselected.ok) return { handled: true, ok: false, code: reselected.code || 'review-reselect-failed', error: reselected.error || '盘点后重新定位智学网回评记录失败' };
+      if (!reselected) { if (batch) batch.inventory.delete(questionNo); return { handled: true, ok: false, error: '智学网回评重新定位超时' }; }
+      if (!reselected.ok) {
+        if (batch) batch.inventory.delete(questionNo);
+        return { handled: true, ok: false, code: reselected.code || 'review-reselect-failed', error: reselected.error || '盘点后重新定位智学网回评记录失败' };
+      }
       if (reselected.scoreStable !== true) {
+        if (batch) batch.inventory.delete(questionNo);
         return { handled: true, ok: false, error: '智学网回评盘点后重新定位未确认稳定，已取消提交（未写任何分数）', row, currentScore: reselected.currentScore };
       }
       if (reselected.currentScore != null && Math.abs(Number(reselected.currentScore) - score) < 0.001) {
-        await siteAdapterEval('reviewClose', {}, 20000);
+        if (batch) {
+          batch.panelQuestionNo = questionNo;
+          batchKeepOpen = true;
+        } else {
+          await siteAdapterEval('reviewClose', {}, 20000);
+        }
         return { handled: true, ok: true, reviewed: true, skipped: true, verifiedScore: Number(reselected.currentScore), row, verifiedBy: 'bound-identity-pending-reselected' };
       }
       row = Number(reselected.row) > 0 ? Number(reselected.row) : row;
@@ -16946,6 +18125,7 @@ async function zhixueReviewRescore(payload) {
         delete rec.writebackPending;
         saveSession(session);
       }
+      if (batch) batch.inventory.delete(questionNo);
       // 不锁任务：下一次重试会先按绑定身份读网站当前分数。已落库则直接结账，未落库才可重试提交。
       return { handled: true, ok: false, code: 'review-submit-unconfirmed', error: '智学网回评提交没有确认成功：' + ((submitted && submitted.error) || '未知错误'), row,
         effect: (submitted && submitted.effect) || 'unknown', submitted: !!(submitted && submitted.effect !== 'none') };
@@ -16959,10 +18139,25 @@ async function zhixueReviewRescore(payload) {
     if (!confirm) confirmProblem = { code: 'review-confirm-timeout', error: '智学网回评提交后等待回读超时' };
     else if (!confirm.ok) confirmProblem = { code: confirm.code || 'review-confirm-failed', error: confirm.error || '智学网回评回读失败' };
     else if (Math.abs(Number(confirm.score) - score) >= 0.001) confirmProblem = { code: 'review-confirm-score-mismatch', error: '智学网回评界面回读值与目标不一致', score: Number(confirm.score) };
-    const closed = await siteAdapterEval('reviewClose', {}, 20000);
     if (confirmProblem) {
+      if (batch) batch.inventory.delete(questionNo);
       return { handled: true, ok: false, code: confirmProblem.code, error: '回评提交后暂未读到稳定目标分：' + confirmProblem.error + '。未记为成功；稍后可点继续，软件会先重读网站分数，已落库就直接结账，不会重复提交。', row };
     }
+    if (batch) {
+      // 同题下一份继续复用这张回评表与实际行号；若确认时网站重排了行号，
+      // 只删掉行号缓存，下一份先用同一身份盘点再定位，绝不复用错行的界面高亮。
+      const confirmedRow = Number(confirm.row);
+      if (Number.isFinite(confirmedRow) && confirmedRow > 0 && confirmedRow !== row) {
+        row = confirmedRow;
+        batch.inventory.delete(questionNo);
+      }
+      batch.panelQuestionNo = questionNo;
+      batchKeepOpen = true;
+      delete rec.writebackPending;
+      saveSession(session);
+      return { handled: true, ok: true, reviewed: true, verifiedScore: Number(confirm.score), row, verifiedBy: 'bound-identity-confirm-readback' };
+    }
+    const closed = await siteAdapterEval('reviewClose', {}, 20000);
     if (!closed || !closed.ok) {
       delete rec.writebackPending;
       saveSession(session);
@@ -16973,6 +18168,8 @@ async function zhixueReviewRescore(payload) {
     return { handled: true, ok: true, reviewed: true, verifiedScore: Number(confirm.score), row, verifiedBy: 'bound-identity-confirm-readback' };
   } catch (err) {
     return { handled: true, ok: false, error: (err && err.message) || String(err) };
+  } finally {
+    if (batch && !batchKeepOpen) await closeWeeklyReviewBatchPanel(batch, questionNo);
   }
 }
 // 智学网「无主旧记录—老师核对」通道。它与本地 AI 记录的自动回写是两本账：
@@ -17242,7 +18439,7 @@ function requeueWeeklyPendingAfterBinding(child, rec) {
     if (WeeklyMode.weeklyParentOf(parent)) return null;
     const file = offlinePaths(parent).weeklyLedgerFile;
     if (!file) return null;
-    const led = WeeklyLedger.createWeeklyLedger({ raw: parent.config.weekly, file, parentId: parent.id, owner: (typeof WEEKLY_LEDGER_OWNER !== 'undefined' ? WEEKLY_LEDGER_OWNER : '') });
+    const led = weeklyLedgerForParent(parent, parent.config.weekly, file);
     if (!led.ok || !led.enabled) return null;
     const key = WeeklyMode.questionKey(rec.weeklyQuestionNo || (link && (link.questionKey || link.questionNo)) || '');
     const st = led.status(key, rec.no);
@@ -17290,6 +18487,52 @@ ipcMain.handle('session-bind-site-review-row', (e, p) => {
   saveSession(s);
   const ledgerRequeue = source === 'collect-count' ? requeueWeeklyPendingAfterBinding(s, rec) : null;
   return { ok: true, identity, source, ledgerRequeue };
+});
+// 过卷收尾一次绑定整题：同一个名单盘点结果，逐条校验后将 84 条身份一次写盘，避免每条 saveSession 重写整套原图。
+ipcMain.handle('session-bind-site-review-rows', (e, p) => {
+  const s = currentSession();
+  if (!s) return { ok: false, error: '没有进行中的会话' };
+  const items = Array.isArray(p && p.items) ? p.items : [];
+  const source = (p && p.source === 'collect-count') ? 'collect-count' : 'submit-diff';
+  let changed = false, bound = 0, already = 0;
+  const requeues = [];
+  const fail = (out) => { if (changed) saveSession(s); return { ...out, partial: changed, bound, already }; };
+  for (const item of items) {
+    const rec = (s.records || []).find(r => String(r.no || '') === String((item && item.no) || ''));
+    if (!rec) return fail({ ok: false, error: '未找到要绑定身份的答卷：' + String((item && item.no) || '') });
+    const identity = SiteReviewIdentity.identityOf(item && item.identity);
+    if (!identity) return fail({ ok: false, code: 'identity-invalid', error: '交卷后新增行缺少有效网站身份，未绑定' });
+    if (source === 'collect-count' && !confirmedCollectCountBinding(rec)) {
+      return fail({ ok: false, code: 'count-receipt-missing', error: '这份记录缺少已确认的按名单收卷回执，不能按收卷补绑' });
+    }
+    const old = SiteReviewIdentity.identityOf(rec.siteIdentity);
+    if (old) {
+      if (old.id === identity.id && old.userCode === identity.userCode) {
+        if (source === 'collect-count' && rec.siteIdentity && rec.siteIdentity.source !== 'collect-count' && confirmedCollectCountBinding(rec)) {
+          rec.siteIdentity.source = 'collect-count';
+          changed = true;
+          const ledgerRequeue = requeueWeeklyPendingAfterBinding(s, rec);
+          if (ledgerRequeue) requeues.push(ledgerRequeue);
+        }
+        already++;
+        continue;
+      }
+      return fail({ ok: false, code: 'identity-conflict', error: '该记录已经绑定了另一名学生的网站行，拒绝覆盖' });
+    }
+    const writebackSettled = !!(rec.offlineProof && (rec.offlineProof.kind === 'writeback' || rec.offlineProof.kind === 'weekly-site-writeback'));
+    const collectZeroSettled = rec.offlineState === OFFLINE_RESCORED && rec.offlineProof && rec.offlineProof.kind === 'collect-zero';
+    if (rec.tailDirect || writebackSettled || (rec.offlineState === OFFLINE_RESCORED && !(source === 'collect-count' && collectZeroSettled))) {
+      return fail({ ok: false, code: 'already-settled', error: '已经结案的记录不能再补绑网站行' });
+    }
+    rec.siteIdentity = { id: identity.id, userCode: identity.userCode, boundAt: new Date().toISOString(), source };
+    delete rec.siteIdentityError;
+    changed = true;
+    bound++;
+    const ledgerRequeue = source === 'collect-count' ? requeueWeeklyPendingAfterBinding(s, rec) : null;
+    if (ledgerRequeue) requeues.push(ledgerRequeue);
+  }
+  if (changed) saveSession(s);
+  return { ok: true, bound, already, ledgerRequeue: requeues.length ? requeues : null };
 });
 // 智学网过卷专用收据。先落盘交卷前名单，提交后只认主进程重新盘点的“恰好一条新增”。
 // identity 与 submitted 一次写入；不会再有“已交卷但没学生身份”的中间态。

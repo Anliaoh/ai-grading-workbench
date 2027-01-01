@@ -42,7 +42,7 @@
     return txt(cfg.questionNo || cfg.taskLabel).replace(/^第|题$/g, '');
   }
   /**
-   * @param {{parentId?:string, children?:Array, now?:string}} input
+   * @param {{parentId?:string, children?:Array, now?:string, allRecords?:boolean, questionNo?:string}} input
    * @returns {{ok:boolean,parentId:string,records:Array,counts:Object,queues:Object,byQuestion:Array}}
    */
   function buildSnapshot(input) {
@@ -52,6 +52,8 @@
     const records = [];
     const queues = { hard: [], recheck: [], audit: [], tail: [] };
     const byQuestionSeen = new Map();
+    const allRecords = o.allRecords === true;
+    const wantedQuestion = txt(o.questionNo);
     const children = (Array.isArray(o.children) ? o.children : []).filter(Boolean);
     for (const child of children) {
       let link = null;
@@ -59,6 +61,7 @@
       if (!link || txt(link.parentId) !== parentId) continue;
       const questionNo = childQuestionNo(child, link);
       const questionKey = txt(link.questionKey || (WeeklyMode && WeeklyMode.questionKey ? WeeklyMode.questionKey(link.questionNo || questionNo) : '') || questionNo);
+      if (allRecords && wantedQuestion && txt(questionNo) !== wantedQuestion) continue;
       const cfg = child.config || {};
       const off = cfg.offline || {};
       const fullScore = Number(off.maxScore || cfg.maxScore || cfg.fullScore || 0);
@@ -82,12 +85,14 @@
         }
         // 题号只在单题内唯一；周测不同题可能都出现 no=1，不能按裸题号去重。
         const key = txt(child.id) + '\n' + no;
-        if (!tags.length || seen.has(key)) continue;
+        // 辅助批阅（全部记录）不依赖审核队列标签；已写回/已核对/零分卷也必须能被老师回看。
+        if ((!tags.length && !allRecords) || seen.has(key)) continue;
         seen.add(key);
         // 只给队列中确实要老师处理的记录；去掉内嵌大图字段，图片由 session-image(ownerId) 按需读磁盘。
         const copy = Object.assign({}, r, {
           no, weeklyOwnerId: txt(child.id), weeklyOwnerQuestionNo: questionNo, weeklyOwnerQuestionKey: questionKey,
-          weeklyFullScore: fullScore, weeklyScoreStep: scoreStep, reviewQueues: tags.slice()
+          weeklyFullScore: fullScore, weeklyScoreStep: scoreStep, reviewQueues: tags.slice(),
+          weeklyRecordMode: allRecords ? 'all' : 'pending'
         });
         delete copy.image; delete copy.imageStamp;
         records.push(copy);
@@ -99,7 +104,7 @@
       if (qa !== qb) return qa - qb;
       return Number(a.createdAt || a.offlineAt || 0) - Number(b.createdAt || b.offlineAt || 0);
     });
-    const counts = { total: records.length };
+    const counts = { total: allRecords ? records.length : records.filter(r => r.weeklyRecordMode !== 'all').length };
     for (const k of Object.keys(queues)) counts[k] = queues[k].length;
     return { ok: true, parentId, generatedAt: txt(o.now) || new Date().toISOString(), labels: LABELS, counts, queues, records, byQuestion: Array.from(byQuestionSeen.values()) };
   }

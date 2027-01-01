@@ -604,6 +604,9 @@
       <div class="review-head">
         <div><h1 id="reviewTitle">核对答卷</h1><p class="sub">核对 <b id="reviewIndex">1 / 1</b> · 卷号 <b id="reviewNo"></b> <span class="review-scope" id="reviewScope"></span></p></div>
         <div class="review-nav">
+          <select id="reviewWeeklyQuestion" class="btn tiny" hidden title="按周测题目切换辅助批阅记录">
+            <option value="">全部题目</option>
+          </select>
           <div class="review-jump">
             <input type="text" id="reviewJumpInput" placeholder="卷号 / 密号 / 第几份" autocomplete="off">
             <button class="btn tiny" id="reviewJumpBtn">跳转</button>
@@ -640,7 +643,7 @@
         </div>
         <aside class="review-side">
           <div class="review-meta">
-            <div>AI 分：<b id="reviewAi">—</b></div>
+            <div><span id="reviewAiLabel">AI 分：</span><b id="reviewAi">—</b><span id="reviewAiRaw"></span></div>
             <div id="archiveScoreLine" hidden>教师分：<b id="archiveScoreVal">—</b></div>
             <div>判断理由：<span id="reviewReason"></span></div>
             <div class="review-status" id="reviewStatus"></div>
@@ -975,6 +978,7 @@
   <span>查看网站</span>
 </button>
 <div class="toast" id="toast"></div>
+<script>window.__WEEKLY_WORKER__ = /[?&]weeklyWorker=1(?:&|$)/.test(location.search);</script>
 <script src="site-control/review.js"></script>
 <script src="recheck/state.js"></script>
 <script src="grading/state.js"></script>

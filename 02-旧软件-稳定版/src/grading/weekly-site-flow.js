@@ -40,7 +40,9 @@
       if (!lane || typeof lane !== 'object') continue;
       const total = Math.max(0, Number(lane.totalPapers != null ? lane.totalPapers : lane.total) || 0);
       const collected = Math.max(0, Number(lane.collected) || 0);
-      tailRemaining += Math.max(0, total - collected);
+      // 经老师确认删除的重影卷已从本题应收集份数中扣除；它不是尚未采集的尾卷。
+      const dropped = Math.max(0, Math.floor(Number(lane.dedupeDrops) || 0));
+      tailRemaining += Math.max(0, total - collected - dropped);
     }
     return {
       ready,
@@ -55,6 +57,16 @@
       reviewTotal: num(review.total), reviewHard: num(review.hard), reviewRecheck: num(review.recheck),
       reviewAudit: num(review.audit), reviewTail: num(review.tail), tailRemaining
     };
+  }
+
+  // 后台轮询只在还有机器工作时开启：AI 尚未判完，或账本还有待写回/写入中/回写未确认。
+  // 只剩老师判分或留尾时机器无事可做，不能继续高频扫描会话拖慢老师改卷。
+  function hasBackgroundWork(plan) {
+    const s = summarize(plan);
+    if (!s.ready) return false;
+    const aiUnfinished = s.target > 0 && (s.scored + s.hard) < s.target;
+    const siteWork = s.pending > 0 || s.ledgerPending > 0 || s.ledgerWriting > 0 || s.ledgerUnknown > 0;
+    return aiUnfinished || siteWork;
   }
 
   function chooseAction(plan, state) {
@@ -206,5 +218,5 @@
     return /site-window-closed|window-closed|受控窗口未打开|窗口.{0,6}(关闭|未打开|已关|没开)|未登录|请.{0,5}登录|重新登录|登录页|扫码|滑块|验证码|teacher-verify|login-required|not-logged-in|grading-window/i.test(text);
   }
 
-  return { summarize, chooseAction, outcomeText, looksLikeLoginProblem };
+  return { summarize, hasBackgroundWork, chooseAction, outcomeText, looksLikeLoginProblem };
 });

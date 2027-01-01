@@ -67,16 +67,16 @@ test('周测父任务回归原版六格 KPI：沿用原标签，已批改/待批
   assert.match(app.slice(at, at + 12000), /paintWeeklyParentChrome\(\);/);
   const fn = app.slice(app.indexOf('function paintWeeklyParentChrome()'), app.indexOf('async function weeklyPoolPollTick()'));
   // 总份数 / 已批改 / 待批改 / 批改均分 / 抽检 / 难卷：全用原版标签与聚合数值，不再另造周测标签。
-  assert.ok(fn.includes("const sumTotal = lanes.reduce((a, l) => a + (Number(l.totalPapers) || 0), 0);"));
+  assert.ok(fn.includes("const sumTotal = lanes.reduce((a, l) => a + Math.max(0, (Number(l.totalPapers) || 0) - Math.max(0, Math.floor(Number(l.dedupeDrops) || 0))), 0);"));
   for (const line of [
     "setT('mTotalLabel', '总份数');", "setT('mTotal', sumTotal);",
     "setT('mDoneLabel', '已批改');", "setT('mDone', entered);",
     "setT('mTodoLabel', '待批改');", "setT('mTodo', todo);",
-    "setT('mAvgLabel', '批改均分');", "setT('mAvg', avgText);",
+    "setT('mAvgLabel', '五题总分均分');", "setT('mAvg', avgText);",
     "setT('mCheckLabel', '抽检');", "setT('mCheck', checkedNow);",
-    "setT('mHardLabel', '难卷');", "setT('mHard', hard);",
+    "setT('mHardLabel', '需要老师判分');", "setT('mHard', hard);",
     "setT('dashItemsLabel', '本次题目');", "setT('dashAuditLabel', '抽检强度');",
-    '已批改 ${entered}/${sumTotal} · 待批改 ${todo} · 难卷 ${hard}'
+    '已批改 ${entered}/${sumTotal} · 待批改 ${todo} · 需要老师判分 ${hard}'
   ]) assert.ok(fn.includes(line), line);
   // 不再覆盖原版抽检说明（renderAuditLevel 的「抽检强度：宽松…」保持原样），也不再写周测专属标签。
   assert.ok(!fn.includes("setT('dashAuditLine'"));
@@ -92,20 +92,29 @@ test('周测父任务回归原版六格 KPI：沿用原标签，已批改/待批
   assert.ok(fn.includes("const enteredRaw = Number(overall.entered);"));
   assert.ok(fn.includes('const entered = Number.isFinite(enteredRaw) ? Math.max(0, enteredRaw) : Math.max(0, scored - pendingWrite);'));
   assert.ok(fn.includes("const todo = Math.max(0, sumTotal - entered);"));
-  assert.ok(fn.includes('const enteredAvg = overall.enteredAvgScore;'));
+  assert.ok(fn.includes('const enteredAvg = overall.enteredTotalAvgScore;'));
   assert.ok(!fn.includes('const writtenAvg = overall.writtenAvgScore;'));
   assert.ok(!fn.includes('Number(overall.avgScore).toFixed(1)'));
-  assert.ok(fn.includes("if (pendingWrite > 0) parts.push(`待写回 ${pendingWrite}`);"));
-  assert.ok(fn.includes("if (tailLeft > 0) parts.push(`尾卷 ${tailLeft}`);"));
+  assert.ok(fn.includes("if (pendingAction > 0) parts.push(`待写回 ${pendingAction}`);"));
+  assert.ok(fn.includes("if (reconcileCount > 0) parts.push(`待自动写回 ${reconcileCount}`);"));
+  assert.ok(fn.includes("const pendingCollect = collectLanes.reduce((sum, lane) => sum + Math.max(0, lane.target - lane.collected), 0);"));
+  assert.ok(fn.includes("if (pendingCollect > 0) parts.push(`待收集 ${pendingCollect}`);"));
+  assert.ok(fn.includes("if (sumKeepTail > 0) parts.push(`留尾 ${sumKeepTail}`);"));
+  assert.ok(!fn.includes("parts.push(`留尾 ${uncollectedTail}`)"));
+  assert.ok(!fn.includes("const pendingCollect = Math.max(0, uncollectedTail - sumKeepTail);"));
+  assert.ok(fn.includes("if (tailLeft > 0) parts.push(`待核尾卷 ${tailLeft}`);"));
   assert.ok(!fn.includes('待录入 ${tailLeft}'));
   assert.ok(!fn.includes('其余 ${tailLeft} 份待录入'));
   // 待写回/已写回仍在右侧原版「离线 N 路 · …」小徽标与进度条 tooltip 里给老师可辨。
-  assert.ok(fn.includes("bits.push(`待回写 ${pendingWrite}`)"));
+  assert.ok(fn.includes("bits.push(`待写回 ${pendingAction}`)"));
+  assert.ok(fn.includes("bits.push(`待自动写回 ${reconcileCount}`)"));
+  assert.ok(fn.includes("bits.push(`需要老师判分 ${hard}`)"));
+  assert.ok(fn.includes('需要老师判分 ${hard} 份，不会自动写回网站'));
   assert.ok(fn.includes("offline.textContent = `离线 ${lanesN} 路 · `"));
   // 回写进行中每确认一份就实时刷新可见进度：进度条文案、右侧徽标和主按钮都显示已写回 X/Y。
   assert.ok(fn.includes('const writeTotal = written + pendingWrite;'));
   assert.ok(fn.includes('bits.push(`已写回 ${written}/${writeTotal}`)'));
-  assert.ok(fn.includes('setT(\'progressTxt\', `已批改 ${entered}/${sumTotal} · 待批改 ${todo} · 难卷 ${hard}${writeProgress}`)'));
+  assert.ok(fn.includes('setT(\'progressTxt\', `已批改 ${entered}/${sumTotal} · 待批改 ${todo} · 需要老师判分 ${hard}${writeProgress}`)'));
   assert.ok(fn.includes('Math.round(Math.max(0, Math.min(1, entered / sumTotal)) * 100)'));
   const act = app.slice(app.indexOf('function mainButtonText('), app.indexOf('function mainButtonTip('));
   assert.ok(act.includes('正在核对并写回周测成绩…（已写回 ${doneN}/${doneN + leftN} 份）'));

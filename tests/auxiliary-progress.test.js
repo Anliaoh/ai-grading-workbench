@@ -46,14 +46,18 @@ test('软件的红框辅助进度把明确返回的零分空结果算完成', ()
   assert.match(app, /offlineAnnotationSource \|\| ''\) === '标注子代理'/);
 });
 
-test('同类卷代理已覆盖的卷不再混入本地粗分卡', () => {
+test('同类卷只接收判分代理交付，不再由软件按分数本地兜底', () => {
   const start = main.indexOf('function mergedClassifySections');
   const end = main.indexOf('function sameAnswerNos', start);
   assert.ok(start > 0 && end > start);
   const body = main.slice(start, end);
-  assert.match(body, /uncoveredForLocal = \(ungraded \|\| \[\]\)\.filter\(r => r && !agentNos\.has/);
-  assert.match(body, /const local = uncoveredForLocal\.length \? \(classifySections\(uncoveredForLocal\)/);
-  assert.doesNotMatch(body, /covered \* 2 >= nos\.length/);
+  assert.match(body, /return classifyAgentSections\(s, ungraded\) \|\| \[\]/);
+  assert.doesNotMatch(body, /classifySections\(/);
+  const agentStart = main.indexOf('function classifyAgentSections');
+  const agentEnd = main.indexOf('function offlineHandoffFile', agentStart);
+  const agentBody = main.slice(agentStart, agentEnd);
+  assert.doesNotMatch(agentBody, /deriveScoreClassifyRows\(s, ungraded\)/);
+  assert.doesNotMatch(agentBody, /if \(!tasksAt\) return \[\]/);
 });
 
 test('同类卷覆盖统计使用完整成员，不把展示用120条截断当覆盖范围', () => {
@@ -63,8 +67,29 @@ test('同类卷覆盖统计使用完整成员，不把展示用120条截断当�
   assert.match(body, /_allNos: new Set\(\)/);
   assert.match(body, /g\._allNos\.add\(String\(no\)\)/);
   assert.match(body, /Object\.defineProperty\(card, '_allNos'/);
-  const merge = main.slice(main.indexOf('function mergedClassifySections'), main.indexOf('function sameAnswerNos'));
-  assert.match(merge, /g\._allNos \|\| g\.nos/);
+  const payload = main.slice(main.indexOf('function classifyPayloadFromSections'), main.indexOf('function classificationSnapshotFor'));
+  assert.match(payload, /g\._allNos \|\| g\.nos/);
+});
+
+test('评分路判完自己交同类分组，软件单列难卷和尾卷', () => {
+  const start = main.indexOf('function buildStaticGradeInstruction');
+  const end = main.indexOf('function buildOfflineGradeInstruction', start);
+  assert.ok(start > 0);
+  const prompt = main.slice(start, end > start ? end : start + 20000);
+  assert.match(prompt, /判完后的必做步骤｜同类卷由评分路直接分类给软件/);
+  assert.match(prompt, /part \+ '\/classify\.jsonl/);
+  assert.match(prompt, /bucket":"point"/);
+  assert.match(prompt, /bucket":"hard"/);
+  assert.match(prompt, /bucket":"tail"/);
+  assert.match(prompt, /明确标明是二评/);
+  const agent = main.slice(main.indexOf('function classifyAgentSections'), main.indexOf('function offlineHandoffFile'));
+  assert.match(main, /function classifyWasSecondReviewed/);
+  assert.match(main, /function classifyIsTailRecord/);
+  assert.match(agent, /if \(classifySpecialBucket\(rec\)\) continue/);
+  assert.match(agent, /const hardSec = specialSec\('hard', '难卷'/);
+  assert.match(agent, /const tailSec = specialSec\('tail', '尾卷'/);
+  assert.match(agent, /return \[hardSec, tailSec\]\.filter\(Boolean\)\.concat\(out\)/);
+  assert.doesNotMatch(main, /另外派 1 路红框标注 \+ 1 路分类/);
 });
 
 test('评分与红框结果必须绑定同一图片内容，防止相邻卷结论错配', () => {
@@ -74,4 +99,22 @@ test('评分与红框结果必须绑定同一图片内容，防止相邻卷结�
   assert.match(main, /if \(boxBindingError\) continue;/);
   assert.match(main, /imageSha256: String\(row\.image \|\| ''\) \? offlineImageDigest/);
   assert.match(main, /软件会按图片内容 SHA-256 拒绝任何不匹配的结果/);
+});
+
+test('真二评的复核代理直接交普通点组，软件按批次时间与卷号接收', () => {
+  const start = main.indexOf('function buildRecheckInstruction');
+  const end = main.indexOf('function buildRecheckWakeInstruction', start);
+  assert.ok(start > 0 && end > start);
+  const prompt = main.slice(start, end);
+  assert.match(prompt, /同类卷分类｜本批明确是二评，必须由你直接交给软件/);
+  assert.match(prompt, /classify\.jsonl/);
+  assert.match(prompt, /"kind":"classify"/);
+  assert.match(prompt, /不要读取\/拉入旧批次或历史卷来凑组/);
+  const rowsStart = main.indexOf('function offlineClassifyGroupRows');
+  const rowsEnd = main.indexOf('function classifyWasSecondReviewed', rowsStart);
+  const reader = main.slice(rowsStart, rowsEnd);
+  assert.match(reader, /!batch \|\| !batch\.second \|\| !batchAt/);
+  assert.match(reader, /String\(x\.createdAt \|\| ''\) !== batchAt/);
+  assert.match(reader, /nos\.some\(n => !allowed\.has\(n\)\)/);
+  assert.match(reader, /source: 'grading-agent-recheck'/);
 });

@@ -121,7 +121,12 @@
     const o = options && typeof options === 'object' ? options : {};
     const children = Array.isArray(o.children) ? o.children : [];
     async function write(item) {
-      const target = pickWeeklyChildForItem(children, item);
+      // 收结果轮询与写回并行时，待写回项可能来自本轮刚判完的新记录；每次写前取最新子会话清单。
+      let nowChildren = children;
+      if (typeof o.getChildren === 'function') {
+        try { const fresh = o.getChildren(); if (Array.isArray(fresh)) nowChildren = fresh; } catch (e) {}
+      }
+      const target = pickWeeklyChildForItem(nowChildren, item);
       if (!target.ok) return { ok: false, notSent: true, code: target.code, error: target.error };
       let res;
       try {
@@ -140,7 +145,7 @@
       }
       return interpretWeeklyRescore(res, item.score);
     }
-    return { write, pick: item => pickWeeklyChildForItem(children, item) };
+    return { write, pick: item => pickWeeklyChildForItem(typeof o.getChildren === 'function' ? (o.getChildren() || children) : children, item) };
   }
 
   // 周测 unknown 条目的只读回读对账（主进程 IPC 用）：逐条把账本里 status==='unknown' 的结果
@@ -219,7 +224,7 @@
           continue;
         }
         if (res && res.ok === true && res.status === 'pending') {
-          out.retried.push({ questionKey: key, no, score: u.score, attempt: u.attempt, code: 'readback-missing' });
+          out.retried.push({ questionKey: key, no, score: u.score, attempt: u.attempt, code: cleanText(res.code) || 'readback-missing' });
           continue;
         }
         const code = (res && res.code) || 'reconcile-failed';
@@ -255,7 +260,8 @@
     const writer = createWeeklySiteWriter(o);
     return await WeeklyWriteback.runWeeklyWriteback({
       ledger: o.ledger, write: writer.write, questionKeys: o.questionKeys, maxAttempts: o.maxAttempts,
-      onProgress: typeof o.onProgress === 'function' ? o.onProgress : undefined
+      onProgress: typeof o.onProgress === 'function' ? o.onProgress : undefined,
+      orderItems: typeof o.orderItems === 'function' ? o.orderItems : undefined
     });
   }
 

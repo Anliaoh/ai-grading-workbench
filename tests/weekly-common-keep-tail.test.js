@@ -18,6 +18,7 @@ function handlerHarness() {
   const ctx = {
     ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
     WeeklyMode, fs, path,
+    scopedRequestSession: () => null,
     DEFAULT_CONFIG: { offline: { lanes: 8, batchSize: 30, keepTail: 12, enabled: true, collectFirst: true } },
     TaskSelection: { normalizeConfig: (cfg) => cfg },
     SESSIONS_DIR: sessionsDir,

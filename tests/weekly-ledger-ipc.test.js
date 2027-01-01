@@ -33,8 +33,13 @@ function harness() {
   let cur = null;
   const ctx = {
     ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
+    weeklyLedgerForParent: (parent, rawWeekly, file) => WeeklyLedger.createWeeklyLedger({
+      raw: rawWeekly || (parent && parent.config && parent.config.weekly) || {},
+      file, parentId: String((parent && parent.id) || ''), owner: 'test-owner'
+    }),
     fs, path, WeeklyMode, WeeklyLedger, WeeklyReviewQueue,
     SESSIONS_DIR: sessionsDir,
+    _weeklyPlanSessionCache: new Map(),
     currentSession: () => cur,
     offlinePaths: (s) => OfflinePaths.resolveOfflinePaths(s, { userDir: dir, sessionsDir }),
     readJson: (file, dflt) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return dflt; } },

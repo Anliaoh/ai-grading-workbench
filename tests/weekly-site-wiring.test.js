@@ -79,7 +79,7 @@ test('渲染器：新阶段只在周测父任务运行；主按钮分支调用�
 
 test('主进程：写回和对账成功路径回填子会话记录，带账本/站点证明；子会话走请求作用域，不走 saveSession、不切全局当前会话/配置', () => {
   assert.ok(main.includes("const WeeklyResultSync = require('./src/grading/weekly-result-sync.js');"));
-  const syncFn = section(main, 'function syncVerifiedWeeklyChildRecords(parentId, rawWeekly, led, at) {', '// 周测账本的写回、回读对账、维护周期共用一把进程内单飞锁');
+  const syncFn = section(main, 'function syncVerifiedWeeklyChildRecords(parentId, rawWeekly, led, at) {', '// 智学网受控窗口的写回、回读对账、维护周期共用站点单飞锁');
   assert.ok(syncFn.includes('WeeklyResultSync.syncWeeklyChildRecordsFromLedger({'));
   assert.ok(syncFn.includes('collectWeeklyChildSessionsForWriteback(parentId, rawWeekly)'));
   assert.ok(syncFn.includes('const second = WeeklyResultSync.syncWeeklyChildRecordsFromLedger({ ledger: led, children: [child], parentId, at: stampAt });'));
@@ -87,15 +87,22 @@ test('主进程：写回和对账成功路径回填子会话记录，带账本/�
   assert.ok(syncFn.includes('writeJson(sessionPath(child.id), sessionForDisk(child));'));
   assert.ok(!/saveSession\s*\(|CURRENT_FILE|CONFIG_FILE/.test(syncFn), '回填只能写各自子会话文件，不能切当前会话/配置');
   const wb = section(main, 'async function weeklyLedgerWritebackForCurrentSession(payload) {', "ipcMain.handle('weekly-ledger-writeback'");
-  assert.ok(wb.includes('const finalRecordSync = syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);'));
+  assert.ok(wb.includes('const finalRecordSync = await syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);'));
   assert.ok(wb.includes('return { ...out, snapshot, file, recordSync };'));
-  assert.ok(wb.includes("return await withSessionScope(activeChild, () => zhixueReviewRescore({ no: String(item.no), score: item.score }));"), '写回回评必须在该子会话的请求作用域内运行');
-  assert.ok(wb.includes('onProgress: async () => { mergeLiveRecordSync(syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led)); }'), '每份确认后立即回填子记录');
+  assert.ok(wb.includes("return await withSessionScope(activeChild, () => zhixueReviewRescore({ no: String(item.no), score: item.score }, writebackBatch));"), '写回回评必须在该子会话的请求作用域内运行');
+  assert.ok(wb.includes('orderItems: async ({ questionKey, items }) => orderWeeklyReviewWritebackItems(questionKey, items, writebackBatch, readChildren)'), '同题写回必须按网站真实行号排序后交驱动');
+  assert.ok(wb.includes('await closeWeeklyReviewBatchPanel(writebackBatch);'), '写回批次结束必须收起回评表');
+  const rescore = section(main, 'async function zhixueReviewRescore(payload, runtime) {', '// 智学网「无主旧记录—老师核对」通道');
+  assert.ok(rescore.includes('const batch = runtime && runtime.inventory instanceof Map ? runtime : null;'), '回评必须接收同题批次作用域');
+  assert.ok(rescore.includes('const cached = batch.inventory.get(questionNo);') && rescore.includes('(Date.now() - cached.at) <= WEEKLY_REVIEW_INVENTORY_TTL_MS'), '同题批次必须复用未过期的盘点行号');
+  assert.ok(rescore.includes('const fresh = await inventory(true);'), '在途提交复查必须强制重新盘点');
+  assert.ok(rescore.includes('batchKeepOpen = true;') && rescore.includes('if (batch && !batchKeepOpen) await closeWeeklyReviewBatchPanel(batch, questionNo);'), '同题成功后保留面板、失败时必须关闭');
+  assert.ok(wb.includes('onProgress: async () => { mergeLiveRecordSync(await syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led)); }'), '每份确认后立即回填子记录');
   assert.ok(wb.includes('changed: (Number(finalRecordSync.changed) || 0) + liveSync.changed,'), '最终汇总应包含逐份实时同步的份数');
   assert.ok(wb.includes("code: 'session-scope-missing'"), '缺少子会话作用域时不得提交');
   assert.ok(!wb.includes('function restore()') && !/writeJson\(\s*(CURRENT_FILE|CONFIG_FILE)/.test(wb), '写回不得切全局当前会话/配置');
   const rc = section(main, 'async function weeklyLedgerReconcileForCurrentSession(payload) {', "ipcMain.handle('weekly-ledger-reconcile'");
-  assert.ok(rc.includes('const recordSync = syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);'));
+  assert.ok(rc.includes('const recordSync = await syncVerifiedWeeklyChildRecords(s.id, s.config.weekly, led);'));
   assert.ok(rc.includes('return { ...out, snapshot, file, recordSync };'));
   assert.ok(rc.includes('inv = await withSessionScope(activeChild, () => readZhixueReviewInventory({ ensureMs: 10000, inventoryMs: 20000 }));'), '回读盘点必须在该子会话的请求作用域内运行，并带单次超时');
   assert.ok(rc.includes('const inventoryCache = new Map();') && rc.includes('let inv = inventoryCache.get(cacheKey);'), '同一题的 unknown 应共用一次盘点，不能逐条重读');

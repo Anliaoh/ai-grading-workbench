@@ -116,10 +116,30 @@ test('周测后台标准答案验收：未分发不空扫历史，分发后只�
 test('周测父任务后台轮询：试阅未分发或已批完时不空扫全部历史', () => {
   const gate = app.slice(app.indexOf('function weeklyParentJobsNeeded() {'), app.indexOf('// ===== 周测父任务：AI 分收齐后由老师接管受控阅卷网站'));
   assert.match(gate, /Array\.isArray\(l\.children\) && l\.children\.length > 0/);
-  assert.match(gate, /act\.kind !== 'weekly-done'/);
+  assert.match(gate, /if \(!act \|\| act\.kind === 'weekly-done'\) return false;/);
   const poolJob = app.slice(app.indexOf("name: 'weeklyParentPoolPoll'"), app.indexOf("name: 'weeklyParentSiteWriteback'"));
   const siteJob = app.slice(app.indexOf("name: 'weeklyParentSiteWriteback'"), app.indexOf('setInterval(() => { stageDispatcherTick()'));
   assert.match(poolJob, /when: \(\) => weeklyParentJobsNeeded\(\) && !document\.hidden/);
   assert.match(siteJob, /when: \(\) => weeklyParentJobsNeeded\(\) && !document\.hidden/);
   assert.ok(!/when: \(\) => !!weeklyParentNow\(\) && !document\.hidden/.test(app));
+});
+
+test('周测后台轮询：只剩老师判分时停表，老师定分刷新父计划后自动接力写回', () => {
+  const gate = app.slice(app.indexOf('function weeklyParentJobsNeeded() {'), app.indexOf('// ===== 周测父任务：AI 分收齐后由老师接管受控阅卷网站'));
+  assert.match(gate, /flowApi\.hasBackgroundWork\(p\)/);
+  const refresh = app.slice(app.indexOf('async function refreshWeeklyReview('), app.indexOf('// 父任务统一核对入口'));
+  assert.match(refresh, /applyWeeklyReviewSnapshot\(res, keepKey, beforeIndex\);/);
+  assert.ok(refresh.indexOf('await refreshWeeklyParentPlan()') > refresh.indexOf('applyWeeklyReviewSnapshot(res, keepKey, beforeIndex)'));
+});
+
+test('周测后台轮询：会话收集/同步/池轮询共用 mtime+size 缓存，不每轮重读大 JSON', () => {
+  const collect = main.slice(main.indexOf('function collectWeeklyChildSessionsForWriteback('), main.indexOf('// 站点回执→账本→子会话的记录闭环'));
+  assert.ok(collect.includes('loadWeeklySessionsCached()'));
+  assert.ok(!collect.includes('readJson('));
+  const sync = main.slice(main.indexOf("ipcMain.handle('weekly-ledger-sync'"), main.indexOf('// 逐题写回前列出属于该父任务的周测子会话'));
+  assert.ok(sync.includes('sessions = loadWeeklySessionsCached()'));
+  assert.ok(!sync.includes('readdirSync(SESSIONS_DIR)'));
+  const pool = main.slice(main.indexOf('async function weeklyLedgerPoolPollForCurrentSession('), main.indexOf("ipcMain.handle('weekly-pool-poll'"));
+  assert.ok(pool.includes('const fresh = child;'));
+  assert.ok(!pool.includes('readJson(sessionPath(child.id)'));
 });

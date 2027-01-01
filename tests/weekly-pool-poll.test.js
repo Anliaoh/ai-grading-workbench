@@ -88,6 +88,7 @@ function harness() {
 
   const ctx = {
     ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
+    _weeklyPlanSessionCache: new Map(),
     fs, path, console, WeeklyMode, WeeklyLedger, WeeklySiteBridge: Bridge, WeeklySiteCycle, SiteReviewIdentity,
     SESSIONS_DIR: sessionsDir, CURRENT_FILE: currentFile, CONFIG_FILE: configFile,
     currentSession: activeSession,
@@ -130,14 +131,14 @@ function harness() {
 test('静态接线：main 注册 weekly-pool-poll 并走单飞锁，preload 暴露 weeklyPoolPoll，轮询块不碰回评/盘点/派活', () => {
   const block = slice();
   assert.match(block, /async function weeklyLedgerPoolPollForCurrentSession\(payload\) \{/);
-  assert.match(block, /ipcMain\.handle\('weekly-pool-poll', \(e, payload\) => weeklyLedgerExclusive\(\(\) => weeklyLedgerPoolPollForCurrentSession\(payload\)\)\);/);
+  assert.match(block, /ipcMain\.handle\('weekly-pool-poll', \(e, payload\) => weeklyPoolExclusive\(\(\) => weeklyLedgerPoolPollForCurrentSession\(payload\)\)\);/);
   const pool = block.slice(block.indexOf('async function weeklyLedgerPoolPollForCurrentSession'), block.indexOf("ipcMain.handle('weekly-pool-poll'"));
-  assert.match(pool, /out = await withSessionScope\(child, \(\) => withOfflinePaths\(child, \(\) => runOfflinePoll\(\)\)\);/);
+  assert.match(pool, /out = await withWeeklyChildLock\(child\.id, async \(\) => \{[\s\S]*?return await withSessionScope\(fresh, \(\) => withOfflinePaths\(fresh, \(\) => runOfflinePoll\(\)\)\);/);
   assert.match(pool, /collectWeeklyChildSessionsForWriteback\(s\.id, s\.config\.weekly\)/);
   assert.ok(!/zhixueReviewRescore|readZhixueReviewInventory|runOfflineDispatch|sessionOpen|zhixueReview/.test(pool), '评分池轮询只应用各自结果文件，不直接调用回评/盘点/派活');
   assert.match(preload, /weeklyPoolPoll: \(payload\) => ipcRenderer\.invoke\('weekly-pool-poll', payload\)/);
   assert.match(main, /ready: true/);
-  assert.match(block, /code: 'weekly-ledger-busy', error: '已有周测写回、对账或评分池轮询任务在运行/);
+  assert.match(block, /code: 'weekly-ledger-busy', error: '已有周测站点写回或对账任务在运行/);
 });
 
 test('预检：无会话/非周测父任务/父任务不符/用子会话冒充父任务都被拒，且不轮询、不切现场', async (t) => {
@@ -274,7 +275,7 @@ test('父任务名下没有未归档子会话时：不轮询、返回空结果�
   assert.equal(h.state.progress.length, 0);
 });
 
-test('单飞互斥：池轮询在子会话挂起时，再发轮询/周期/写回/对账都返回 weekly-ledger-busy 且不产生新轮询；放行后恢复现场并释放锁', async (t) => {
+test('单飞互斥：池轮询在子会话挂起时，重入池轮询返回 weekly-pool-busy 且不产生新轮询；放行后恢复现场并释放锁', async (t) => {
   const h = harness(); t.after(() => h.cleanup());
   let release;
   const gate = new Promise(resolve => { release = resolve; });
@@ -288,10 +289,9 @@ test('单飞互斥：池轮询在子会话挂起时，再发轮询/周期/写回
   assert.equal(h.state.polls.length, 1, '第一轮已进入第一题并挂起');
   assert.equal(h.state.polls[0].id, 'c17', '第一轮在子会话作用域里处理 c17');
   assert.equal(h.currentId(), 'P1', '挂起期间全局当前会话仍保持父任务');
-  for (const [name, payload] of [['weekly-pool-poll', {}], ['weekly-ledger-cycle', {}], ['weekly-ledger-writeback', {}], ['weekly-ledger-reconcile', {}]]) {
-    const busy = await h.call(name, payload);
-    assert.equal(busy.ok, false); assert.equal(busy.code, 'weekly-ledger-busy', name + ' 应被单飞锁挡住');
-  }
+  const busy = await h.call('weekly-pool-poll', {});
+  assert.equal(busy.ok, false);
+  assert.equal(busy.code, 'weekly-pool-busy', '池轮询重入应被池单飞锁挡住');
   assert.equal(h.state.polls.length, 1, '被挡住的调用不产生任何轮询/切会话动作');
   release({ ok: true, applied: 2, lanes: [1] });
   const r = await p1;
