@@ -9829,14 +9829,17 @@ ipcMain.handle('offline-rescore-plan', () => {
     && (!r.writebackQuarantine || recoverableLegacyLock(r)));
   const manualReview = offlineRecs(s).filter(r => r.offlineState === OFFLINE_GRADED && r.writebackManualReview);
   // 老师要求：收到结果就立即录入，不因旧失败备注等待冷却。
-  // 按判完时间排序：时间兜底触发时先录等得最久的那份，别让最早判好的卷在网站挂 0 分。
-  graded.sort((a, b) => (Date.parse(a.offlineAt) || 0) - (Date.parse(b.offlineAt) || 0));
+  // 已提交但尚未回读到新分的卷属于“待复查”，排到新卷后面；它们到冷却时间后仍会回来，
+  // 且每次先查网站当前分再决定是否补提交，不在同一个卡点上阻塞其他卷。
+  const deferredRank = r => (r && r.writebackRetry && r.writebackRetry.lastCode === 'review-confirm-deferred') ? 1 : 0;
+  graded.sort((a, b) => (deferredRank(a) - deferredRank(b))
+    || ((Date.parse(a.offlineAt) || 0) - (Date.parse(b.offlineAt) || 0)));
   // 老师 2026-11-30 复盘后的节奏：8 路并行约每 5~6 秒出一份判定，死等凑满 8 份（约 40 秒）
   // 会让先判好的卷在网站挂 0 分；但每判一份就录一次又要反复离开阅卷页（恢复一次约 3 秒）。
   // 2026-12-03 11:03 老师把上限从 20 秒收到 10 秒（实测批间空 19 秒就是他看到的那个空档），
   // 配合 rollSize 从 8 降到 4，网站上的 0 分最多挂 10 秒。
   const nowMs = Date.now();
-  const oldestWaitMs = graded.reduce((m, r) => {
+  const oldestWaitMs = graded.filter(r => deferredRank(r) === 0).reduce((m, r) => {
     const t = r.offlineAt ? Date.parse(r.offlineAt) : NaN;
     return Number.isFinite(t) ? Math.max(m, nowMs - t) : m;
   }, 0);
@@ -9913,6 +9916,16 @@ ipcMain.handle('session-offline-score', (e, p) => {
     if (marked.ok) {
       rec.reviewNote = String(p.failNote).slice(0, 200);
       rec.reviewNoteAt = failAt;
+      if (p.deferRetry && String(p.deferCode || '') === 'review-confirm-deferred') {
+        const waitMs = Math.max(250, Math.min(60000, Number(p.deferMs) || 1200));
+        const prevAttempts = Number(rec.writebackRetry && rec.writebackRetry.attempts) || 0;
+        // 这是“提交已发生、回读待确认”，不是可安全忽略的失败。
+        // 本轮不再等它；下一轮先读网站当前分，已经到目标分就直接结账，未到才补提交。
+        rec.writebackRetry = {
+          attempts: prevAttempts + 1, lastAt: failAt, lastCode: 'review-confirm-deferred',
+          nextRetryAt: new Date(Date.now() + waitMs).toISOString(), deferred: true
+        };
+      }
       saveSession(s);
       return { ok: true, noted: true };
     }

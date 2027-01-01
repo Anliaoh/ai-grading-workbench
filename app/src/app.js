@@ -3023,6 +3023,18 @@ async function locateReviewRow(secret, time, rec, targetScore) {
 // 每份再调会在"关掉回评面板后的空白页"误判掉线、走8秒全流程重登重进，导致每份回评慢到不可用。
 // 回评提交后回读：只看网站回评表同一行的分值。点击提交只代表按钮被点过，不代表分数已经落库；
 // 这里必须等到目标分真的出现在这一行里，调用方才允许记“已提交”（真站判据见 recheck-submit-score.mjs）。
+async function readReviewScoreSnapshot(rowId, readAheadSecrets) {
+  const id = String(rowId || '').trim();
+  if (!id) return { found: false, nextRows: {} };
+  const nextSecrets = Array.isArray(readAheadSecrets) ? readAheadSecrets.map(x => String(x || '').trim()).filter(Boolean) : [];
+  // 只读当前活 DOM 的一行；不依赖固定 sleep，也不把点击提交当成已落库。
+  const r = nextSecrets.length
+    ? await siteEvalSafe(window.SiteControlReview.scripts.readRowAndNeighbors(id, nextSecrets))
+    : await siteEvalSafe(window.SiteControlReview.scripts.readRowScore(id));
+  const v = r && r.value;
+  if (v && v.found) return { found: true, score: v.score, raw: v.raw, nextRows: v.nextRows || {} };
+  return { found: false, nextRows: (v && v.nextRows) || {} };
+}
 async function waitReviewScoreAfterSubmit(rowId, wantScore, timeoutMs, readAheadSecrets) {
   const id = String(rowId || '').trim();
   const wantN = Number(wantScore);
@@ -3036,14 +3048,11 @@ async function waitReviewScoreAfterSubmit(rowId, wantScore, timeoutMs, readAhead
     tries++;
     // 回读当前行时顺手查下一份的目标行是否已经在同一个回评表 DOM 里：
     // 只读、同一个页面线程的一次往返，不翻页不改表；下一份提交仍必须等当前行确认成功。
-    const r = nextSecrets.length
-      ? await siteEvalSafe(window.SiteControlReview.scripts.readRowAndNeighbors(id, nextSecrets))
-      : await siteEvalSafe(window.SiteControlReview.scripts.readRowScore(id));
-    const v = r && r.value;
+    const v = await readReviewScoreSnapshot(id, nextSecrets);
     if (v && v.found) {
       last = v;
       if (v.score != null && Math.abs(Number(v.score) - wantN) < 1e-6) {
-        return { ok: true, found: true, score: Number(v.score), raw: v.raw, tries, nextRows: (v && v.nextRows) || {} };
+        return { ok: true, found: true, score: Number(v.score), raw: v.raw, tries, nextRows: v.nextRows || {} };
       }
     } else if (!last) {
       last = { ok: false, found: false };
@@ -3084,6 +3093,10 @@ async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint, autoRes
     } catch (e) {
       return { ok: false, error: (e && e.message) || '智学网回评脚本异常' };
     }
+    // 上进自动回写采用“查状态 → 必要时提交 → 稍后复查”的流水线：
+    // 先读当前网站分数，已是目标分就只确认结账；提交后只做一次即时查状态，
+    // 暂未看到新分不在本份卷上阻塞等待，交给主进程延后重排、下一轮先查再补写。
+    const autoSipd = !!(autoRescore && String((currentSiteAdapter() || {}).id || '') === 'sipd');
     const secret = String((rec && (rec.paperSecret || rec.secret)) || '').trim();
     const time = fmtSiteTime(rec && (rec.submittedAt || rec.createdAt));
 
@@ -3093,7 +3106,7 @@ async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint, autoRes
     }
     // ensureReviewPanel() 已经等到 #reviewTab 有行才返回，这里原来再等 700ms 是纯浪费；
     // 端到端 1分32秒/份里，固定 sleep 占了很大一块，改成短等待 + 后面的密号校验兜底。
-    await sleep(250);
+    if (!autoSipd) await sleep(250);
     let located = null;
     // 上一份回读时顺手只读发现的本行定位可以复用，但必须等上一份已经确认到账后才执行到此处；
     // 用密号核对 rowId 后重新取 DOM 激活；若失败/行已消失则回退到完整定位，绝不按位置猜。
@@ -3106,7 +3119,9 @@ async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint, autoRes
     if (!located || !located.ok) {
       return { ok: false, error: (located && located.error) || '定位回评记录失败' };
     }
-    await sleep(250);
+    // 自动上进路径不靠固定等待：行点击后立即进入只读查状态，
+    // 页面若尚未刷新，读不到目标分也只会延后复查，不会把旧值当成功。
+    if (!autoSipd) await sleep(250);
 
     if (secret && located.by === 'fast') {
       // 校验「点开的确实是这一份」。注意：回评列表里密号**只存在于行 id**，
@@ -3135,14 +3150,38 @@ async function siteReviewRescore(no, score, rec, skipOpen, readRowsHint, autoRes
     // 网站在回评页直接提交，硬等弹窗会把改分误报成失败（v218）。
     const wantScore = Number(score);
     if (!Number.isFinite(wantScore)) return { ok: false, error: '回评分数不是有效数字' };
+    const rowId = String(located.rowId || (secret ? 'row_' + secret : '')).trim();
+    if (autoSipd) {
+      const beforeScore = await readReviewScoreSnapshot(rowId, readAheadSecrets);
+      if (beforeScore.found && beforeScore.score != null && Math.abs(Number(beforeScore.score) - wantScore) < 1e-6) {
+        await dismissSiteTips();
+        return { ok: true, reviewed: true, verifiedScore: Number(beforeScore.score),
+          skippedExisting: true, reviewPanelKeptOpen: true, nextRows: beforeScore.nextRows || {} };
+      }
+    }
     const submit = await window.api.siteSubmitScore(wantScore, { review: true });
     if (!submit || !submit.ok) {
       return { ok: false, error: '回评提交失败：' + ((submit && submit.error) || '未知错误') };
     }
     // 回评提交成功后必须回读网站回评表的同一行：submitScoreToSite 只负责点提交按钮并立即返回，
     // 不代表分数已经落到网站。只有这一行 cells[1] 真的变成目标分，才允许关闭回评并让调用方记“已提交”。
-    const rowId = String(located.rowId || (secret ? 'row_' + secret : '')).trim();
-    const verify = await waitReviewScoreAfterSubmit(rowId, wantScore, 4000, readAheadSecrets);
+    let verify = null;
+    if (autoSipd) {
+      const nowScore = await readReviewScoreSnapshot(rowId, readAheadSecrets);
+      if (nowScore.found && nowScore.score != null && Math.abs(Number(nowScore.score) - wantScore) < 1e-6) {
+        verify = { ok: true, found: true, score: Number(nowScore.score), raw: nowScore.raw, tries: 1,
+          nextRows: nowScore.nextRows || {} };
+      } else {
+        return {
+          ok: false, submitted: true, deferred: true, retryScheduled: true, effect: 'unknown',
+          code: 'review-confirm-deferred', rowId, scoreBefore: nowScore.score, raw: nowScore.raw,
+          reviewPanelKeptOpen: true, nextRows: nowScore.nextRows || {},
+          error: `已提交 ${wantScore} 分，即时回读暂未确认，已排队稍后先查状态再补写`
+        };
+      }
+    } else {
+      verify = await waitReviewScoreAfterSubmit(rowId, wantScore, 4000, readAheadSecrets);
+    }
     if (!verify.ok) {
       // 少数情况下 DataTable 提交后会折叠/翻页，当前 DOM 直查失败；用已有的全表读取再按卷号找一次。
       if (!verify.found) {
@@ -11471,11 +11510,18 @@ async function offlineRescoreBatchImpl(limit) {
       st.fail++;
       const msg = String((r && r.error) || '');
       if (r && r.retryScheduled) st.retryCount = (st.retryCount || 0) + 1;
+      if (r && r.deferred) st.deferred = (st.deferred || 0) + 1;
       // 不再按“第二次找不到行就删除答卷”处理：有限重试预算由主进程管理，
       // 到点后自动尝试；耗尽后仍保留答卷和分数交老师，不丢进度、不伪造成功。
       // 把失败原因写进这条记录：老师点开这一份就能看到「为什么没写进去、该手工做什么」，
       // 不然只剩一条 count 级的 toast，回头根本对不上是哪几份。
-      try { await window.api.sessionOfflineScore({ no: it.no, failNote: msg, generation: it.generation }); } catch (e) {}
+      try {
+        await window.api.sessionOfflineScore({
+          no: it.no, failNote: msg, generation: it.generation,
+          deferRetry: !!(r && r.deferred && r.retryScheduled), deferCode: r && r.code,
+          deferMs: 1200
+        });
+      } catch (e) {}
       // 只有「回评面板本身进不去」才整批停下（后面每份都会一样失败）。
       // 「这一份在批阅记录里找不到密号 / 不在列表里 / 点开不是这一份」都是个体的卷的问题，
       // 不该拖累同批其它卷 —— 记成失败继续往下写，最后如实报给老师手工处理。

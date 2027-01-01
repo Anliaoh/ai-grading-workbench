@@ -363,7 +363,9 @@
       const before = identity(state().p);
       const beforePaper = state().p;
       setValue(el, String(v));
-      await sleep(40);
+      // 回评是“输入并提交”一个连续动作：输入事件已同步更新页面状态，不再插入固定等待。
+      // 普通阅卷首评保留原等待，避免改动现场的零分确认/自动换卷节奏。
+      if (!review) await sleep(40);
       const btn = q('#submitMark') || qa('button,input[type=button],a').find(b => clean(b.innerText || b.value || '') === '提交分数' && vis(b));
       if (!btn || btn.disabled) return { ok: false, error: '未找到可用的上进网提交分数按钮', effect: 'none' };
       let zeroCheckCleared = false;
@@ -375,7 +377,7 @@
         zeroConfirm = await closeZeroModalOnce();
         if (!zeroConfirm.closed) return { ok: false, effect: 'unknown', retryable: false, error: '上进网零分确认框未关闭，无法确认是否已提交，请人工核对，不自动重复提交', beforeNo: before };
       }
-      await sleep(review ? 500 : 220);
+      if (!review) await sleep(220);
       const after = state().p;
       return { ok: true, done: !review, review, accepted: review ? null : 'submitted', beforeNo: before,
         afterNo: identity(after), paperChanged: !!(before && identity(after) && before !== identity(after)),
